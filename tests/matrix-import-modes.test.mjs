@@ -75,6 +75,19 @@ function exportVia(document, buttonId) {
   return value;
 }
 
+async function acceptConfirm(window, document) {
+  const dialog = document.querySelector('.app-dialog');
+  assert.ok(dialog, 'a confirmation dialog is shown');
+  dialog.querySelector('[data-dialog-ok]').click();
+  await settle(window, 120);
+}
+
+// Paste and accept the confirmation a partial/invalid appendix asks for.
+async function pasteConfirmed(document, window, buttonId, text) {
+  await paste(document, window, buttonId, text);
+  await acceptConfirm(window, document);
+}
+
 async function paste(document, window, buttonId, text) {
   Object.defineProperty(window.navigator, 'clipboard', {
     configurable: true,
@@ -308,9 +321,13 @@ test('a quoted newline in a label cannot fake an appendix marker', async () => {
 test('a partial appendix patches only its sections and keeps the rest of the graph', async () => {
   const {dom, errors} = createEditorDom(SAMPLE);
   const {document, window} = dom.window;
-  // Only the meta section is present: this is a valid patch, not an error.
+  // Only the meta section is present: this is a valid patch, not an error — but
+  // it replaces part of the host graph, so pasting it asks first.
   await paste(document, window, '#btnPasteMatrixCsv',
     ',A\nA,\n#GEP-CSV,2,gep-test\n#GEP-CSV,meta,gep-test\nkey,value\ntitle,"""patched"""\n');
+  assert.match(document.querySelector('.app-dialog-message').textContent, /title\/counters/i,
+    'the confirmation names the section being applied');
+  await acceptConfirm(window, document);
   const graph = exportedGraph(document);
   assert.equal(graph.title, 'patched', 'the included section is applied');
   assert.equal(graph.nodes.length, 7, 'nodes not included are kept');
@@ -325,6 +342,7 @@ test('an appendix with no recognizable sections is reported and changes nothing'
   const {document, window} = dom.window;
   await paste(document, window, '#btnPasteMatrixCsv',
     ',A\nA,\n#GEP-CSV,2,gep-broken\nkey,value\ntitle,"""ignored"""\n');
+  await acceptConfirm(window, document);
   const graph = exportedGraph(document);
   assert.equal(graph.title, 'sample', 'the host document survives');
   assert.equal(graph.nodes.length, 7);
@@ -683,6 +701,7 @@ test('keeping only meta exports a patch that updates the title and keeps nodes/e
   const {document, window} = dom.window;
   const before = exportedGraph(document);
   await paste(document, window, '#btnPasteMatrixCsv', csv);
+  await acceptConfirm(window, document);
   const after = exportedGraph(document);
   assert.equal(after.title, 'sample', 'the included meta section is applied');
   assert.equal(after.nodes.length, before.nodes.length, 'nodes not included are kept');
@@ -707,6 +726,7 @@ test('keeping only settings patches styles and keeps the graph and title', async
   const {document, window} = dom.window;
   const before = exportedGraph(document);
   await paste(document, window, '#btnPasteEdgesCsv', csv);
+  await acceptConfirm(window, document);
   const after = exportedGraph(document);
   assert.equal(after.settings.canvasBgColor, '#123456', 'the included settings are applied');
   assert.equal(after.title, before.title, 'title not included is kept');
@@ -752,4 +772,222 @@ test('two-cell appendix markers from the previous build still round-trip lossles
   await paste(dom.window.document, dom.window, '#btnPasteEdgesCsv', legacy);
   assert.deepEqual(exportedGraph(dom.window.document), before);
   dom.window.close();
+});
+
+// === Audit regressions: stale appendixes, silent patches, quoted markers,
+// oversize exports, grid rows that look like markers, and patch side effects ===
+
+// Quote every cell of a CSV so it still means the same thing but no raw cell
+// matches an unanchored text pattern (what a spreadsheet "Save as CSV" does).
+function quoteAllCells(csv) {
+  return csv.replace(/^\ufeff/, '').split(/\r?\n/).map(line =>
+    line.split(',').map(cell => (cell === '' || /^".*"$/.test(cell)) ? cell : `"${cell}"`).join(',')
+  ).join('\r\n');
+}
+
+test('an edited preview drops the stale appendix from Copy and Download', async () => {
+  const {dom} = createEditorDom(SAMPLE);
+  const {document, window} = dom.window;
+  let copied = null;
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: {writeText: async text => { copied = text; }, readText: async () => ''},
+  });
+  const downloads = [];
+  const originalCreate = window.URL.createObjectURL;
+  window.URL.createObjectURL = blob => { downloads.push(blob); return originalCreate?.(blob) ?? 'blob:offline'; };
+  window.Blob = class extends window.Blob {};
+  document.querySelector('#btnExportNodesCsv').click();
+  const ta = document.querySelector('.export-modal textarea');
+  assert.match(ta.value, /#GEP-CSV,2/, 'the export starts with a lossless appendix');
+  ta.value = ta.value.replace(',A,', ',Renamed,');
+  ta.dispatchEvent(new window.Event('input', {bubbles: true}));
+  document.querySelector('#expCopyBtn').click();
+  await settle(window, 60);
+  assert.ok(copied, 'the text was copied');
+  assert.ok(copied.includes('Renamed'), 'the visible edit is in the copied text');
+  assert.doesNotMatch(copied, /#GEP-CSV/, 'the stale appendix is not copied with it');
+  assert.match(toasts(document), /appendix/i, 'the user is told the appendix was dropped');
+  // Re-importing the copied text must apply the edit, not the old document.
+  const host = createEditorDom(SAMPLE);
+  await paste(host.dom.window.document, host.dom.window, '#btnPasteNodesCsv', copied);
+  const graph = exportedGraph(host.dom.window.document);
+  assert.ok(graph.nodes.some(node => node.label === 'Renamed'), 'the edited label survived the round-trip');
+  host.dom.window.close();
+  dom.window.close();
+});
+
+test('an unedited preview still copies the complete lossless document', async () => {
+  const {dom} = createEditorDom(SAMPLE);
+  const {document, window} = dom.window;
+  let copied = null;
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: {writeText: async text => { copied = text; }, readText: async () => ''},
+  });
+  document.querySelector('#btnExportEdgesCsv').click();
+  document.querySelector('#expCopyBtn').click();
+  await settle(window, 60);
+  assert.match(copied, /#GEP-CSV,2/, 'no edit, no dropped appendix');
+  assert.match(copied, /#GEP-CSV,nodes/, 'every section is still there');
+  assert.doesNotMatch(toasts(document), /appendix no longer matched/i);
+  dom.window.close();
+});
+
+test('pasting a partial appendix with Append checked asks before patching', async () => {
+  const source = createEditorDom({...SAMPLE, title: 'paste-patch'});
+  const csv = exportWithSections(source.dom.window.document, source.dom.window, '#btnPasteNodesCsv'.replace('Paste', 'Export'), ['nodes']);
+  source.dom.window.close();
+  assert.match(csv, /^#GEP-CSV,nodes,/m);
+  assert.doesNotMatch(csv, /^#GEP-CSV,edges,/m);
+
+  const host = createEditorDom(PARTIAL_HOST);
+  const {document, window} = host.dom.window;
+  document.querySelector('#optImportAppend').checked = true;
+  await paste(document, window, '#btnPasteNodesCsv', csv);
+  const dialog = document.querySelector('.app-dialog');
+  assert.ok(dialog, 'paste now confirms a partial appendix');
+  assert.match(dialog.querySelector('.app-dialog-message').textContent, /nodes/i, 'it names the section');
+  assert.equal(exportedGraph(document).nodes.length, 2, 'the host graph is untouched before confirming');
+  await acceptConfirm(window, document);
+  const graph = exportedGraph(document);
+  assert.equal(graph.nodes.length, 7, 'confirming applies the patch');
+  assert.equal(graph.title, 'host', 'a sections-only file does not touch the title');
+  host.dom.window.close();
+});
+
+test('pasting an invalid appendix asks, then refuses to wipe the graph', async () => {
+  const host = createEditorDom(SAMPLE);
+  const {document, window} = host.dom.window;
+  const before = exportedGraph(document);
+  await paste(document, window, '#btnPasteMatrixCsv', ',A\nA,\n#GEP-CSV,2,gep-truncated\nkey,value\n');
+  await acceptConfirm(window, document);
+  assert.deepEqual(exportedGraph(document), before, 'a truncated appendix changes nothing');
+  assert.match(toasts(document), /incomplete/i);
+  host.dom.window.close();
+});
+
+test('quoting every marker cell does not hide a partial appendix from the file confirmation', async () => {
+  const source = createEditorDom(SAMPLE);
+  const partial = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportNodesCsv', ['nodes']);
+  source.dom.window.close();
+  const quoted = quoteAllCells(partial);
+  assert.ok(quoted.includes('"#GEP-CSV","2"'), 'the markers are quoted');
+  assert.ok(quoted.includes('"#GEP-CSV","nodes"'), 'the section marker is quoted');
+
+  const host = createEditorDom(PARTIAL_HOST);
+  const {document, window} = host.dom.window;
+  document.querySelector('#optImportAppend').checked = true;
+  pickFile(window, document, quoted, 'nodes.csv', 'nodes-csv');
+  await settle(window, 150);
+  const dialog = document.querySelector('.app-dialog');
+  assert.ok(dialog, 'a quoted partial appendix still asks');
+  assert.match(dialog.querySelector('.app-dialog-message').textContent, /nodes/i);
+  await acceptConfirm(window, document);
+  const graph = exportedGraph(document);
+  assert.equal(graph.nodes.length, 7, 'the quoted appendix was applied as a patch');
+  assert.equal(graph.edges.length, 1, 'the legacy nodes reading (which drops edges) was not used');
+  assert.equal(graph.title, 'host', 'sections not included are still kept');
+  host.dom.window.close();
+});
+
+test('a grid-only file is never mistaken for a truncated appendix', async () => {
+  // A one-node graph labelled `#GEP-CSV` with a loop of weight `2` produces the
+  // legitimate row `#GEP-CSV,2` — indistinguishable from a legacy version marker.
+  const markerGraph = {
+    title: 'marker-grid',
+    nodes: [{id:'n1', label:'#GEP-CSV', x:0, y:0, order:0}],
+    edges: [{id:'e1', from:'n1', to:'n1', weight:'2', direction:'directed'}],
+    settings: {},
+  };
+  const source = createEditorDom(markerGraph);
+  const grid = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportMatrixCsv', []);
+  source.dom.window.close();
+  assert.equal(grid.replace(/^\ufeff/, '').replace(/\r\n/g, '\n'), ',#GEP-CSV\n#GEP-CSV,2\n',
+    'the grid alone is a plain table whose second row looks like a legacy marker');
+
+  const host = createEditorDom(markerGraph);
+  const {document, window} = host.dom.window;
+  await paste(document, window, '#btnPasteMatrixCsv', grid);
+  assert.equal(document.querySelector('.app-dialog'), null, 'no confirmation for a plain grid');
+  assert.doesNotMatch(toasts(document), /incomplete/i, 'the grid is not reported as a broken appendix');
+  assert.equal(exportedGraph(document).edges.length, 1, 'the matrix is applied');
+  host.dom.window.close();
+});
+
+test('an app CSV export of a legal maximum graph can be imported again', async () => {
+  // The export ceiling has to cover what this app itself writes. Build a graph
+  // with the caps in play (3,000 nodes / 8,000 edges) and long text, then feed
+  // the export back through the size guard the importers use.
+  const nodes = Array.from({length: 3000}, (_, i) => ({
+    id:`n${i+1}`, label:`Node-${i+1}-${'x'.repeat(60)}`, x:i%60*20, y:Math.floor(i/60)*20, order:i,
+  }));
+  const edges = Array.from({length: 8000}, (_, i) => ({
+    id:`e${i+1}`, from:`n${(i % 3000) + 1}`, to:`n${((i * 7 + 3) % 3000) + 1}`,
+    weight:`w${i}-${'y'.repeat(45)}`, direction:'directed', label:`edge-${i}-${'z'.repeat(60)}`,
+  }));
+  const source = createEditorDom({title:'max', nodes, edges, settings:{}});
+  const csv = exportVia(source.dom.window.document, '#btnExportMatrixCsv');
+  source.dom.window.close();
+  assert.ok(csv.length > 10 * 1024 * 1024, `the export is larger than the foreign-format cap (${csv.length})`);
+  // Re-import through the real preview path: a size failure would toast instead
+  // of importing, so make the destination graph recognizable and check the doc.
+  const host = createEditorDom({title:'tiny', nodes:[{id:'n1', label:'A', x:0, y:0, order:0}], edges:[], settings:{}});
+  const {document, window} = host.dom.window;
+  const before = exportedGraph(document);
+  await paste(document, window, '#btnPasteMatrixCsv', csv);
+  await settle(window, 200);
+  assert.doesNotMatch(toasts(document), /too large/i, 'an app export is not too large for its own importer');
+  assert.equal(exportedGraph(document).nodes.length, 3000, 'the document is restored');
+  host.dom.window.close();
+});
+
+test('a settings-only patch keeps the camera and the selection', async () => {
+  const source = createEditorDom({...SAMPLE, settings:{canvasBgColor:'#123456', snap:true}});
+  const csv = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportNodesCsv', ['settings']);
+  source.dom.window.close();
+  assert.doesNotMatch(csv, /^#GEP-CSV,meta,/m, 'the view section is not part of the patch');
+
+  const host = createEditorDom(SAMPLE);
+  const {document, window} = host.dom.window;
+  await settle(window, 120);
+  const node = document.querySelector('#nodesLayer > g');
+  node.dispatchEvent(new window.MouseEvent('pointerdown', {bubbles: true, clientX: 10, clientY: 10}));
+  node.dispatchEvent(new window.MouseEvent('pointerup', {bubbles: true, clientX: 10, clientY: 10}));
+  document.querySelector('#btnZoomIn').click();
+  await settle(window, 120);
+  const cameraBefore = document.querySelector('#cameraLayer').getAttribute('transform');
+  const selectedBefore = exportedGraph(document).selection;
+  assert.deepEqual(selectedBefore, {nodes:['n1'], edges:[]}, 'a node is selected before the patch');
+
+  await paste(document, window, '#btnPasteNodesCsv', csv);
+  await acceptConfirm(window, document);
+  await settle(window, 120);
+  const graph = exportedGraph(document);
+  assert.equal(graph.settings.canvasBgColor, '#123456', 'the patched settings are applied');
+  assert.equal(document.querySelector('#cameraLayer').getAttribute('transform'), cameraBefore,
+    'the camera the user set is not reset by a patch that does not carry the view');
+  assert.deepEqual(graph.selection, selectedBefore, 'the selection survives the patch');
+});
+
+test('a meta patch applies the title but leaves the camera alone', async () => {
+  const source = createEditorDom({...SAMPLE, title:'meta-patch'});
+  const csv = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportNodesCsv', ['meta']);
+  source.dom.window.close();
+
+  const host = createEditorDom({...SAMPLE, nodes:SAMPLE.nodes.map(n => ({...n, x:n.x + 5000}))});
+  const {document, window} = host.dom.window;
+  await settle(window, 120);
+  document.querySelector('#btnZoomIn').click();
+  await settle(window, 120);
+  const cameraBefore = document.querySelector('#cameraLayer').getAttribute('transform');
+  // A meta cell records the document extent, not the viewpoint.
+  assert.match(csv, /^viewBox,/m, 'meta still carries the recorded extent');
+  await paste(document, window, '#btnPasteNodesCsv', csv);
+  await acceptConfirm(window, document);
+  await settle(window, 120);
+  assert.equal(exportedGraph(document).title, 'meta-patch', 'the patched title is applied');
+  assert.equal(document.querySelector('#cameraLayer').getAttribute('transform'), cameraBefore,
+    'no patch moves the camera');
+  host.dom.window.close();
 });

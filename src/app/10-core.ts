@@ -8,6 +8,11 @@
   // bounds per-frame work at a few milliseconds.
   const DRAG_LIVE_EDGE_LIMIT = 2000;
   const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+  // CSV has its own, larger ceiling: an app-owned CSV spells the document out
+  // twice (visible table + lossless appendix) in JSON cells, so the biggest
+  // document the caps below allow needs far more than 10 MiB. Foreign formats
+  // keep MAX_IMPORT_BYTES. See IMPORT_SIZE_LIMITS in 50-import-export.ts.
+  const MAX_CSV_IMPORT_BYTES = 64 * 1024 * 1024;
   // sanitizeState keeps at most this many entities on load. Every path that
   // can append to the document (import, paste) must respect the same caps, or
   // the autosaved graph silently shrinks on the next reopen.

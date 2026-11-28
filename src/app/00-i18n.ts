@@ -389,24 +389,28 @@ const I18N: I18nService = {
       ru: 'Этот CSV содержит дополнительные строки с полным графом во всех разделах документа (узлы, рёбра, направление, стили, идентификаторы, пользовательские атрибуты, настройки и заголовок). Импорт восстанавливает всё без потерь. Измените флажки выше, чтобы оставить чистую таблицу или только часть разделов; при правке самого текста дополнение будет отброшено и файл станет обычным CSV.'
     },
     'csv_document_edited_note': {
-      en: 'You edited a CSV carrying extra document rows, so those rows will be ignored and the visible table will be imported as a partial CSV. Regenerate with the checkboxes, or keep the text unchanged, for the appendix to apply.',
-      ru: 'Вы изменили CSV с дополнительными строками документа, поэтому они будут проигнорированы, а видимая таблица импортируется как неполный CSV. Создайте файл заново через флажки или оставьте текст без изменений, чтобы дополнение применилось.'
+      en: 'You edited a CSV that carries extra document rows. The appendix no longer matches your text, so it is dropped when you Import, Copy or Download, and the visible table is treated as a partial CSV. Regenerate with the checkboxes, or keep the text unchanged, for the appendix to apply.',
+      ru: 'Вы изменили CSV с дополнительными строками документа. Дополнение больше не соответствует тексту, поэтому при импорте, копировании и скачивании оно отбрасывается, а видимая таблица считается неполным CSV. Создайте файл заново через флажки или оставьте текст без изменений, чтобы дополнение применилось.'
+    },
+    'csv_export_stale_dropped': {
+      en: 'The appendix no longer matched your edits, so it was dropped from the copied/downloaded file. The visible table is stored as a partial CSV.',
+      ru: 'Дополнение не соответствовало вашим правкам, поэтому оно исключено из скопированного или скачанного файла. Видимая таблица сохранена как неполный CSV.'
     },
     'csv_document_incomplete': {
-      en: 'The CSV appendix is incomplete: no recognizable document sections were found. Nothing was imported; re-export with at least one section.',
-      ru: 'Дополнение CSV неполно: не найдено ни одного распознаваемого раздела. Импорт не выполнен; выполните экспорт хотя бы с одним разделом.'
+      en: 'The CSV appendix is incomplete: no readable document sections were found. Nothing was imported; re-export with at least one section.',
+      ru: 'Дополнение CSV неполно: не найдено ни одного читаемого раздела. Импорт не выполнен; выполните экспорт хотя бы с одним разделом.'
     },
     'csv_grid_only_note': {
       en: 'This CSV contains only the visible table, so it opens as a clean grid in a spreadsheet and imports as a partial CSV. Keep all sections checked for a lossless app copy.',
       ru: 'В этом CSV только видимая таблица: в табличном редакторе она откроется чистой сеткой, а при импорте будет считаться неполным CSV. Для копии без потерь оставьте все разделы включёнными.'
     },
     'csv_partial_note': {
-      en: 'This CSV keeps only: {sections}. Importing it updates those parts of the current graph and leaves everything else unchanged; Append is ignored for such files.',
-      ru: 'Этот CSV сохраняет только: {sections}. Импорт обновит эти части текущего графа, остальное останется без изменений; режим «Добавить» для таких файлов игнорируется.'
+      en: 'This CSV keeps only: {sections}. Importing it updates those parts of the current graph and leaves the rest (including your view and selection) unchanged; Append is ignored for such files.',
+      ru: 'Этот CSV сохраняет только: {sections}. Импорт обновит эти части текущего графа, остальное (включая вид и выделение) останется без изменений; режим «Добавить» для таких файлов игнорируется.'
     },
     'csv_export_options': { en: 'CSV export contents', ru: 'Состав CSV при экспорте' },
     'csv_export_visible_table': { en: 'Visible table (always kept)', ru: 'Видимая таблица (сохраняется всегда)' },
-    'csv_export_meta': { en: 'Title, counters & view', ru: 'Заголовок, счётчики и вид' },
+    'csv_export_meta': { en: 'Title, counters & extent', ru: 'Заголовок, счётчики и границы' },
     'csv_export_settings': { en: 'Settings & styles', ru: 'Настройки и стили' },
     'csv_export_graph_custom': { en: 'Graph custom values', ru: 'Значения атрибутов графа' },
     'csv_export_attributes': { en: 'Custom attribute definitions', ru: 'Определения пользовательских атрибутов' },
@@ -426,17 +430,21 @@ const I18N: I18nService = {
       en: 'Apply the included CSV sections ({sections}) to the current graph? Parts not included are kept; Append is ignored for this file.',
       ru: 'Применить включённые разделы CSV ({sections}) к текущему графу? Остальные части сохранятся; режим «Добавить» для этого файла игнорируется.'
     },
+    'csv_import_too_large': {
+      en: 'This CSV is {mb} MB, larger than the {limit} MB CSV import limit.',
+      ru: 'Этот CSV занимает {mb} МБ — больше предела импорта CSV ({limit} МБ).'
+    },
     'matrix_csv_legacy_note': {
-      en: 'This CSV has no full-document rows, so it is partial: Matrix CSV holds only weights and cannot preserve edge direction. Choose the interpretation in Data → Import / export, use the export checkboxes for a clean grid, or use JSON for a lossless copy.',
-      ru: 'В этом CSV нет строк с полным графом, поэтому он неполон: Matrix CSV хранит только веса и не сохраняет направление рёбер. Выберите интерпретацию во вкладке «Данные» → «Импорт / экспорт», настройте флажки экспорта для чистой таблицы или используйте JSON для копии без потерь.'
+      en: 'This CSV has no document sections, so it is partial: Matrix CSV holds only weights and cannot preserve edge direction. Choose the interpretation in Data → Import / export, use the export checkboxes for a clean grid, or use JSON for a lossless copy.',
+      ru: 'В этом CSV нет разделов документа, поэтому он неполон: Matrix CSV хранит только веса и не сохраняет направление рёбер. Выберите интерпретацию во вкладке «Данные» → «Импорт / экспорт», настройте флажки экспорта для чистой таблицы или используйте JSON для копии без потерь.'
     },
     'import_modal_edges_note': {
-      en: 'A partial Edges CSV (no full-document rows) replaces the current edges; nodes, styles and background are kept.',
-      ru: 'Неполный Edges CSV (без строк полного графа) заменит текущие рёбра; узлы, стили и фон сохранятся.'
+      en: 'A plain Edges CSV (no document sections) replaces the current edges; nodes, styles and background are kept.',
+      ru: 'Обычный Edges CSV (без разделов документа) заменит текущие рёбра; узлы, стили и фон сохранятся.'
     },
     'import_modal_nodes_note': {
-      en: 'A partial Nodes CSV (no full-document rows) replaces the current nodes and removes the current edges.',
-      ru: 'Неполный Nodes CSV (без строк полного графа) заменит текущие узлы и удалит текущие рёбра.'
+      en: 'A plain Nodes CSV (no document sections) replaces the current nodes and removes the current edges.',
+      ru: 'Обычный Nodes CSV (без разделов документа) заменит текущие узлы и удалит текущие рёбра.'
     },
     'layout_view': { en: 'Layout and view', ru: 'Раскладка и вид' },
     'layout_circle': { en: 'Circle', ru: 'Круг' },
@@ -479,8 +487,8 @@ const I18N: I18nService = {
     'help_zoom': { en: '<b>Zoom:</b> mouse wheel / trackpad over the canvas, or pinch on mobile/tablet. Camera position can also be set numerically in the Data tab.', ru: '<b>Масштаб:</b> колесо мыши или трекпад над холстом, щипок на мобильных и планшетах. Положение камеры можно задать числами во вкладке «Данные».' },
     'help_exports': { en: '<b>Exports:</b> every format (JSON, DOT, GraphML, Edges/Matrix/Nodes CSV) supports both file download and copy-to-clipboard.', ru: '<b>Экспорт:</b> каждый формат (JSON, DOT, GraphML, Рёбра/Матрица/Узлы CSV) поддерживает скачивание файла и копирование в буфер.' },
     'help_matrix_csv': {
-      en: '<b>CSV exports are configurable:</b> the export preview starts with every document section checked, so an unedited export restores nodes, edges, direction, styles, ids, custom attributes, settings and title losslessly. Uncheck all sections for a spreadsheet-clean adjacency grid, or keep a subset to patch only those parts on import. A hand-written or older CSV is partial: Matrix CSV holds only weights, and a mirror pair of cells is ambiguous, so pick the interpretation in Data → Import / export for those files.',
-      ru: '<b>Экспорт CSV настраивается:</b> в окне экспорта по умолчанию включены все разделы документа, поэтому неизменённый экспорт без потерь восстанавливает узлы, рёбра, направление, стили, идентификаторы, пользовательские атрибуты, настройки и заголовок. Снимите все флажки, чтобы получить чистую матрицу смежности для табличного редактора, или оставьте часть разделов, чтобы при импорте обновить только их. Созданный вручную или старый CSV неполон: Matrix CSV хранит только веса, а зеркальные ячейки неоднозначны — выберите интерпретацию во вкладке «Данные» → «Импорт / экспорт» для таких файлов.'
+      en: '<b>CSV exports are configurable:</b> the export preview starts with every document section checked, so an unedited export restores nodes, edges, direction, styles, ids, custom attributes, settings and title losslessly. Uncheck all sections for a spreadsheet-clean adjacency grid, or keep a subset to patch only those parts on import (the camera and your selection are kept). Editing the preview drops the stale appendix from Import, Copy and Download. A hand-written or older CSV is partial: Matrix CSV holds only weights, and a mirror pair of cells is ambiguous, so pick the interpretation in Data → Import / export for those files.',
+      ru: '<b>Экспорт CSV настраивается:</b> в окне экспорта по умолчанию включены все разделы документа, поэтому неизменённый экспорт без потерь восстанавливает узлы, рёбра, направление, стили, идентификаторы, пользовательские атрибуты, настройки и заголовок. Снимите все флажки, чтобы получить чистую матрицу смежности для табличного редактора, или оставьте часть разделов, чтобы при импорте обновить только их (вид и выделение сохраняются). При правке текста дополнение не попадает в импорт, копирование и скачивание. Созданный вручную или старый CSV неполон: Matrix CSV хранит только веса, а зеркальные ячейки неоднозначны — выберите интерпретацию во вкладке «Данные» → «Импорт / экспорт» для таких файлов.'
     },
     'help_copy_paste': { en: '<b>Copy / paste selection:</b> <span class="kbd">Ctrl+C</span> copies the selected nodes with the edges between them, <span class="kbd">Ctrl+X</span> cuts, <span class="kbd">Ctrl+D</span> duplicates in place, <span class="kbd">Ctrl+V</span> pastes with an offset (also across tabs, via the system clipboard). <span class="kbd">Ctrl+Alt+V</span> (or <span class="kbd">Ctrl+Shift+V</span>) pastes <b>in place</b>: at the copied coordinates, reusing nodes and edges whose ids already exist and updating only the carried values. Edges with only one endpoint in the selection are restored on paste when the other endpoint still exists — see "Preserve dangling edges" in the Edit tab.', ru: '<b>Копирование / вставка выделения:</b> <span class="kbd">Ctrl+C</span> копирует выбранные узлы с рёбрами между ними, <span class="kbd">Ctrl+X</span> вырезает, <span class="kbd">Ctrl+D</span> дублирует на месте, <span class="kbd">Ctrl+V</span> вставляет со смещением (также между вкладками, через системный буфер). <span class="kbd">Ctrl+Alt+V (или Ctrl+Shift+V)</span> вставляет <b>на месте</b>: по исходным координатам, используя существующие узлы и рёбра с теми же id и изменяя только перенесённые значения. Рёбра только с одним концом в выделении восстанавливаются при вставке, если второй конец существует — см. «Сохранять висящие рёбра» во вкладке Правка.' },
     'hotkeys': { en: 'Hotkeys', ru: 'Горячие клавиши' },
