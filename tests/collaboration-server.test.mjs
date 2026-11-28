@@ -8,7 +8,7 @@ import {createCollaborationServer} from '../server/collaboration.mjs';
 const token='a-secret-token-with-enough-length';
 const graph={title:'Shared',nodes:[{id:'a',x:10,y:20,label:'A'}],edges:[],customAttributes:[],settings:{},nextNode:1,nextEdge:1};
 async function start(file){
-  const server=await createCollaborationServer({token,file});
+  const server=await createCollaborationServer({token,file,allowedOrigins:['https://allowed.example','null']});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const url=`http://127.0.0.1:${server.address().port}`;
   const call=async (method,body,headers={})=>{
@@ -86,4 +86,34 @@ test('wire identities are strings and autosave is not stored as shared data',asy
     assert.equal((await a.call('PATCH',{baseRevision:1,changeId:'bad-patch',patch:{edges:[{id:'0',from:0}]}})).status,400);
     assert.deepEqual((await a.call('GET')).body.graph,stored);
   } finally {await a.close();}
+});
+
+test('CORS supports explicitly allowed origins and local files without bypassing authentication',async()=>{
+  const a=await start();
+  try {
+    for(const origin of ['https://allowed.example','null']){
+      const preflight=await fetch(a.url+'/api/graph',{method:'OPTIONS',headers:{Origin:origin,'Access-Control-Request-Method':'PUT','Access-Control-Request-Headers':'authorization,content-type','Access-Control-Request-Private-Network':'true'}});
+      assert.equal(preflight.status,204); assert.equal(preflight.headers.get('access-control-allow-origin'),origin);
+      assert.match(preflight.headers.get('access-control-allow-headers'),/Authorization/i);
+      assert.equal(preflight.headers.get('access-control-allow-private-network'),'true');
+      const forbidden=await fetch(a.url+'/api/graph',{headers:{Origin:origin}});
+      assert.equal(forbidden.status,401); assert.equal(forbidden.headers.get('access-control-allow-origin'),origin);
+      const authorized=await fetch(a.url+'/api/graph',{headers:{Origin:origin,Authorization:`Bearer ${token}`}});
+      assert.equal(authorized.status,200); assert.equal(authorized.headers.get('access-control-allow-origin'),origin);
+    }
+    const bad=await fetch(a.url+'/api/graph',{method:'OPTIONS',headers:{Origin:'https://evil.example','Access-Control-Request-Method':'GET'}});
+    assert.equal(bad.status,403); assert.equal(bad.headers.get('access-control-allow-origin'),null);
+    assert.equal((await fetch(a.url+'/')).status,404,'server no longer hosts editor');
+  } finally {await a.close();}
+});
+
+test('default server permits cross-origin requests but still requires the token',async()=>{
+  const server=await createCollaborationServer({token}); await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}/api/graph`;
+  try {
+    const preflight=await fetch(url,{method:'OPTIONS',headers:{Origin:'null','Access-Control-Request-Method':'GET','Access-Control-Request-Headers':'authorization'}});
+    assert.equal(preflight.status,204); assert.equal(preflight.headers.get('access-control-allow-origin'),'*');
+    const request=await fetch(url,{headers:{Origin:'https://editor.example'}});
+    assert.equal(request.status,401); assert.equal(request.headers.get('access-control-allow-origin'),'*');
+  } finally {await new Promise(resolve=>server.close(resolve));}
 });

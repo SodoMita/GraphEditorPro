@@ -25,9 +25,9 @@ for (const [pattern, label] of forbiddenAssets) {
   check(!pattern.test(html), `output contains an ${label}`);
 }
 
-// The sole network capability is the explicitly connected, same-origin client.
-check((html.match(/\bfetch\s*\(/g) ?? []).length === 1 && html.includes("fetch('/api/graph',"),
-  'only the opt-in same-origin collaboration request is allowed');
+// The sole network capability is the explicitly connected collaboration client.
+check((html.match(/\bfetch\s*\(/g) ?? []).length === 1 && html.includes('fetch(endpoint,'),
+  'only the opt-in collaboration request is allowed');
 
 const forbiddenNetworkApis = [
   [/\bXMLHttpRequest\b/, 'XMLHttpRequest'],
