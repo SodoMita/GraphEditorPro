@@ -41,6 +41,7 @@
     "src/app/60-algorithms.ts",
     "src/app/70-controls.ts",
     "src/app/80-ui.ts",
+    "src/app/85-collaboration.ts",
     "src/app/90-bootstrap.ts"
   ]
 }

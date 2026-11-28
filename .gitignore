@@ -5,3 +5,5 @@ node_modules/
 design/
 
 dist/
+
+server-data/

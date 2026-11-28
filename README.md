@@ -1,6 +1,6 @@
 # Graph Editor Pro
 
-Graph Editor Pro is an offline graph editor distributed as **one self-contained `index.html`**. It has no runtime dependencies, external assets, dynamic imports, or network requests, so the generated file can be opened directly from disk.
+Graph Editor Pro is an offline-first graph editor distributed as **one self-contained `index.html`**. It has no runtime dependencies, external assets or dynamic imports, and can be opened directly from disk. Network requests are made only if you explicitly connect to the optional collaboration server.
 
 The application is maintained as TypeScript, HTML, and CSS source files. The build compiles and inlines them into the single-file deliverable.
 
@@ -18,6 +18,41 @@ npm run typecheck   # TypeScript only
 CI runs `npm run check` on Node 20 and 22 and verifies that the committed `index.html` matches the build. It also runs `npm run test:browser`, which opens that file offline in headless Chrome and checks keyboard focus with and without native dialogs. To run the browser tests locally, use installed Google Chrome or set `BROWSER_DIR` to the Chromium directory produced by `scripts/browser-setup.sh`.
 
 After a successful build, open `index.html` in any modern browser.
+
+## Optional collaboration server
+
+This is a self-hosted, single-document server. It is optional: the ordinary editor remains offline until you connect. Build first, then start it with a long, random secret (at least 16 characters):
+
+```bash
+npm ci && npm run build
+GRAPH_SERVER_TOKEN='replace-with-a-long-random-secret' npm run server
+```
+
+Open `http://127.0.0.1:8787/` from the server machine. Set `HOST=0.0.0.0` and optionally `PORT` to listen on a network; by default it binds to loopback. `GRAPH_SERVER_FILE` chooses the JSON data file (default `server-data/graph.json`); the directory is created as needed. Data is written atomically before a revision is acknowledged and survives a normal restart. **Run only one server process per file.** Back up the file separately. An embedding program may omit `file` to use memory-only storage.
+
+In the editor's **Data → Collaboration server** section, enter the same token and Connect. When the server has a document, connecting asks before replacing your local graph; an empty server leaves your local graph untouched until **Send edits**. Everyone edits locally as usual. Send explicitly publishes your changes, including deletions, settings and attribute definitions. Node/edge-only edits use sparse paste-style patches; changes that the patch format cannot express use a whole-document replacement. While connected, the editor checks for changes every three seconds; a clean local graph receives them automatically. If there are unsent edits (including an initial graph on an empty server), it preserves them and reports a conflict instead of overwriting them. **Use server graph** asks before discarding local edits; Undo can restore them locally. If you need both versions, export your local graph first and merge manually. There is no automatic conflict merge, presence display, history server, or per-user permissions. Camera, selection, tools and the browser autosave preference are local; autosave is never shared or changed by a received graph. Disconnect stops polling and clears the in-memory token; reconnecting is explicit. A lost Send response may be retried with the same change ID while connected.
+
+**Security:** all token holders have full read/write access. The server offers no TLS, rate limiting, users, authorization scopes or public-Internet hardening. Use it only among trusted collaborators on a protected network, or behind a properly configured HTTPS reverse proxy with access controls, request size limits and the original `Host` preserved. Never send the token over untrusted plain HTTP. Browser requests must be same-origin; open the editor from the server/proxy, not `file://` or another host. The token is held in the page only, not localStorage or the URL. Treat shared documents as trusted input and keep backups.
+
+### HTTP and reusable API
+
+Import `createCollaborationServer` from `graph-editor-pro/server`, or `createGraphClient` and `CollaborationError` from `graph-editor-pro/client` after building. `createCollaborationServer({ token, file, htmlFile })` returns a Node HTTP server without listening; the caller owns `.listen()` and shutdown. `htmlFile` defaults to `index.html` and `file` is optional. The service stores one graph and exposes same-origin JSON with `Authorization: Bearer <token>`:
+
+- `GET /api/graph` → `{revision, graph}` (`graph` is `null` initially).
+- `PUT /api/graph` with `{baseRevision, changeId, graph}` replaces the complete graph, including metadata and deletions. A graph must have `nodes` and `edges` arrays; omitted document metadata is replaced by editor defaults, not by a recipient’s previous document. Node IDs, edge IDs, and edge endpoints must be strings (including numeric-looking IDs such as `"0"`); nodes/edges are checked using the shared patch core, including endpoints and caps. `settings.autosave` is browser-local and is omitted from stored shared graphs.
+- `PATCH /api/graph` with `{baseRevision, changeId, patch: {nodes, edges}}` performs paste-in-place-style node/edge upserts with `GraphPatchCore.applyServerChange`. It requires an initialized document and cannot delete entities or alter definitions; use PUT for those operations.
+
+Revisions start at zero. Updates are serialized and accepted only when `baseRevision` equals the current revision; otherwise HTTP 409 reports the current revision and changes nothing. `changeId` must be 1–128 ASCII letters, digits, `_` or `-`. A retry with the same ID and identical method/body returns the original revision and `duplicate: true`; reusing an ID for different content returns 409. The last 256 accepted IDs are retained across restarts; older retries must be reconciled with a fresh read. Invalid updates return 400, authentication failures 401, cross-origin browser requests 403, and the request limit is 16 MiB. These are whole-document optimistic revisions, not CRDTs or per-field merges. On 409, fetch the current graph and resolve the conflict explicitly; never blindly retry a stale replacement.
+
+```js
+import { createGraphClient } from 'graph-editor-pro/client';
+const client = createGraphClient({baseUrl: 'http://localhost:8787/', token: process.env.GRAPH_SERVER_TOKEN});
+const {revision, graph} = await client.read();
+await client.patch({baseRevision: revision, changeId: crypto.randomUUID(),
+  patch: {nodes: [{id: 'n1', label: 'Updated'}]}});
+```
+
+The client exposes `read`, `replace`, and `patch`, each accepting an optional `{signal}` for cancellation. Failed HTTP responses throw `CollaborationError` with `status` and parsed `body`. The caller provides unique IDs and resolves conflicts; do not expose the token in URLs or logs. The patch core remains usable independently of the server.
 
 ## Resizing the workspace
 
@@ -65,6 +100,8 @@ The TypeScript files are deliberately ordered in `tsconfig.json`. They form one 
 | `src/app/60-algorithms.ts` | Graph algorithms and automatic layouts |
 | `src/app/70-controls.ts` | Style controls, presets, camera controls, and hotkeys |
 | `src/app/80-ui.ts` | Event wiring and responsive view controls |
+| `src/app/85-collaboration.ts` | Optional manual-send, automatic-receive collaboration client |
+| `server/` | Optional authenticated HTTP server and reusable client |
 | `src/app/90-bootstrap.ts` | Application initialization |
 | `src/app/types.d.ts` | Shared graph and UI type declarations |
 | `src/core/graph-patch.ts` | DOM-free graph change core used by clipboard paste and reusable by server updates |
@@ -134,7 +171,7 @@ The build fails if any of these guarantees are broken:
 - Inline JavaScript is syntactically invalid.
 - The output has anything other than one inline script and one inline style block.
 - A script, stylesheet, media resource, CSS import, or remote CSS URL is external.
-- Runtime network APIs such as `fetch`, `XMLHttpRequest`, `WebSocket`, or `EventSource` appear in the output.
+- `XMLHttpRequest`, `WebSocket`, `EventSource`, or dynamic imports appear in the output. The single `fetch` call is reserved for opt-in same-origin collaboration; no requests occur on offline startup.
 - Static markup contains duplicate element IDs.
 
 Current verification: `npm run check` is typecheck-clean and passes **394/394 tests**; the rebuilt single-file `index.html` is **951,544 bytes** and the static-output gate passes. `tests/camera-render-regressions.test.mjs` has 26 regressions, including the 1422×588 vertical/horizontal extreme Fit cases and original-midpoint label placement for partially clipped edges.
