@@ -17,6 +17,8 @@
       const graph = JSON.parse(snapshot());
       // Camera, tools and selection belong to each user, not the shared graph.
       for(const key of ['viewBox','selected','selection','mode','selectTool','selectCombine']) delete graph[key];
+      // Autosave is a browser preference, never shared document data.
+      delete graph.settings.autosave;
       return graph;
     };
     const serialized = () => JSON.stringify(localGraph());
@@ -63,7 +65,14 @@
     const applyRemote = (graph:AnyRecord) => {
       flushPendingHistory();
       pushHistory('before server update');
-      applySnapshot({...JSON.parse(snapshot()), ...graph});
+      const local = JSON.parse(snapshot());
+      // Replacement is based on defaults, not the previous document. Retain
+      // only explicitly local view/selection/tool state and autosave preference.
+      const incoming = {...defaultState(), ...graph,
+        settings:{...(isRecord(graph.settings) ? graph.settings : {}), autosave:state.settings.autosave},
+        viewBox:local.viewBox, selected:local.selected, selection:local.selection,
+        mode:local.mode, selectTool:local.selectTool, selectCombine:local.selectCombine};
+      applySnapshot(incoming);
       pushHistory('server update');
       baseline = serialized();
     };

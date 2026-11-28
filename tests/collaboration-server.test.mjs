@@ -70,3 +70,20 @@ test('reusable API client reports revision conflicts and can retry a change id',
     assert.equal((await client.read()).graph.nodes[0].x,25);
   } finally {await a.close();}
 });
+
+test('wire identities are strings and autosave is not stored as shared data',async()=>{
+  const a=await start();
+  try {
+    for(const id of [0,false,1,true]) {
+      const invalid={nodes:[{id}],edges:[{id:'e',from:id,to:id}]};
+      const result=await a.call('PUT',{baseRevision:0,changeId:'bad-'+String(id),graph:invalid});
+      assert.equal(result.status,400); assert.match(result.body.error,/must be a string/);
+    }
+    const valid={nodes:[{id:'0'}],edges:[{id:'0',from:'0',to:'0'}],settings:{autosave:false,snap:true}};
+    assert.equal((await a.call('PUT',{baseRevision:0,changeId:'valid',graph:valid})).status,200);
+    const stored=(await a.call('GET')).body.graph;
+    assert.deepEqual(stored.settings,{snap:true}); assert.equal(stored.nodes[0].id,'0');
+    assert.equal((await a.call('PATCH',{baseRevision:1,changeId:'bad-patch',patch:{edges:[{id:'0',from:0}]}})).status,400);
+    assert.deepEqual((await a.call('GET')).body.graph,stored);
+  } finally {await a.close();}
+});

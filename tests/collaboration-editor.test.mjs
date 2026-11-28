@@ -8,10 +8,11 @@ const token='a-secret-token-with-enough-length';
 const html=await readFile('index.html','utf8');
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn, message){ for(let i=0;i<100;i++){if(fn()) return; await wait(50);} assert.fail(message); }
-function editor(url){
+function editor(url, savedGraph){
   const errors=[], requests=[]; const virtualConsole=new VirtualConsole();
   virtualConsole.on('jsdomError',error=>errors.push(error));
   const dom=new JSDOM(html,{url,runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,beforeParse(window){
+    if(savedGraph) window.localStorage.setItem('graph-editor-pro-v2', JSON.stringify(savedGraph));
     window.matchMedia=()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}});
     window.fetch=(path,options)=>{requests.push(options.method); return fetch(new URL(path,url),options);};
     window.URL.createObjectURL=()=> 'blob:test'; window.URL.revokeObjectURL=()=>{};
@@ -99,5 +100,29 @@ test('automatic receive waits while an input has focus',async()=>{
     await until(()=>b.document.querySelector('#collabStatus').textContent.includes('waiting until you finish'),'deferred update');
     assert.equal(b.document.querySelector('#docTitleInput').value,'Original'); assert.equal(field.value,'draft');
     field.blur(); await until(()=>b.document.querySelector('#docTitleInput').value==='Remote change','update after blur');
+  } finally {a.dom.window.close();b.dom.window.close();await new Promise(resolve=>server.close(resolve));}
+});
+
+test('minimal server documents replace old document metadata and preserve local preferences',async()=>{
+  const server=await createCollaborationServer({token}); await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}/`;
+  const graph={nodes:[{id:'0',label:'Zero'}],edges:[{id:'loop',from:'0',to:'0'}]};
+  const res=await fetch(url+'api/graph',{method:'PUT',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({baseRevision:0,changeId:'minimal',graph})});
+  assert.equal(res.status,200);
+  const makeSaved=(title,autosave)=>({title,nodes:[],edges:[],settings:{autosave,snap:true},customAttributes:[{id:'old',scope:'node',type:'string'}],graphCustom:{old:'value'}});
+  const a=editor(url,makeSaved('First old title',true)), b=editor(url,makeSaved('Second old title',false));
+  try {
+    await wait(100); await connect(a,true); await connect(b,true);
+    for(const client of [a,b]){
+      assert.equal(client.document.querySelector('#docTitleInput').value,'untitled');
+      assert.equal(client.document.querySelector('#optAutosave').checked,client===a);
+      assert.equal(client.document.querySelector('#optSnap').checked,false);
+      client.document.querySelector('#btnExportJson').click();
+      const out=JSON.parse(client.document.querySelector('.export-modal textarea').value);
+      client.document.querySelector('.export-modal').remove();
+      assert.deepEqual(out.customAttributes,[]); assert.deepEqual(out.graphCustom,{});
+      assert.deepEqual(out.nodes.map(n=>n.id),['0']);
+      assert.deepEqual(out.edges.map(e=>[e.from,e.to]),[['0','0']]);
+    }
   } finally {a.dom.window.close();b.dom.window.close();await new Promise(resolve=>server.close(resolve));}
 });

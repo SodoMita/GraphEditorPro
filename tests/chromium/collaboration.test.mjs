@@ -30,3 +30,35 @@ test('two browser sessions share a graph only after send',async t=>{
   await b.click('#collabReload'); await b.locator('[data-dialog-ok]').click();
   assert.equal(await b.inputValue('#docTitleInput'),'From browser');
 });
+
+test('remote autosave changes cannot disable a different browser autosave',async t=>{
+  const token='collaboration-browser-test-token';
+  const server=await createCollaborationServer({token}); await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const dir=process.env.BROWSER_DIR;
+  const browser=await chromium.launch(dir ? {executablePath:join(dir,'chromium'),env:{...process.env,LD_LIBRARY_PATH:join(dir,'lib'),FONTCONFIG_FILE:join(dir,'fonts.conf')}} : {channel:'chrome'});
+  t.after(()=>browser.close());
+  const a=await (await browser.newContext()).newPage(), b=await (await browser.newContext()).newPage();
+  const url=`http://127.0.0.1:${server.address().port}/`;
+  await Promise.all([a.goto(url),b.goto(url)]);
+  for(const page of [a,b]){
+    await page.click('#btnMenu'); await page.click('#tab-data');
+    await page.locator('#panel-data details').first().locator('summary').click();
+    await page.fill('#collabToken',token); await page.click('#collabConnect');
+    await page.locator('#collabSend:enabled').waitFor();
+  }
+  await a.fill('#docTitleInput','Initial'); await a.click('#collabSend');
+  await b.getByText(/local edits are safe/).waitFor({timeout:10000});
+  await b.click('#collabReload'); await b.locator('[data-dialog-ok]').click();
+  assert.equal(await b.locator('#optAutosave').isChecked(),true);
+  await a.locator('#optAutosave').evaluate(el=>{ el.checked=false; el.dispatchEvent(new Event('change',{bubbles:true})); });
+  await a.fill('#docTitleInput','Remote change'); await a.locator('#collabSend:enabled').click();
+  await a.getByText('Connected · revision 2').waitFor();
+  await b.getByText('Connected · revision 2').waitFor({timeout:10000});
+  assert.equal(await b.locator('#optAutosave').isChecked(),true);
+  assert.notEqual(await b.evaluate(()=>localStorage.getItem('graph-editor-pro-autosave')),'false');
+  await b.fill('#docTitleInput','Unsent local edit');
+  await b.reload();
+  assert.equal(await b.inputValue('#docTitleInput'),'Unsent local edit');
+  assert.equal(await b.locator('#optAutosave').isChecked(),true);
+});

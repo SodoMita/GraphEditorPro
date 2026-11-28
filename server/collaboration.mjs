@@ -10,12 +10,34 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
 
+// The loader treats falsy numeric/boolean node IDs as missing, unlike the
+// patch core. Require the loader's wire spelling everywhere instead.
+function identityProblem(patch) {
+  if (!record(patch)) return null; // the patch core reports malformed shapes
+  for (const [group, fields] of [['nodes',['id']], ['edges',['id','from','to']]]) {
+    if (!Array.isArray(patch[group])) continue;
+    for (const entity of patch[group]) {
+      if (!record(entity)) continue;
+      for (const field of fields) {
+        if (Object.hasOwn(entity, field) && typeof entity[field] !== 'string') return `${group}.${field} must be a string`;
+      }
+    }
+  }
+  return null;
+}
+function stripLocalPreferences(graph) {
+  if (record(graph.settings)) delete graph.settings.autosave;
+  return graph;
+}
+
 /** Validate a complete document using the same transactional patch core as paste. */
 export function validateGraph(graph) {
   if (!record(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return 'graph must contain nodes and edges arrays';
   if (graph.nodes.length > GraphPatchCore.MAX_GRAPH_NODES || graph.edges.length > GraphPatchCore.MAX_GRAPH_EDGES) return 'graph exceeds entity limits';
   for (const name of ['settings', 'graphCustom']) if (graph[name] !== undefined && !record(graph[name])) return `invalid ${name}`;
   if (graph.customAttributes !== undefined && !Array.isArray(graph.customAttributes)) return 'invalid customAttributes';
+  const identities = identityProblem(graph);
+  if (identities) return identities;
   try {
     const target = {nodes: [], edges: [], nextNode: 1, nextEdge: 1, customAttributes: graph.customAttributes || []};
     const result = GraphPatchCore.applyServerChange(target, {id:'validate', revision:1, patch:{nodes:graph.nodes, edges:graph.edges}});
@@ -34,6 +56,7 @@ export async function createCollaborationServer({token, file, htmlFile = 'index.
       const loaded = JSON.parse(await readFile(file, 'utf8'));
       if (!record(loaded) || !Number.isSafeInteger(loaded.revision) || loaded.revision < 0 || !Array.isArray(loaded.changes) || (loaded.graph !== null && validateGraph(loaded.graph))) throw new Error('Invalid collaboration data');
       doc = loaded;
+      if (doc.graph) stripLocalPreferences(doc.graph);
     } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
   let queue = Promise.resolve();
@@ -81,9 +104,11 @@ export async function createCollaborationServer({token, file, htmlFile = 'index.
           graph = input.graph;
           const problem = validateGraph(graph);
           if (problem) return {status:400, body:{error:problem}};
-          graph = clone(graph);
+          graph = stripLocalPreferences(clone(graph));
         } else {
           if (!doc.graph) return {status:409, body:{error:'initialize the graph first', revision:doc.revision}};
+          const identities = identityProblem(input.patch);
+          if (identities) return {status:400, body:{error:identities}};
           graph = clone(doc.graph);
           const applied = GraphPatchCore.applyServerChange(graph, {id:input.changeId, revision:doc.revision+1, patch:input.patch});
           if (applied.status !== 'applied') return {status:400, body:{error:applied.reason || applied.status}};
