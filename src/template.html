@@ -524,6 +524,21 @@
 
           <!-- ================= DATA ================= -->
           <section id="panel-data" class="tab-panel" role="tabpanel" aria-labelledby="tab-data" aria-hidden="true">
+            <details class="section">
+              <summary class="section-title" data-i18n="collab_title">Collaboration server</summary>
+              <div class="sec-body">
+                <p class="tiny muted" data-i18n="collab_help">Connect to this server to receive updates automatically. Send publishes the entire graph; unsent edits are never overwritten automatically.</p>
+                <label class="field" for="collabToken"><span data-i18n="collab_token">Access token</span><input id="collabToken" type="password" autocomplete="off"></label>
+                <div class="row" style="margin-top:8px">
+                  <button id="collabConnect" class="btn small" data-i18n="collab_connect">Connect</button>
+                  <button id="collabSend" class="btn small good" disabled data-i18n="collab_send">Send edits</button>
+                  <button id="collabReload" class="btn small" disabled data-i18n="collab_reload">Use server graph</button>
+                  <button id="collabDisconnect" class="btn small" disabled data-i18n="collab_disconnect">Disconnect</button>
+                </div>
+                <p id="collabStatus" class="tiny muted" role="status" aria-live="polite" data-i18n="collab_offline">Offline</p>
+              </div>
+            </details>
+
 
             <details class="section" open>
               <summary class="section-title"><span data-i18n="custom_attributes">Custom attributes</span></summary>

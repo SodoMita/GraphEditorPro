@@ -11,7 +11,7 @@ test('generated deliverable is one self-contained HTML document', () => {
   assert.equal((html.match(/<style\b/gi) ?? []).length, 1);
   assert.doesNotMatch(html, /<script\b[^>]*\bsrc\s*=/i);
   assert.doesNotMatch(html, /<link\b[^>]*\brel\s*=\s*["']?stylesheet/i);
-  assert.doesNotMatch(html, /\bfetch\s*\(/);
+  assert.equal((html.match(/\bfetch\s*\(/g) ?? []).length, 1, 'only the opt-in collaboration client can make requests');
   assert.doesNotMatch(html, /\bXMLHttpRequest\b/);
   assert.doesNotMatch(html, /\bWebSocket\b/);
 });

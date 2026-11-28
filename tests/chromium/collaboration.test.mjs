@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {chromium} from 'playwright';
+import {createCollaborationServer} from '../../server/collaboration.mjs';
+
+test('two browser sessions share a graph only after send',async t=>{
+  const token='collaboration-browser-test-token';
+  const server=await createCollaborationServer({token});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const dir=process.env.BROWSER_DIR;
+  const browser=await chromium.launch(dir ? {executablePath:join(dir,'chromium'),env:{...process.env,LD_LIBRARY_PATH:join(dir,'lib'),FONTCONFIG_FILE:join(dir,'fonts.conf')}} : {channel:'chrome'});
+  t.after(()=>browser.close());
+  const first=await browser.newContext(), second=await browser.newContext();
+  const a=await first.newPage(), b=await second.newPage();
+  const url=`http://127.0.0.1:${server.address().port}/`;
+  await Promise.all([a.goto(url),b.goto(url)]);
+  for(const page of [a,b]){
+    await page.click('#btnMenu'); await page.click('#tab-data');
+    await page.locator('#panel-data details').first().locator('summary').click();
+    await page.fill('#collabToken',token); await page.click('#collabConnect');
+    await page.locator('#collabSend:enabled').waitFor();
+  }
+  await a.fill('#docTitleInput','From browser');
+  await a.click('#collabSend');
+  await a.getByText('Connected · revision 1').waitFor();
+  // The second initial graph is intentionally protected until the user accepts it.
+  await b.getByText(/local edits are safe/).waitFor({timeout:10000});
+  await b.click('#collabReload'); await b.locator('[data-dialog-ok]').click();
+  assert.equal(await b.inputValue('#docTitleInput'),'From browser');
+});

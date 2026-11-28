@@ -25,8 +25,11 @@ for (const [pattern, label] of forbiddenAssets) {
   check(!pattern.test(html), `output contains an ${label}`);
 }
 
+// The sole network capability is the explicitly connected, same-origin client.
+check((html.match(/\bfetch\s*\(/g) ?? []).length === 1 && html.includes("fetch('/api/graph',"),
+  'only the opt-in same-origin collaboration request is allowed');
+
 const forbiddenNetworkApis = [
-  [/\bfetch\s*\(/, 'fetch'],
   [/\bXMLHttpRequest\b/, 'XMLHttpRequest'],
   [/\bWebSocket\b/, 'WebSocket'],
   [/\bEventSource\b/, 'EventSource'],
@@ -54,4 +57,4 @@ if (failures.length) {
   throw new Error(`Static output validation failed:\n- ${failures.join('\n- ')}`);
 }
 
-console.log('Static output check passed: one HTML file, all assets inline, no network APIs.');
+console.log('Static output check passed: one HTML file, all assets inline, network access is opt-in.');
