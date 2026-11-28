@@ -88,3 +88,32 @@ test('a separately hosted editor connects to the address supplied by the user',a
   const response=await fetch(address+'/api/graph',{headers:{Authorization:`Bearer ${token}`}});
   assert.equal((await response.json()).graph.title,'Cross origin document');
 });
+
+test('same-origin editor can send through a proxy with an empty CORS allowlist',async t=>{
+  const {createServer,request}=await import('node:http');
+  const {readFile}=await import('node:fs/promises');
+  const html=await readFile('index.html'), token='collaboration-browser-test-token';
+  const backend=await createCollaborationServer({token,allowedOrigins:[]});
+  await new Promise(resolve=>backend.listen(0,'127.0.0.1',resolve));
+  const proxy=createServer((req,res)=>{
+    if(req.url !== '/api/graph'){res.writeHead(200,{'Content-Type':'text/html'});res.end(html);return;}
+    const upstream=request({host:'127.0.0.1',port:backend.address().port,path:req.url,method:req.method,headers:req.headers}, response=>{
+      res.writeHead(response.statusCode,response.headers); response.pipe(res);
+    });
+    upstream.on('error',()=>{res.writeHead(502);res.end();}); req.pipe(upstream);
+  });
+  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
+  t.after(()=>Promise.all([new Promise(resolve=>proxy.close(resolve)),new Promise(resolve=>backend.close(resolve))]));
+  const dir=process.env.BROWSER_DIR;
+  const browser=await chromium.launch(dir ? {executablePath:join(dir,'chromium'),env:{...process.env,LD_LIBRARY_PATH:join(dir,'lib'),FONTCONFIG_FILE:join(dir,'fonts.conf')}} : {channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage(), origin=`http://127.0.0.1:${proxy.address().port}`;
+  await page.goto(origin+'/'); await page.click('#btnMenu'); await page.click('#tab-data');
+  await page.locator('#panel-data details').first().locator('summary').click();
+  await page.fill('#collabAddress',origin); await page.fill('#collabToken',token); await page.click('#collabConnect');
+  await page.locator('#collabSend:enabled').waitFor();
+  await page.fill('#docTitleInput','Same origin'); await page.click('#collabSend');
+  await page.getByText('Connected · revision 1').waitFor();
+  const result=await fetch(origin+'/api/graph',{headers:{Authorization:`Bearer ${token}`}});
+  assert.equal((await result.json()).graph.title,'Same origin');
+});

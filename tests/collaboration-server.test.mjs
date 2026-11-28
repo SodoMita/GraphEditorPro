@@ -117,3 +117,36 @@ test('default server permits cross-origin requests but still requires the token'
     assert.equal(request.status,401); assert.equal(request.headers.get('access-control-allow-origin'),'*');
   } finally {await new Promise(resolve=>server.close(resolve));}
 });
+
+test('same-origin requests work with an empty origin allowlist without trusting forwarded headers',async()=>{
+  const server=await createCollaborationServer({token,allowedOrigins:[]});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const base=`http://127.0.0.1:${server.address().port}`, url=base+'/api/graph';
+  try {
+    assert.equal((await fetch(url,{headers:{Authorization:`Bearer ${token}`}})).status,200);
+    const put=await fetch(url,{method:'PUT',headers:{Origin:base,Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({baseRevision:0,changeId:'same',graph})});
+    assert.equal(put.status,200);
+    const differentScheme=await fetch(url,{headers:{Origin:base.replace('http:','https:'),'X-Forwarded-Proto':'https',Authorization:`Bearer ${token}`}});
+    assert.equal(differentScheme.status,403, 'untrusted forwarded protocol cannot establish same origin');
+    const differentPort=await fetch(url,{headers:{Origin:'http://127.0.0.1:9',Authorization:`Bearer ${token}`}});
+    assert.equal(differentPort.status,403);
+    const nullOrigin=await fetch(url,{headers:{Origin:'null',Authorization:`Bearer ${token}`}});
+    assert.equal(nullOrigin.status,403);
+    const noAuth=await fetch(url,{headers:{Origin:base}}); assert.equal(noAuth.status,401);
+  } finally {await new Promise(resolve=>server.close(resolve));}
+});
+
+test('a configured public origin supports TLS-terminating proxies without trusting forwarded headers',async()=>{
+  for(const invalid of ['*','null','https://example.com/path','https://u:p@example.com','not-a-url'])
+    await assert.rejects(createCollaborationServer({token,allowedOrigins:[],publicOrigin:invalid}),/publicOrigin/);
+  const server=await createCollaborationServer({token,allowedOrigins:[],publicOrigin:'https://graphs.example.com'});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}/api/graph`;
+  try {
+    const headers={Origin:'https://graphs.example.com',Authorization:`Bearer ${token}`,'Content-Type':'application/json'};
+    const put=await fetch(url,{method:'PUT',headers,body:JSON.stringify({baseRevision:0,changeId:'proxied',graph})});
+    assert.equal(put.status,200);
+    const reject=await fetch(url,{headers:{Origin:'https://evil.example','X-Forwarded-Host':'evil.example','X-Forwarded-Proto':'https',Authorization:`Bearer ${token}`}});
+    assert.equal(reject.status,403);
+  } finally {await new Promise(resolve=>server.close(resolve));}
+});

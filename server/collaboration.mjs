@@ -47,9 +47,14 @@ export function validateGraph(graph) {
 }
 
 /** Create a server with an optional atomic JSON persistence file. Call .listen() yourself. */
-export async function createCollaborationServer({token, file, allowedOrigins = ['*']} = {}) {
+export async function createCollaborationServer({token, file, allowedOrigins = ['*'], publicOrigin} = {}) {
   if (!Array.isArray(allowedOrigins) || allowedOrigins.some(origin => typeof origin !== 'string')) throw new TypeError('allowedOrigins must be an array of strings');
   if (typeof token !== 'string' || token.length < 16) throw new Error('A token of at least 16 characters is required');
+  if (publicOrigin !== undefined) {
+    let valid = false;
+    try { const u = new URL(publicOrigin); valid = ['http:', 'https:'].includes(u.protocol) && u.origin === publicOrigin; } catch {}
+    if (!valid) throw new TypeError('publicOrigin must be an exact HTTP or HTTPS origin');
+  }
   const expectedToken = Buffer.from(hash(token), 'hex');
   let doc = {revision:0, graph:null, changes:[]};
   if (file) {
@@ -83,7 +88,16 @@ export async function createCollaborationServer({token, file, allowedOrigins = [
       if (origin) {
         let valid = origin === 'null';
         if (!valid) { try { const u = new URL(origin); valid = ['http:', 'https:'].includes(u.protocol) && u.origin === origin; } catch {} }
-        if (!valid || (!allowedOrigins.includes('*') && !allowedOrigins.includes(origin))) return respond(res, 403, {error:'cross-origin request denied'});
+        // Direct connections use the actual socket scheme and Host. An HTTPS
+        // reverse proxy can declare its public origin explicitly; never trust
+        // client-controlled Forwarded / X-Forwarded-* headers implicitly.
+        let directOrigin = '';
+        try {
+          const requestOrigin = new URL(`${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host}`);
+          if (!requestOrigin.username && !requestOrigin.password && requestOrigin.pathname === '/' && !requestOrigin.search && !requestOrigin.hash) directOrigin = requestOrigin.origin;
+        } catch {}
+        const sameOrigin = origin !== 'null' && (origin === directOrigin || origin === publicOrigin);
+        if (!valid || (!sameOrigin && !allowedOrigins.includes('*') && !allowedOrigins.includes(origin))) return respond(res, 403, {error:'cross-origin request denied'});
         res.setHeader('Access-Control-Allow-Origin', allowedOrigins.includes('*') ? '*' : origin);
         res.setHeader('Vary', 'Origin');
       }
