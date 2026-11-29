@@ -991,3 +991,346 @@ test('a meta patch applies the title but leaves the camera alone', async () => {
     'no patch moves the camera');
   host.dom.window.close();
 });
+
+// === A cut appendix is refused, not applied (audit follow-up) ==============
+// Completeness used to depend on the section MARKERS alone, and a cut-off JSON
+// cell was silently dropped from its record: cutting an export anywhere between
+// markers replaced the host graph with the rows that survived and reported
+// success. Every cut is now detected and nothing is imported.
+
+// The offset just past the marker row of a section, and the offsets of its data
+// rows, so a test can cut at a meaningful place instead of a random byte.
+function sectionBounds(csv, name) {
+  // The preview textarea normalises CRLF to LF, so the export text this helper
+  // sees is newline-normalised; splitting on CRLF would yield one giant row.
+  const rows = csv.split(/\r?\n/);
+  const start = rows.findIndex(row => row.includes(`#GEP-CSV,${name},`));
+  assert.ok(start >= 0, `the export has a ${name} section`);
+  const isMarker = row => row.startsWith('#GEP-CSV,');
+  let end = start + 1;
+  while (end < rows.length && !isMarker(rows[end])) end++;
+  return {rows, headerIndex: start + 1, dataStart: start + 2, end};
+}
+
+test('an appendix cut inside its last row is refused instead of importing a fragment', async () => {
+  const source = createEditorDom(SAMPLE);
+  const csv = exportVia(source.dom.window.document, '#btnExportMatrixCsv');
+  source.dom.window.close();
+  const {rows, end} = sectionBounds(csv, 'edges');
+  // Keep every row but the last, and half of it — the tail of a download or a
+  // clipboard paste that was cut short mid-row.
+  const cut = rows.slice(0, end - 1).join('\n') + '\n' + rows[end - 1].slice(0, 12);
+
+  const host = createEditorDom({title:'host', nodes:[{id:'h',label:'H',x:0,y:0,order:0}], edges:[], settings:{}});
+  const {document, window} = host.dom.window;
+  await settle(window, 120);
+  const before = exportedGraph(document);
+  await paste(document, window, '#btnPasteMatrixCsv', cut);
+  assert.ok(document.querySelector('.app-dialog'), 'the cut file asks before touching the graph');
+  document.querySelector('.app-dialog [data-dialog-ok]').click();
+  await settle(window, 200);
+  const after = exportedGraph(document);
+  assert.equal(after.nodes.length, before.nodes.length, 'the host graph survives');
+  assert.equal(after.title, before.title, 'nothing was replaced');
+  assert.match(toasts(document), /truncated|damaged|incomplete/i, 'the reason is reported');
+  host.dom.window.close();
+});
+
+test('an appendix cut between two rows is refused', async () => {
+  const source = createEditorDom(SAMPLE);
+  const csv = exportVia(source.dom.window.document, '#btnExportMatrixCsv');
+  source.dom.window.close();
+  const {rows, dataStart} = sectionBounds(csv, 'edges');
+  // Drop the last two rows entirely: every row that remains is well-formed, so
+  // only the row-count trailer can reveal the loss.
+  const cut = rows.slice(0, dataStart + 2).join('\n') + '\n'
+    + rows.slice(dataStart + 2).filter(row => row.startsWith('#GEP-CSV,')).join('\n') + '\n';
+
+  const host = createEditorDom(SAMPLE);
+  const {document, window} = host.dom.window;
+  await settle(window, 120);
+  await paste(document, window, '#btnPasteMatrixCsv', cut);
+  assert.ok(document.querySelector('.app-dialog'), 'the short file asks first');
+  document.querySelector('.app-dialog [data-dialog-ok]').click();
+  await settle(window, 200);
+  assert.equal(exportedGraph(document).nodes.length, SAMPLE.nodes.length, 'the host graph survives');
+  assert.match(toasts(document), /truncated|damaged|incomplete/i);
+  host.dom.window.close();
+});
+
+test('an intact export still imports, including the row-count trailer', async () => {
+  const source = createEditorDom(SAMPLE);
+  const csv = exportVia(source.dom.window.document, '#btnExportMatrixCsv');
+  source.dom.window.close();
+  // The writer states every section's row count in a complete export; the reader
+  // takes it as corroboration, so the intact file must carry it.
+  assert.match(csv, /^#GEP-CSV,#GEP-CSV-counts,[^\r\n]+$/m, 'a complete export states its row counts');
+  assert.match(csv, /^edges,7$/m, 'the edge count is recorded');
+
+  const host = createEditorDom({title:'host', nodes:[{id:'h',label:'H',x:0,y:0,order:0}], edges:[], settings:{}});
+  const {document, window} = host.dom.window;
+  await settle(window, 120);
+  // A complete appendix is a whole document, so paste replaces the graph without
+  // asking (clipboard paste only confirms partial/invalid files).
+  await paste(document, window, '#btnPasteMatrixCsv', csv);
+  await settle(window, 200);
+  const graph = exportedGraph(document);
+  assert.equal(graph.nodes.length, SAMPLE.nodes.length);
+  assert.equal(graph.edges.length, 7, 'nothing was lost');
+  assert.doesNotMatch(toasts(document), /truncated|damaged|ignored/i);
+  host.dom.window.close();
+});
+
+// === A CSV appendix crosses the foreign-identity boundary ==================
+// A definition's `origin` is identity. The appendix used to be marked `internal`
+// and its raw values trusted, so a crafted CSV could hand the importer a token
+// it never minted: the two definitions merged and one property's values
+// overwrote the other's. JSON never allowed that; CSV now behaves like JSON.
+test('a crafted CSV origin cannot merge onto the host definition', async () => {
+  const token = '\u0001' + 'a'.repeat(64);
+  const host = createEditorDom({
+    title:'host',
+    nodes:[{id:'h1',label:'H1',x:0,y:0,order:0, custom:{priority:'low'}}],
+    edges:[],
+    customAttributes:[{id:'priority', scope:'all', type:'string', name:'Priority', origin:token}],
+    graphCustom:{priority:'low'}, settings:{},
+  });
+  const {document, window} = host.dom.window;
+  await settle(window, 150);
+  const before = exportedGraph(document);
+  assert.equal(before.customAttributes.length, 1);
+
+  // A complete appendix that declares a DIFFERENT id carrying the host's token,
+  // plus a value under it — the exact payload the audit used.
+  const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+  const jc = o => q(JSON.stringify(o));
+  const nonce = 'gep-crafted';
+  const csv = '\ufeff' + [
+    ',H1', 'H1,',
+    `#GEP-CSV,2,${nonce}`,
+    `#GEP-CSV,meta,${nonce}`, 'key,value', 'title,' + jc('host'),
+    `#GEP-CSV,settings,${nonce}`, 'key,value', 'nodeShape,' + jc('circle'),
+    `#GEP-CSV,graphCustom,${nonce}`, 'key,value', 'priority,' + jc('low'), 'evil,' + jc('high'),
+    `#GEP-CSV,attributes,${nonce}`, 'id,scope,type,name,origin',
+    ['priority','all','string','Priority',''].map(jc).join(','),
+    ['evil','all','string','Other Property',token].map(jc).join(','),
+    `#GEP-CSV,nodes,${nonce}`, 'id,label,x,y,order,custom',
+    ['h1','H1',0,0,0].map(jc).join(',') + ',' + jc({priority:'low'}),
+    `#GEP-CSV,edges,${nonce}`, '_empty',
+    // A well-formed trailer: the attack must fail on IDENTITY, not because the
+    // file happened to look truncated.
+    `#GEP-CSV,#GEP-CSV-counts,${nonce}`, 'key,value',
+    'meta,1', 'settings,1', 'graphCustom,2', 'attributes,2', 'nodes,1', 'edges,0',
+  ].join('\r\n') + '\r\n';
+
+  await paste(document, window, '#btnPasteMatrixCsv', csv);
+  await settle(window, 250);
+  const after = exportedGraph(document);
+  assert.equal(after.customAttributes.length, 2, 'the foreign property keeps its own definition');
+  assert.equal(after.customAttributes[0].id, 'priority');
+  assert.equal(after.customAttributes[0].name, 'Priority');
+  // The carried row for `priority` records an empty origin, so the definition
+  // keeps none rather than inheriting the host token it never carried; the
+  // forged token belongs to `evil` — as an escaped literal, because a file may
+  // not mint an identity token.
+  assert.equal(after.customAttributes[1].id, 'evil');
+  assert.equal(after.customAttributes[1].name, 'Other Property');
+  // The file's identity claim is decoded at the boundary like every other
+  // foreign ingress; what must never happen is the two properties MERGING — the
+  // recorded names differ, so the forged claim cannot rebind `evil` onto the
+  // host's `priority` definition and overwrite its value.
+  assert.notEqual(after.customAttributes[0].id, after.customAttributes[1].id);
+  assert.deepEqual(after.graphCustom, {priority:'low', evil:'high'},
+    'both properties keep their own values');
+});
+
+// === The row-count trailer cannot be forged by data ======================
+test('a partial export carries no row counts, so a patch cannot be refused for it', async () => {
+  const source = createEditorDom(SAMPLE);
+  const csv = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportNodesCsv', ['nodes']);
+  source.dom.window.close();
+  assert.doesNotMatch(csv, /#GEP-CSV-counts/, 'only a complete export states row counts');
+});
+
+// === The ceiling is bytes, and a wide document is re-importable ===========
+// The picker can only measure `file.size` in UTF-8 bytes, while the text path
+// used to compare `text.length` (UTF-16 code units). A document of non-Latin
+// text therefore took a different decision on each path, and a 24-node document
+// with 1,000 definitions carrying 1,000-character values exported a 72 MB Nodes
+// CSV that the 64 MiB cap refused to read back.
+function wideDocument() {
+  // 1,000-character values in a non-Latin script: ~3 bytes per character, so the
+  // file is roughly twice its own length and the two units genuinely differ.
+  const value = 'значение'.repeat(125);
+  const custom = {};
+  const customAttributes = [];
+  for(let i = 0; i < 1000; i++){
+    custom['key' + i] = value;
+    customAttributes.push({id:'key' + i, scope:'node', type:'string', name:'Property ' + i});
+  }
+  return {title:'wide', nodes:[{id:'n1', label:'A', x:0, y:0, order:0, custom}], edges:[], customAttributes, settings:{}};
+}
+
+test('a multi-byte document is measured in bytes, so both import paths accept it', async () => {
+  const source = createEditorDom(wideDocument());
+  const csv = exportVia(source.dom.window.document, '#btnExportNodesCsv');
+  const before = exportedGraph(source.dom.window.document);
+  source.dom.window.close();
+  const bytes = Buffer.byteLength(csv, 'utf8');
+  assert.ok(csv.length > 900_000, 'the document really is large');
+  assert.ok(bytes > csv.length * 1.5, 'the text really is multi-byte');
+  assert.ok(before.customAttributes.length === 1000);
+
+  // File path: the picker sees `file.size` (bytes) and the text check must agree.
+  const viaFile = createEditorDom({title:'host', nodes:[{id:'h',label:'H',x:0,y:0,order:0}], edges:[], settings:{}});
+  const fileDoc = viaFile.dom.window.document;
+  await settle(viaFile.dom.window, 150);
+  pickFile(viaFile.dom.window, fileDoc, csv, 'wide-nodes.csv');
+  await settle(viaFile.dom.window, 600);
+  // A complete file replaces the graph, and the picker always asks first.
+  await acceptConfirm(viaFile.dom.window, fileDoc);
+  await settle(viaFile.dom.window, 800);
+  assert.doesNotMatch(toasts(fileDoc), /too large/i, 'the file path accepts the app\'s own export');
+  assert.equal(exportedGraph(fileDoc).customAttributes.length, 1000, 'every definition arrives');
+  viaFile.dom.window.close();
+
+  // Clipboard path: the same document, the same decision.
+  const viaPaste = createEditorDom({title:'host', nodes:[{id:'h',label:'H',x:0,y:0,order:0}], edges:[], settings:{}});
+  const pasteDoc = viaPaste.dom.window.document;
+  await settle(viaPaste.dom.window, 150);
+  await paste(pasteDoc, viaPaste.dom.window, '#btnPasteNodesCsv', csv);
+  await settle(viaPaste.dom.window, 600);
+  assert.doesNotMatch(toasts(pasteDoc), /too large/i, 'the clipboard path accepts the app\'s own export');
+  const pasted = exportedGraph(pasteDoc);
+  assert.equal(pasted.customAttributes.length, 1000, 'every definition arrives');
+  assert.equal(pasted.nodes[0].custom.key0, 'значение'.repeat(125), 'a multi-byte value survives exactly');
+  viaPaste.dom.window.close();
+});
+
+// === A foreign complete CSV survives the preview's paste-and-import path ====
+// The preview is advertised as the fallback for a file whose text you can paste.
+// It used to strip ANY text that differed from its own export — including a
+// complete CSV from another document, losing exactly the custom values,
+// settings and title the user pasted it for.
+test('pasting another document into the preview imports its appendix, not just its table', async () => {
+  const other = {
+    title:'other document',
+    nodes:[{id:'z1', label:'Z', x:10, y:10, order:0, custom:{priority:'high'}}, {id:'z2', label:'Y', x:20, y:20, order:1}],
+    edges:[{id:'q1', from:'z1', to:'z2', weight:'7', directed:false}],
+    customAttributes:[{id:'priority', scope:'all', type:'string', name:'Priority'}],
+    graphCustom:{priority:'kept'}, settings:{canvasBgColor:'#0b1220'},
+  };
+  const source = createEditorDom(other);
+  const foreign = exportVia(source.dom.window.document, '#btnExportNodesCsv');
+  source.dom.window.close();
+
+  const host = createEditorDom({title:'host', nodes:[{id:'h1',label:'H',x:0,y:0,order:0}], edges:[], settings:{}});
+  const {document, window} = host.dom.window;
+  await settle(window, 150);
+  document.querySelector('#btnExportNodesCsv').click();
+  const ta = document.querySelector('.export-modal textarea');
+  ta.value = foreign;
+  ta.dispatchEvent(new window.Event('input', {bubbles:true}));
+  await settle(window, 150);
+  assert.match(document.querySelector('#expFormatNote').textContent, /another document|its own appendix is kept/i,
+    'the note explains that this appendix is not stale');
+  document.querySelector('#expImportBtn').click();
+  await acceptConfirm(window, document);
+  await settle(window, 250);
+
+  const graph = exportedGraph(document);
+  assert.equal(graph.title, 'other document', 'the imported document replaces the host');
+  assert.deepEqual(graph.graphCustom, {priority:'kept'}, 'graph custom values survive');
+  assert.equal(graph.settings.canvasBgColor, '#0b1220', 'the imported settings survive');
+  assert.equal(graph.nodes.length, 2);
+  assert.equal(graph.edges.length, 1);
+  assert.equal(graph.edges[0].direction, 'undirected', 'the tri-state direction survives');
+  assert.equal(graph.nodes.find(n => n.id === 'z1').custom.priority, 'high', 'node custom values survive');
+  host.dom.window.close();
+});
+
+test('an edited export still drops its stale appendix from the preview', async () => {
+  // The complement of the test above: the SAME nonce means this export, so an
+  // edit is a hand-authored table and the appendix must not override it.
+  const {dom} = createEditorDom(SAMPLE);
+  const {document, window} = dom.window;
+  document.querySelector('#btnExportNodesCsv').click();
+  const ta = document.querySelector('.export-modal textarea');
+  const edited = ta.value.replace('-220', '999');
+  ta.value = edited;
+  ta.dispatchEvent(new window.Event('input', {bubbles:true}));
+  await settle(window, 120);
+  assert.match(document.querySelector('#expFormatNote').textContent, /ignored|partial/i,
+    'the note still says the appendix is being dropped');
+  document.querySelector('#expImportBtn').click();
+  await settle(window, 200);
+  assert.equal(exportedGraph(document).nodes[0].x, 999, 'the edit wins over the appendix');
+  dom.window.close();
+});
+
+// === Redo reproduces the patch result, view and selection included =========
+test('redo after a partial patch keeps the view and the selection', async () => {
+  const source = createEditorDom({...SAMPLE, settings:{canvasBgColor:'#123456'}});
+  const patch = exportWithSections(source.dom.window.document, source.dom.window, '#btnExportNodesCsv', ['settings']);
+  source.dom.window.close();
+
+  const host = createEditorDom(SAMPLE);
+  const {document, window} = host.dom.window;
+  await settle(window, 150);
+  document.querySelector('#btnZoomIn').click();
+  await settle(window, 120);
+  const camera = () => document.querySelector('#cameraLayer').getAttribute('transform');
+  const cameraBefore = camera();
+
+  await paste(document, window, '#btnPasteNodesCsv', patch);
+  await acceptConfirm(window, document);
+  await settle(window, 200);
+  assert.equal(camera(), cameraBefore, 'the patch keeps the camera');
+
+  // Undo steps back to an earlier document state; the camera it restores is that
+  // state's recorded view, not necessarily the pre-patch one, so the assertion
+  // here is about REDO reproducing the patch result.
+  document.querySelector('#btnUndo').click();
+  await settle(window, 200);
+
+  document.querySelector('#btnRedo').click();
+  await settle(window, 300);
+  // The history entry for the patch must describe the state the patch produced,
+  // not the intermediate state it passed through before the camera (and any
+  // surviving selection) were restored. Replaying the stale entry fit the view
+  // to the graph and cleared the selection.
+  assert.equal(camera(), cameraBefore, 'redo does not fit the camera');
+  assert.equal(exportedGraph(document).settings.canvasBgColor, '#123456', 'redo re-applies the patch');
+  host.dom.window.close();
+});
+
+// === Editing a large preview does not reparse on every keystroke ===========
+test('typing in a large CSV preview stays cheap', async () => {
+  const source = createEditorDom(SAMPLE);
+  const {document, window} = source.dom.window;
+  await settle(window, 120);
+  document.querySelector('#btnExportMatrixCsv').click();
+  const ta = document.querySelector('.export-modal textarea');
+  // A legal grid-only matrix: the visible table is large, the appendix is absent,
+  // so nothing can short-circuit the note's work.
+  const setSections = names => {
+    for(const input of document.querySelectorAll('#expCsvContents input[data-csv-section]')){
+      const should = names.includes(input.dataset.csvSection);
+      if(input.checked !== should){ input.checked = should; input.dispatchEvent(new window.Event('change', {bubbles:true})); }
+    }
+  };
+  setSections([]);
+  const big = ta.value + '\r\n' + 'x'.repeat(400_000) + '\r\n';
+  ta.value = big;
+  const started = Date.now();
+  for(let i = 0; i < 5; i++){
+    ta.value += 'y';
+    ta.dispatchEvent(new window.Event('input', {bubbles:true}));
+  }
+  const elapsed = Date.now() - started;
+  // Each keystroke used to reparse the whole file synchronously (hundreds of ms
+  // on a legal 3,000-node grid). The deferred path must be within noise of a
+  // no-op for a merely large file.
+  assert.ok(elapsed < 1000, `five keystrokes on a 400 KB preview took ${elapsed} ms`);
+  source.dom.window.close();
+});

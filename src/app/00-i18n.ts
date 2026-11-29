@@ -400,6 +400,30 @@ const I18N: I18nService = {
       en: 'The CSV appendix is incomplete: no readable document sections were found. Nothing was imported; re-export with at least one section.',
       ru: 'Дополнение CSV неполно: не найдено ни одного читаемого раздела. Импорт не выполнен; выполните экспорт хотя бы с одним разделом.'
     },
+    'csv_appendix_truncated': {
+      en: 'This CSV appendix is truncated: {sections} says how many rows it holds, but fewer arrived, so the file stops in the middle of the document (a cut-off copy or paste). Nothing was imported.',
+      ru: 'Дополнение CSV обрезано: раздел «{sections}» сообщает число строк, но пришло меньше — файл обрывается посередине документа (неполная копия или вставка). Импорт не выполнен.'
+    },
+    'csv_appendix_rows_mismatch': {
+      en: 'This CSV appendix is damaged: a section header does not match the rows that follow it. The file cannot be read reliably, so nothing was imported.',
+      ru: 'Дополнение CSV повреждено: заголовок раздела не соответствует следующим за ним строкам. Надёжно прочитать файл невозможно, поэтому импорт не выполнен.'
+    },
+    'csv_preview_foreign_note': {
+      en: 'This CSV came from another document, so its own appendix is kept: Import replaces the graph with exactly what it holds. The checkboxes apply to this document\'s export only, and Copy/Download of edited text still drops a stale appendix.',
+      ru: 'Этот CSV из другого документа, поэтому его собственное дополнение сохраняется: импорт заменяет граф ровно тем, что в нём записано. Флажки относятся только к экспорту текущего документа, а при копировании или скачивании изменённого текста устаревшее дополнение по-прежнему отбрасывается.'
+    },
+    'csv_preview_foreign_keys_missing': {
+      en: 'A complete CSV can restore the other document\'s definitions only when the definitions section is checked here, and this export does not include it. Tick "Custom attribute definitions" and export again.',
+      ru: 'Полностью восстановить определения другого документа можно, только если здесь включён раздел определений, а в этом экспорте его нет. Включите «Определения пользовательских атрибутов» и выполните экспорт заново.'
+    },
+    'csv_export_too_large': {
+      en: 'This document is larger than the {mb} MiB a CSV import accepts, so this export cannot be re-imported. Use JSON for a lossless copy, or export a clean grid / fewer sections.',
+      ru: 'Документ больше {mb} МиБ, которые принимает импорт CSV, поэтому этот экспорт не удастся импортировать обратно. Для копии без потерь используйте JSON или экспортируйте чистую таблицу либо меньше разделов.'
+    },
+    'csv_declared_count_ignored': {
+      en: 'The row counts in this appendix are inconsistent, so they were ignored and the file was imported as written.',
+      ru: 'Счётчики строк в дополнении несогласованы, поэтому они проигнорированы, а файл импортирован как есть.'
+    },
     'csv_grid_only_note': {
       en: 'This CSV contains only the visible table, so it opens as a clean grid in a spreadsheet and imports as a partial CSV. Keep all sections checked for a lossless app copy.',
       ru: 'В этом CSV только видимая таблица: в табличном редакторе она откроется чистой сеткой, а при импорте будет считаться неполным CSV. Для копии без потерь оставьте все разделы включёнными.'

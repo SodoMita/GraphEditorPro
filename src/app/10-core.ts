@@ -7,12 +7,23 @@
   // edge costs an indexed lookup plus a path rebuild (≈1–2 µs), so the budget
   // bounds per-frame work at a few milliseconds.
   const DRAG_LIVE_EDGE_LIMIT = 2000;
+  // Both ceilings are UTF-8 BYTES, not string length. The file picker can only
+  // measure `file.size` in bytes, so a character budget made the two checks
+  // disagree: a file of non-Latin text passed the picker and then failed the
+  // text check (or — worse — the reverse, on a UTF-16-heavy document), and the
+  // limit the user was shown depended on which path their file took. One unit
+  // for both keeps the message and the behaviour identical.
   const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
   // CSV has its own, larger ceiling: an app-owned CSV spells the document out
-  // twice (visible table + lossless appendix) in JSON cells, so the biggest
-  // document the caps below allow needs far more than 10 MiB. Foreign formats
-  // keep MAX_IMPORT_BYTES. See IMPORT_SIZE_LIMITS in 50-import-export.ts.
-  const MAX_CSV_IMPORT_BYTES = 64 * 1024 * 1024;
+  // twice (visible table + lossless appendix) in JSON cells, so the largest
+  // documents the caps below allow need far more than 10 MiB — a 24-node
+  // document with 1,000 definitions and 1,000-character values measured 72 MB.
+  // The budget is deliberately generous because no fixed cap can cover every
+  // wide document (2000 definitions x 3000 nodes has no meaningful upper
+  // bound); it is a memory guard against a hostile file, not a statement about
+  // what a graph may contain. Foreign formats keep MAX_IMPORT_BYTES. See
+  // IMPORT_SIZE_LIMITS in 50-import-export.ts.
+  const MAX_CSV_IMPORT_BYTES = 192 * 1024 * 1024;
   // sanitizeState keeps at most this many entities on load. Every path that
   // can append to the document (import, paste) must respect the same caps, or
   // the autosaved graph silently shrinks on the next reopen.
@@ -901,6 +912,20 @@
       appHistory.shift();
       appHistoryIndex--;
     }
+    updateUndoRedo();
+    saveSoon();
+  }
+  // Replace the newest entry with the CURRENT document. Used when a caller
+  // finishes producing the state an entry should describe after the entry was
+  // already recorded (a patch import restores the camera and selection after the
+  // graph is committed, and those are part of a snapshot).
+  function amendHistoryEntry(){
+    if(!appHistory.length) return;
+    flushPendingHistory();
+    const snap = snapshot();
+    historyBytes -= snapshotBytes(appHistory[appHistoryIndex]);
+    appHistory[appHistoryIndex] = snap;
+    historyBytes += snapshotBytes(snap);
     updateUndoRedo();
     saveSoon();
   }
