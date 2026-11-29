@@ -527,7 +527,8 @@
             <details class="section">
               <summary class="section-title" data-i18n="collab_title">Collaboration server</summary>
               <div class="sec-body">
-                <p class="tiny muted" data-i18n="collab_help">Connect to this server to receive updates automatically. Send publishes the entire graph; unsent edits are never overwritten automatically.</p>
+                <p class="tiny muted" data-i18n="collab_help">Enter a server address to receive updates automatically. Send publishes the entire graph; unsent edits are never overwritten automatically.</p>
+                <label class="field" for="collabAddress"><span data-i18n="collab_address">Server address</span><input id="collabAddress" type="url" placeholder="https://graph.example.com" autocomplete="url" spellcheck="false"></label>
                 <label class="field" for="collabToken"><span data-i18n="collab_token">Access token</span><input id="collabToken" type="password" autocomplete="off"></label>
                 <div class="row" style="margin-top:8px">
                   <button id="collabConnect" class="btn small" data-i18n="collab_connect">Connect</button>

@@ -21,6 +21,7 @@ function editor(url, savedGraph){
 }
 function editTitle(client,value){const input=client.document.querySelector('#docTitleInput'); input.value=value; input.dispatchEvent(new client.window.Event('input',{bubbles:true}));}
 async function connect(client, confirm=false){
+  client.document.querySelector('#collabAddress').value=client.window.location.origin;
   client.document.querySelector('#collabToken').value=token;
   client.document.querySelector('#collabConnect').click();
   if(confirm){await until(()=>client.document.querySelector('[data-dialog-ok]'),'connect dialog'); client.document.querySelector('form.app-dialog-card').dispatchEvent(new client.window.Event('submit',{bubbles:true,cancelable:true}));}
@@ -125,4 +126,26 @@ test('minimal server documents replace old document metadata and preserve local 
       assert.deepEqual(out.edges.map(e=>[e.from,e.to]),[['0','0']]);
     }
   } finally {a.dom.window.close();b.dom.window.close();await new Promise(resolve=>server.close(resolve));}
+});
+
+test('connect requires a valid explicit server address and never sends a token to an invalid URL',async()=>{
+  const server=await createCollaborationServer({token}); await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}/`, a=editor(url);
+  try {
+    await wait(100); a.document.querySelector('#collabToken').value=token;
+    for(const bad of ['', '/relative', 'javascript:alert(1)', 'https://user:pass@example.test', 'https://example.test/?secret=1', 'https://example.test/#frag']){
+      a.document.querySelector('#collabAddress').value=bad;
+      a.document.querySelector('#collabConnect').click(); await wait(30);
+      assert.match(a.document.querySelector('#collabStatus').textContent,/absolute HTTP or HTTPS/);
+      assert.deepEqual(a.requests,[]);
+    }
+    a.document.querySelector('#collabAddress').value=url;
+    a.document.querySelector('#collabConnect').click();
+    await until(()=>!a.document.querySelector('#collabSend').disabled,'valid connection');
+    assert.deepEqual(a.requests,['GET']);
+    assert.equal(a.document.querySelector('#collabAddress').disabled,true);
+    a.document.querySelector('#collabDisconnect').click();
+    assert.equal(a.document.querySelector('#collabAddress').disabled,false);
+    assert.equal(a.document.querySelector('#collabAddress').value,url);
+  } finally {a.dom.window.close();await new Promise(resolve=>server.close(resolve));}
 });

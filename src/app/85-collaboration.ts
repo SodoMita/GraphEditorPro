@@ -1,18 +1,19 @@
-  // Optional same-origin collaboration. No request or credential storage occurs
+  // Optional collaboration with an explicitly chosen server. No request or credential storage occurs
   // until the user connects; Send is explicit, receive polls only while connected.
   function wireCollaboration(){
     const token = $('#collabToken') as HTMLInputElement;
+    const address = $('#collabAddress') as HTMLInputElement;
     const connect = $('#collabConnect') as HTMLButtonElement;
     const send = $('#collabSend') as HTMLButtonElement;
     const reload = $('#collabReload') as HTMLButtonElement;
     const disconnect = $('#collabDisconnect') as HTMLButtonElement;
     const status = $('#collabStatus') as HTMLElement;
-    let active = false, busy = false, epoch = 0, revision = 0, baseline = '', secret = '', unsentInitial = false;
+    let active = false, busy = false, epoch = 0, revision = 0, baseline = '', secret = '', endpoint = '', unsentInitial = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let pending: {method:string; body:AnyRecord; graph:AnyRecord} | null = null;
     let requestController: AbortController | null = null;
     const message = (key:string, params?:AnyRecord) => { status.textContent = I18N.t(key, params); };
-    const buttons = () => { connect.disabled = active || busy; token.disabled = active || busy; send.disabled = !active || busy; reload.disabled = !active || busy; disconnect.disabled = !active; };
+    const buttons = () => { connect.disabled = active || busy; token.disabled = active || busy; address.disabled = active || busy; send.disabled = !active || busy; reload.disabled = !active || busy; disconnect.disabled = !active; };
     const localGraph = () => {
       const graph = JSON.parse(snapshot());
       // Camera, tools and selection belong to each user, not the shared graph.
@@ -80,7 +81,7 @@
       const controller = new AbortController(); requestController = controller;
       const timeout = setTimeout(() => controller.abort(), 15000);
       try {
-        const response = await fetch('/api/graph', {method, cache:'no-store', credentials:'omit', redirect:'error', signal:controller.signal,
+        const response = await fetch(endpoint, {method, cache:'no-store', credentials:'omit', redirect:'error', signal:controller.signal,
           headers:{'Authorization':'Bearer '+secret, ...(body ? {'Content-Type':'application/json'} : {})},
           ...(body ? {body:JSON.stringify(body)} : {})});
         const value = await response.json();
@@ -106,7 +107,12 @@
     };
     connect.addEventListener('click', async () => {
       if(active || busy) return;
-      if(!/^https?:$/.test(location.protocol)){ message('collab_error',{msg:'Open the editor from the collaboration server'}); return; }
+      try {
+        const url = new URL(address.value.trim());
+        if(!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
+        url.pathname = url.pathname.replace(/\/+$/, '') + '/api/graph';
+        endpoint = url.href;
+      } catch { message('collab_bad_address'); return; }
       if(!token.value){ message('collab_error',{msg:'Access token required'}); return; }
       secret=token.value; const generation=++epoch; busy=true; buttons();
       try {
@@ -163,7 +169,7 @@
       finally { busy=false; buttons(); later(); }
     });
     disconnect.addEventListener('click', () => {
-      epoch++; active=false; secret=''; pending=null; requestController?.abort(); if(timer) clearTimeout(timer); timer=null;
+      epoch++; active=false; secret=''; endpoint=''; pending=null; requestController?.abort(); if(timer) clearTimeout(timer); timer=null;
       token.value=''; message('collab_offline'); buttons();
     });
     buttons();

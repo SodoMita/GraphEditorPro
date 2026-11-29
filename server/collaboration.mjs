@@ -47,8 +47,14 @@ export function validateGraph(graph) {
 }
 
 /** Create a server with an optional atomic JSON persistence file. Call .listen() yourself. */
-export async function createCollaborationServer({token, file, htmlFile = 'index.html'} = {}) {
+export async function createCollaborationServer({token, file, allowedOrigins = ['*'], publicOrigin} = {}) {
+  if (!Array.isArray(allowedOrigins) || allowedOrigins.some(origin => typeof origin !== 'string')) throw new TypeError('allowedOrigins must be an array of strings');
   if (typeof token !== 'string' || token.length < 16) throw new Error('A token of at least 16 characters is required');
+  if (publicOrigin !== undefined) {
+    let valid = false;
+    try { const u = new URL(publicOrigin); valid = ['http:', 'https:'].includes(u.protocol) && u.origin === publicOrigin; } catch {}
+    if (!valid) throw new TypeError('publicOrigin must be an exact HTTP or HTTPS origin');
+  }
   const expectedToken = Buffer.from(hash(token), 'hex');
   let doc = {revision:0, graph:null, changes:[]};
   if (file) {
@@ -75,15 +81,32 @@ export async function createCollaborationServer({token, file, htmlFile = 'index.
   const server = createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://local').pathname;
-      if ((path === '/' || path === '/index.html') && req.method === 'GET') {
-        const html = await readFile(htmlFile);
-        res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'}); res.end(html); return;
-      }
       if (path !== '/api/graph') return respond(res, 404, {error:'not found'});
-      // Browsers must be same-origin. Other clients can authenticate without Origin.
-      if (req.headers.origin) {
-        let origin; try { origin = new URL(req.headers.origin); } catch { return respond(res, 403, {error:'invalid origin'}); }
-        if (!['http:', 'https:'].includes(origin.protocol) || origin.host !== req.headers.host) return respond(res, 403, {error:'cross-origin request denied'});
+      // Token authentication applies to every graph operation. CORS is only a
+      // browser access policy; no cookies or credentials are accepted here.
+      const origin = req.headers.origin;
+      if (origin) {
+        let valid = origin === 'null';
+        if (!valid) { try { const u = new URL(origin); valid = ['http:', 'https:'].includes(u.protocol) && u.origin === origin; } catch {} }
+        // Direct connections use the actual socket scheme and Host. An HTTPS
+        // reverse proxy can declare its public origin explicitly; never trust
+        // client-controlled Forwarded / X-Forwarded-* headers implicitly.
+        let directOrigin = '';
+        try {
+          const requestOrigin = new URL(`${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host}`);
+          if (!requestOrigin.username && !requestOrigin.password && requestOrigin.pathname === '/' && !requestOrigin.search && !requestOrigin.hash) directOrigin = requestOrigin.origin;
+        } catch {}
+        const sameOrigin = origin !== 'null' && (origin === directOrigin || origin === publicOrigin);
+        if (!valid || (!sameOrigin && !allowedOrigins.includes('*') && !allowedOrigins.includes(origin))) return respond(res, 403, {error:'cross-origin request denied'});
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigins.includes('*') ? '*' : origin);
+        res.setHeader('Vary', 'Origin');
+      }
+      if (req.method === 'OPTIONS') {
+        if (!origin) return respond(res, 400, {error:'origin required'});
+        res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, PATCH, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+        if (req.headers['access-control-request-private-network'] === 'true') res.setHeader('Access-Control-Allow-Private-Network', 'true');
+        res.writeHead(204, {'Cache-Control':'no-store'}); res.end(); return;
       }
       const authorization = req.headers.authorization || '';
       const candidate = Buffer.from(hash(authorization.startsWith('Bearer ') ? authorization.slice(7) : ''), 'hex');
