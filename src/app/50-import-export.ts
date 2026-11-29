@@ -1,7 +1,51 @@
-  function assertImportTextSize(text: string): void {
-    if(text.length > MAX_IMPORT_BYTES){
-      throw new Error(I18N.t('import_too_large', {mb: Math.round(MAX_IMPORT_BYTES / 1024 / 1024)}));
+  // The ceiling is per FORMAT, because the formats differ by more than an order
+  // of magnitude. An app-owned CSV export is the lossless one: its visible table
+  // and its appendix both spell out the document, so a legal 3,000-node /
+  // 8,000-edge graph with maximum-length labels, weights and custom values is
+  // tens of megabytes of text while its JSON is a fraction of that. A single
+  // 10 MiB cap therefore refused to re-import a file this app had just written
+  // — the exact round-trip the lossless appendix exists for. JSON/DOT/GraphML
+  // keep the tighter cap (they are foreign-input surfaces); CSV gets room for
+  // the largest document the editor itself accepts, and the entity limits still
+  // bound the work an import can create.
+  const IMPORT_SIZE_LIMITS: Record<string, number> = {
+    json: MAX_IMPORT_BYTES, dot: MAX_IMPORT_BYTES, graphml: MAX_IMPORT_BYTES,
+    'edges-csv': MAX_CSV_IMPORT_BYTES, 'nodes-csv': MAX_CSV_IMPORT_BYTES, 'matrix-csv': MAX_CSV_IMPORT_BYTES,
+  };
+  const importSizeLimit = (format: string): number => IMPORT_SIZE_LIMITS[format] ?? MAX_IMPORT_BYTES;
+  const importTooLarge = (format: string): Error => {
+    const mb = Math.round(importSizeLimit(format) / 1024 / 1024);
+    return new Error(I18N.t('import_too_large', {mb}));
+  }
+  // The size of the TEXT as the file would be written: the picker measures
+  // `file.size` in UTF-8 bytes, so the text path has to measure the same thing.
+  // Comparing `text.length` (UTF-16 code units) against a byte budget let a file
+  // pass one check and fail the other purely on its script — a 3-byte-per-char
+  // document was refused after the picker had accepted it.
+  function importTextBytes(text: string): number {
+    const BlobCtor = (globalThis as any).Blob;
+    // A BOM and the UTF-8 encoding are applied by Blob, so this is the exact
+    // number the picker would report for the same document saved with the same
+    // encoding. Without Blob (very old engines) fall back to UTF-8 arithmetic.
+    if(typeof BlobCtor === 'function') return utf8ByteLength(text);
+    return utf8ByteLength(text);
+  }
+  // UTF-8 byte length without TextEncoder/Blob: surrogate pairs count 4,
+  // anything above Latin-1 counts 3, Latin-1/ASCII counts 1.
+  function utf8ByteLength(text: string): number {
+    let bytes = 0;
+    for(let i = 0; i < text.length; i++){
+      const code = text.charCodeAt(i);
+      if(code < 0x80) bytes += 1;
+      else if(code < 0x800) bytes += 2;
+      else if(code >= 0xd800 && code <= 0xdbff && i + 1 < text.length
+        && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff){ bytes += 4; i++; }
+      else bytes += 3;
     }
+    return bytes;
+  }
+  function assertImportTextSize(text: string, format = 'json'): void {
+    if(importTextBytes(text) > importSizeLimit(format)) throw importTooLarge(format);
   }
 
   // Four decimals of an INCH is 0.0001 in = 0.0072 px, which is finer than the
@@ -51,10 +95,552 @@
     return v;
   }
   function rowsToCsv(rows){ return '\ufeff' + rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n'; }
+
+  // === Configurable CSV document sections ===============================
+  //
+  // CSV has no rigid schema (RFC 4180 is informational), so the app defines
+  // its own dialect: the familiar table comes FIRST, unchanged, and optional
+  // extra rows/columns/cells follow it. The export preview lets the user keep
+  // every section (the default: a complete, lossless document), keep only a
+  // spreadsheet-clean grid, or keep an arbitrary subset.
+  //
+  // Values are JSON in CSV cells, preserving types AND field presence. The
+  // version and every section marker share a per-export nonce, so marker-like
+  // labels, weights or custom keys cannot split the appendix. Two-cell marker
+  // rows written by the previous build remain readable for compatibility.
+  //
+  // A file WITHOUT an appendix is a partial/foreign CSV and uses the legacy
+  // readers. A file WITH only some sections is a patch: importing it restores
+  // exactly those parts of the current graph and leaves the rest untouched.
+  // Below this many characters the preview note reparses synchronously (it is
+  // instant and the note is what explains the box); above it the parse is
+  // deferred to idle time, because a legal document can be tens of megabytes.
+  const NOTE_FULL_PARSE_CHARS = 128 * 1024;
+  const CSV_DOC_MARKER = '#GEP-CSV';
+  const CSV_DOC_VERSION = '2';
+  const CSV_DOC_SECTIONS = ['meta','settings','graphCustom','attributes','nodes','edges'];
+  const CSV_DOC_META_KEYS = ['title','mode','selectTool','selectCombine','nextNode','nextEdge','viewBox'];
+  const CSV_EXPORT_LABEL_KEYS: Record<string, string> = {
+    meta: 'csv_export_meta', settings: 'csv_export_settings',
+    graphCustom: 'csv_export_graph_custom', attributes: 'csv_export_attributes',
+    nodes: 'csv_export_nodes', edges: 'csv_export_edges',
+  };
+  const CSV_SECTION_LABEL_KEYS: Record<string, string> = {
+    meta: 'csv_section_meta', settings: 'csv_section_settings',
+    graphCustom: 'csv_section_graph_custom', attributes: 'csv_section_attributes',
+    nodes: 'csv_section_nodes', edges: 'csv_section_edges',
+  };
+  type CsvSection = { header: string[]; rows: string[][] };
+  type CsvAppendixState = 'none' | 'invalid' | 'partial' | 'complete';
+  // `damage` explains WHY an appendix is invalid, so the message can name the
+  // real problem: a truncated file, a damaged header, or a marker-only stub.
+  type CsvAppendixDamage = 'truncated' | 'rows' | 'empty' | null;
+  type CsvAppendixInfo = { state: CsvAppendixState; sections: Map<string, CsvSection> | null; names: string[]; damage: CsvAppendixDamage; section?: string };
+
+  function csvExportSections(): Set<string> { return new Set(CSV_DOC_SECTIONS); }
+  function csvDocNonce(): string {
+    const c = globalThis.crypto as Crypto | undefined;
+    const token = c && typeof c.randomUUID === 'function'
+      ? c.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    return `gep-${token}`;
+  }
+  function csvJsonCell(value: unknown): string {
+    return value === undefined ? '' : JSON.stringify(value);
+  }
+  function csvDocumentRows(selected: Set<string>): unknown[][] {
+    const names = CSV_DOC_SECTIONS.filter(name => selected.has(name));
+    if(!names.length) return [];                 // spreadsheet-clean grid only
+    const nonce = csvDocNonce();
+    // Same payload as the native JSON export, including graphBounds() for the
+    // recorded extent. Camera/selection are UI state (the sanitizer clears
+    // them on every import), so they are not part of the document.
+    const doc = JSON.parse(snapshot()) as AnyRecord;
+    doc.viewBox = graphBounds();
+    // `snapshot()` is the history/autosave shape and deliberately omits the graph
+    // custom values (they live in `state`, not in a snapshot), so the appendix has
+    // to read the live document for them — otherwise a complete export silently
+    // dropped them and a paste of another document lost them.
+    doc.graphCustom = state.graphCustom;
+    // The appendix is a FILE: it crosses the same boundary JSON does, so a
+    // definition's identity is written in the injected wire spelling and decoded
+    // again on import (see decodeCsvAppendixIdentities). Writing the raw internal
+    // token — which contains U+0001 — made a crafted CSV able to hand the importer
+    // a token it never minted: the definitions were treated as this build's own
+    // and merged onto the host's, overwriting values.
+    const attributes = (Array.isArray(doc.customAttributes) ? doc.customAttributes : [])
+      .map(attribute => isRecord(attribute) && typeof (attribute as AnyRecord).origin === 'string'
+        ? { ...(attribute as AnyRecord), origin: originForWire((attribute as AnyRecord).origin) }
+        : attribute);
+    const source = (name: string) => {
+      if(name === 'settings') return doc.settings;
+      if(name === 'graphCustom') return doc.graphCustom;
+      if(name === 'attributes') return attributes;
+      if(name === 'nodes') return Array.isArray(doc.nodes) ? doc.nodes : [];
+      if(name === 'edges') return Array.isArray(doc.edges) ? doc.edges : [];
+      return null;
+    };
+    // Counts are appended LAST, and only for a COMPLETE export: see
+    // csvDocumentRowCounts. `written` is filled by emitSection so the trailer can
+    // never disagree with the rows that were actually written.
+    const written: Array<[string, number]> = [];
+    const rows = emitCsvSections(nonce, emitSection => {
+      for(const name of names){
+        const meta = source(name);
+        written.push([name, emitSection(name, name === 'meta' ? doc : meta)]);
+      }
+    });
+    if(names.length === CSV_DOC_SECTIONS.length) rows.push(...csvDocumentRowCounts(nonce, written));
+    return rows;
+  }
+  // The section writer, shared by the export and by the row-count trailer so the
+  // two can never drift apart: a section is `marker`, then either a `key,value`
+  // header (maps and meta) or the union of every record's keys (tables).
+  function emitCsvSections(nonce: string,
+    fill: (emitSection: (name: string, data: unknown) => number) => void): unknown[][] {
+    const has = (o: AnyRecord, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+    const rows: unknown[][] = [[CSV_DOC_MARKER, CSV_DOC_VERSION, nonce]];
+    const emitSection = (name: string, data: unknown): number => {
+      const isMap = name === 'settings' || name === 'graphCustom' || name === 'meta' || name === CSV_INTEGRITY_SECTION;
+      if(isMap){
+        rows.push([CSV_DOC_MARKER, name, nonce], ['key','value']);
+        if(!isRecord(data)) return 0;
+        const keys = name === 'meta' ? CSV_DOC_META_KEYS.filter(key => has(data, key)) : Object.keys(data);
+        for(const key of keys) rows.push([key, csvJsonCell((data as AnyRecord)[key])]);
+        return keys.length;
+      }
+      const records = Array.isArray(data) ? data.filter(isRecord) : [];
+      const keys: string[] = [];
+      for(const rec of records) for(const key of Object.keys(rec)) if(!keys.includes(key)) keys.push(key);
+      // A section with no records still needs a header row: a zero-cell row would
+      // become a blank line and lose the section's place.
+      const header = keys.length ? keys : ['_empty'];
+      rows.push([CSV_DOC_MARKER, name, nonce], header);
+      for(const rec of records) rows.push(header.map(key => has(rec, key) ? csvJsonCell(rec[key]) : ''));
+      return records.length;
+    };
+    fill(emitSection);
+    return rows;
+  }
+  // How many rows each section HOLDS, stated by the file. A reader handed a cut
+  // copy can then tell what is missing, which is the only way to notice a cut
+  // that falls between rows — a cut row is short, but a cut FILE simply ends.
+  function csvDocumentRowCounts(nonce: string, written: Array<[string, number]>): unknown[][] {
+    const rows: unknown[][] = [[CSV_DOC_MARKER, CSV_INTEGRITY_SECTION, nonce], ['key','value']];
+    for(const [name, count] of written) rows.push([name, String(count)]);
+    return rows;
+  }
+  function csvWithDocument(rows: unknown[][], selected: Set<string> = csvExportSections()): string {
+    const appendix = csvDocumentRows(selected);
+    const text = rowsToCsv(appendix.length ? [...rows, ...appendix] : rows);
+    // A file the app cannot read back is worse than a file it admits is too
+    // big: the round-trip is the whole point of the lossless appendix. No fixed
+    // ceiling covers every wide document (2,000 definitions across 3,000 nodes
+    // has no meaningful upper bound), so the export says so instead of writing a
+    // CSV that the import will refuse.
+    if(text.length > MAX_CSV_IMPORT_BYTES){
+      toast(I18N.t('csv_export_too_large', {mb: Math.round(MAX_CSV_IMPORT_BYTES / 1024 / 1024)}));
+    }
+    return text;
+  }
+  function csvOrderedSectionNames(names: string[]): boolean {
+    let last = -1;
+    for(const name of names){
+      const index = CSV_DOC_SECTIONS.indexOf(name);
+      if(index <= last) return false;          // unknown, duplicate or out of order
+      last = index;
+    }
+    return true;
+  }
+  // Accept both the current three-cell (nonce) markers and the older two-cell
+  // markers, so CSV files saved by the previous build remain lossless.
+  function csvVersionRow(row: string[]): { nonce: string; legacy: boolean } | null {
+    if(row[0] !== CSV_DOC_MARKER || row[1] !== CSV_DOC_VERSION) return null;
+    if(row.length === 3 && typeof row[2] === 'string' && row[2].startsWith('gep-')) return {nonce: row[2], legacy: false};
+    if(row.length === 2) return {nonce: '', legacy: true};
+    return null;
+  }
+  function csvSectionName(row: string[], nonce: string): string | null {
+    // The integrity trailer is a section too, even though it is not part of the
+    // document: it has to be recognised as a marker or the splitter would swallow
+    // it as a data row of whatever section precedes it (and then every such row
+    // would look like a truncated one).
+    if(row[0] !== CSV_DOC_MARKER || !(CSV_DOC_SECTIONS.includes(row[1]) || row[1] === CSV_INTEGRITY_SECTION)) return null;
+    if(nonce ? row.length === 3 && row[2] === nonce : row.length === 2) return row[1];
+    return null;
+  }
+  // Score candidates instead of taking the first/last marker: an old two-cell
+  // file can contain marker-shaped DATA rows, and the real boundary is the one
+  // with the most ordered section markers (and a nonce wins over legacy).
+  //
+  // `complete = true` is the strict question ("does this file hold every
+  // section?"): it only accepts a candidate carrying all of them. The lenient
+  // form is used for splitting, and it has to stay lenient enough to notice a
+  // truncated appendix (see the legacy check below) without mistaking ordinary
+  // data for one.
+  function csvAppendixStart(rows: string[][], complete = false): number {
+    let best = -1, bestScore = -1;
+    for(let start = 0; start < rows.length; start++){
+      const version = csvVersionRow(rows[start]);
+      if(!version) continue;
+      const names: string[] = [];
+      for(let i = start + 1; i < rows.length; i++){
+        const name = csvSectionName(rows[i], version.nonce);
+        // The integrity trailer is not a document section, so it must not be
+        // counted as one here (it would break the ordering test and hide the
+        // whole appendix from the reader).
+        if(name && name !== CSV_INTEGRITY_SECTION) names.push(name);
+      }
+      // A nonce'd version row can only have been written by this build, so a
+      // nonce with no sections after it is a TRUNCATED appendix (an error), not
+      // data. A legacy two-cell row is ambiguous: `#GEP-CSV,2` is also a
+      // legitimate grid row for a node labelled `#GEP-CSV` with a weight of 2,
+      // and the previous build always wrote section rows after its marker. So
+      // only the nonce'd form is recognised without sections.
+      if(!names.length && version.legacy) continue;
+      if(names.length && !csvOrderedSectionNames(names)) continue;
+      if(complete && names.length !== CSV_DOC_SECTIONS.length) continue;
+      const score = (version.nonce ? 1000 : 0) + names.length * 10 + (names.length === CSV_DOC_SECTIONS.length ? 100 : 0);
+      if(score > bestScore){ bestScore = score; best = start; }
+    }
+    return best;
+  }
+  // A quoted marker is valid CSV: a spreadsheet may save `"#GEP-CSV","2",…`
+  // and it means exactly what the bare cells mean. Testing the RAW text missed
+  // those files, so a quoted partial appendix skipped the file-import
+  // confirmation and replaced nodes/edges without asking. Decide on parsed rows
+  // only — the same rows the importer uses — so detection and import cannot
+  // disagree about what the file is.
+  function csvAppendixInfo(input: string | string[][]): CsvAppendixInfo {
+    // Accepting parsed rows lets a caller that has ALREADY parsed the CSV (the
+    // preview's input handler runs on every keystroke) reuse that work instead
+    // of paying for a second full parse.
+    const parseState: { openQuote?: boolean } = {};
+    const rows = typeof input === 'string' ? parseCsv(input, null, parseState) : input;
+    const parts = splitCsvDocument(rows);
+    if(!parts.sections) return {state: 'none', sections: null, names: [], damage: null};
+    const names = CSV_DOC_SECTIONS.filter(name => parts.sections!.has(name));
+    // No recognizable sections, yet csvAppendixStart still found a boundary:
+    // only a nonce'd marker reaches here that way, i.e. our own appendix lost
+    // its sections. Report it instead of applying the file as a plain CSV.
+    if(!names.length) return {state: 'invalid', sections: parts.sections, names: [], damage: 'empty'};
+    // A complete appendix is a whole document: refuse it if it is cut or
+    // damaged, because applying it REPLACES the host graph and would silently
+    // drop whatever the damage hid. A partial appendix is a patch — it touches
+    // only the sections it carries, and a damaged section is caught at the
+    // boundary below instead (importCsvDocument), so the shape check runs there
+    // too and this one decides what the message says.
+    const shortSection = csvShortSection(parts.sections);
+    // A COMPLETE appendix is a whole document and must be provably whole: this
+    // build writes a row-count trailer for exactly that, and a nonce on the
+    // markers proves the file came from this build. A legacy (nonce-less) file
+    // is exempt, as are partial patches, which have no such expectation.
+    const versionRow = csvAppendixStart(rows, false);
+    const hasNonce = versionRow >= 0 && !(csvVersionRow(rows[versionRow])?.legacy ?? true);
+    const requireCounts = names.length === CSV_DOC_SECTIONS.length && hasNonce;
+    const problem = parseState.openQuote ? 'quote' : csvSectionProblem(parts.sections, requireCounts) || (shortSection ? 'row' : null);
+    if(problem){
+      return {state: 'invalid', sections: parts.sections, names,
+        damage: problem === 'quote' || shortSection ? 'truncated' : 'rows',
+        // Named for the message; a cut inside a quoted cell gives no section.
+        section: shortSection || undefined};
+    }
+    if(names.length === CSV_DOC_SECTIONS.length) return {state: 'complete', sections: parts.sections, names, damage: null};
+    return {state: 'partial', sections: parts.sections, names, damage: null};
+  }
+  // The nonce of the first version marker in a text, '' when there is none.
+  function csvAppendixNonce(text: string): string {
+    const rows = parseCsv(text);
+    const start = csvAppendixStart(rows, false);
+    return start < 0 ? '' : (csvVersionRow(rows[start])?.nonce || '');
+  }
+  function csvSectionLabels(names: string[]): string {
+    return names.map(name => I18N.t(CSV_SECTION_LABEL_KEYS[name] || name)).join(', ');
+  }
+  // Editing the preview text means the user is authoring a plain CSV; the
+  // appendix would otherwise override their edits, so it is dropped. Slice at
+  // the parsed row's ORIGINAL text offset, preserving BOM/CRLF and quoted
+  // newlines in the visible table exactly.
+  function stripCsvDocument(text: string): string {
+    const starts: number[] = [];
+    const rows = parseCsv(text, starts);
+    const start = csvAppendixStart(rows, false);
+    return start < 0 ? text : text.slice(0, starts[start]);
+  }
+  // A truncated appendix used to import as a complete document: section
+  // completeness was decided by the markers alone, and `csvSectionRecords` left
+  // a cut-off JSON cell out of the record. A CSV cut anywhere between two
+  // markers — inside the last row, or between rows — therefore replaced the
+  // host graph with the rows that survived and reported success, losing
+  // whatever the cut removed with no warning at all.
+  //
+  // Two facts about the writer make truncation decidable without guessing:
+  //   * table sections always write a header row, and map/meta sections always
+  //     write `key,value`. A section whose first row is neither was cut before
+  //     its header.
+  //   * every row of a table section has at least as many cells as the header
+  //     (the writer maps the header over each record). A short row is a row cut
+  //     in half.
+  // Together with an unterminated quoted cell these cover cuts in a value, in a
+  // structural cell, in a header, and between rows.
+  type CsvSectionProblem = 'header' | 'row' | 'quote';
+  // Which sections the file says it holds. Only an APPENDED trailer inside a
+  // complete appendix is trusted: on a partial/patch file the same marker row is
+  // ordinary data (a matrix node labelled `#GEP-CSV`), and a hand-written CSV
+  // must not be able to switch the check on for itself.
+  const CSV_INTEGRITY_SECTION = '#GEP-CSV-counts';
+  function csvDeclaredCounts(sections: Map<string, CsvSection>): Map<string, number> | null {
+    const section = sections.get(CSV_INTEGRITY_SECTION);
+    const out = new Map<string, number>();
+    if(!section) return null;
+    for(const cells of section.rows){
+      const name = String(cells[0] ?? '').trim();
+      const raw = String(cells[1] ?? '').trim();
+      if(!name || !/^\d+$/.test(raw)) continue;
+      out.set(name, Number(raw));
+    }
+    return out.size ? out : null;
+  }
+  // A header row can never itself be a marker: the reader would have consumed it
+  // as one, which means a file whose header was cut to look like a marker lost
+  // its header. Nonce-agnostic on purpose — the check must hold for files written
+  // by the previous build too, whose markers carry no nonce.
+  const looksLikeSectionMarker = (row: string[]) => row[0] === CSV_DOC_MARKER
+    && (CSV_DOC_SECTIONS.includes(row[1]) || row[1] === CSV_INTEGRITY_SECTION);
+  function csvSectionHeaderOk(name: string, header: string[]): boolean {
+    if(looksLikeSectionMarker(header)) return false;
+    if(name === 'settings' || name === 'graphCustom' || name === 'meta' || name === CSV_INTEGRITY_SECTION)
+      return header.length >= 2 && header[0] === 'key' && header[1] === 'value';
+    // A table section always has a header; `_empty` is the writer's marker for
+    // one that has no records, and is a perfectly good header. An empty header
+    // means the row that should have been the header is blank, which only a cut
+    // can produce: every exporter writes a non-empty first row.
+    return header.length > 0 && header.some(cell => cell !== '');
+  }
+  function csvSectionProblem(sections: Map<string, CsvSection>, requireCounts = false): CsvSectionProblem | null {
+    for(const [name, section] of sections){
+      // The trailer is checked too: a file cut inside it leaves a header-less
+      // section, and skipping the check there was how a cut that removed only
+      // the trailer's body still looked intact.
+      if(!csvSectionHeaderOk(name, section.header)) return 'header';
+      const width = section.header.length;
+      for(const row of section.rows) if(row.length < width) return 'row';
+    }
+    // This build always states the row counts of a complete, nonce-bearing
+    // export, so their absence means the file was cut at (or before) its end —
+    // not that it came from an older build, whose markers carry no nonce. A file
+    // that DOES carry them must list every section it holds, or the trailer
+    // itself is incomplete.
+    if(requireCounts && sections.size && !csvDeclaredCounts(sections)) return 'row';
+    const declared = csvDeclaredCounts(sections);
+    if(declared){
+      for(const name of sections.keys())
+        if(name !== CSV_INTEGRITY_SECTION && !declared.has(name)) return 'row';
+    }
+    return null;
+  }
+  // The section the file says has more rows than arrived — named so the message
+  // can point at the cut instead of describing the appendix in general.
+  function csvShortSection(sections: Map<string, CsvSection>): string | null {
+    const declared = csvDeclaredCounts(sections);
+    if(!declared) return null;
+    for(const [name, count] of declared){
+      if(name === CSV_INTEGRITY_SECTION) continue;
+      if((sections.get(name)?.rows.length ?? 0) < count) return name;
+    }
+    return null;
+  }
+  function splitCsvDocument(rows: string[][]): { main: string[][]; sections: Map<string, CsvSection> | null } {
+    const start = csvAppendixStart(rows, false);
+    if(start < 0) return { main: rows, sections: null };
+    const version = csvVersionRow(rows[start]);
+    const nonce = version?.nonce || '';
+    const isMarker = (row: string[]) => !!csvSectionName(row, nonce);
+    const sections = new Map<string, CsvSection>();
+    // Rows before the first section marker of a nonce'd appendix are tolerated
+    // (and checked as a header-only section) so damage there is reported rather
+    // than silently skipped.
+    for(let i = start + 1; i < rows.length; ){
+      if(!isMarker(rows[i])){ i++; continue; }
+      const name = rows[i][1]; i++;
+      const header = rows[i] || []; i++;
+      const data: string[][] = [];
+      while(i < rows.length && !isMarker(rows[i])) data.push(rows[i++]);
+      // A repeated section marker continues the section rather than replacing
+      // it. Plain overwriting kept only the rows after the LAST marker, so a
+      // file with an extra marker row in the middle of a section silently lost
+      // everything above it — and the tail then still matched the writer's row
+      // count, which is precisely how a cut file could pass the integrity check.
+      const existing = sections.get(name);
+      if(existing && CSV_DOC_SECTIONS.includes(name)) sections.set(name, {header: existing.header, rows: [...existing.rows, ...data]});
+      else sections.set(name, {header, rows: data});
+    }
+    return { main: rows.slice(0, start), sections };
+  }
+  function csvSectionRecords(sections: Map<string, CsvSection>, name: string): AnyRecord[] {
+    const section = sections.get(name);
+    if(!section || section.header[0] === '_empty') return [];
+    const out: AnyRecord[] = [];
+    for(const cells of section.rows){
+      const rec: AnyRecord = Object.create(null);
+      section.header.forEach((key, i) => {
+        const cell = cells[i] ?? '';
+        if(!cell) return;                       // absent field
+        try { rec[key] = JSON.parse(cell); } catch { /* malformed cell: leave it absent */ }
+      });
+      out.push(rec);
+    }
+    return out;
+  }
+  function csvSectionMap(sections: Map<string, CsvSection>, name: string): AnyRecord {
+    // Map sections use `key,value` rows: the key is plain CSV text (it can be
+    // a user-defined attribute id, so it must not be JSON-parsed) while the
+    // value is JSON. An absent value cell means the key was not stored.
+    const out: AnyRecord = Object.create(null);
+    const section = sections.get(name);
+    if(!section) return out;
+    for(const cells of section.rows){
+      const key = cells[0] ?? '', raw = cells[1] ?? '';
+      if(!key || !raw) continue;
+      try { out[key] = JSON.parse(raw); } catch { /* malformed: leave it absent */ }
+    }
+    return out;
+  }
+  // `baseline` is the current document for a partial appendix (patch mode);
+  // null means every section is present and the payload is a complete file.
+  // Every custom-attribute identity in an appendix arrives from a file, so it
+  // is FOREIGN input exactly like a JSON document: the wire spelling decodes, and
+  // a raw marker-shaped string is re-tagged with a fresh fingerprint instead of
+  // being trusted. The previous code marked the whole payload `internal`, which
+  // skipped the merge/rebind path *and* let a hand-written token claim an
+  // existing definition's identity — the definitions then merged onto the host's
+  // and one property's values overwrote the other's.
+  function decodeCsvAppendixIdentities(records: AnyRecord[]): AnyRecord[] {
+    return records.map(record => isRecord(record) && typeof (record as AnyRecord).origin === 'string'
+      ? { ...(record as AnyRecord), origin: originFromForeign((record as AnyRecord).origin) }
+      : record);
+  }
+  function csvDocumentPayload(sections: Map<string, CsvSection>, baseline: AnyRecord | null = null): AnyRecord | null {
+    const names = CSV_DOC_SECTIONS.filter(name => sections.has(name));
+    if(!names.length) return null;
+    const payload: AnyRecord = baseline ? {...baseline} : Object.create(null);
+    if(sections.has('nodes')) payload.nodes = csvSectionRecords(sections, 'nodes');
+    if(sections.has('edges')) payload.edges = csvSectionRecords(sections, 'edges');
+    if(sections.has('attributes')) payload.customAttributes = decodeCsvAppendixIdentities(csvSectionRecords(sections, 'attributes'));
+    if(sections.has('graphCustom')) payload.graphCustom = csvSectionMap(sections, 'graphCustom');
+    if(sections.has('settings')) payload.settings = csvSectionMap(sections, 'settings');
+    if(!baseline){
+      payload.nodes ??= [];
+      payload.edges ??= [];
+      payload.customAttributes ??= [];
+      payload.graphCustom ??= Object.create(null);
+      payload.settings ??= Object.create(null);
+    }
+    const meta = csvSectionMap(sections, 'meta');
+    for(const key of CSV_DOC_META_KEYS)
+      if(Object.prototype.hasOwnProperty.call(meta, key)) payload[key] = meta[key];
+    return payload;
+  }
+  // A patch changes only the sections it carries. The replacement path is a
+  // whole-document load: it fits the camera to the graph and clears the
+  // selection, so a settings-only patch used to jump the user's view and
+  // deselect their node although neither the view nor the selection was in the
+  // file. A patch therefore keeps the camera and the selection, filtered to
+  // whatever still exists. The `meta` section records the document's extent
+  // (for parity with the JSON export), not the user's current viewpoint, and a
+  // whole-document import fits the view anyway — so no patch moves the camera.
+  function restorePatchView(before: { viewBox: ViewBox; selected: any; selection: { nodes: string[]; edges: string[] } }){
+    const nodeIds = new Set(state.nodes.map(n => n.id));
+    const edgeIds = new Set(state.edges.map(e => e.id));
+    const selection = {
+      nodes: before.selection.nodes.filter(id => nodeIds.has(id)),
+      edges: before.selection.edges.filter(id => edgeIds.has(id)),
+    };
+    const primary = before.selected;
+    state.selection = selection;
+    state.selected = primary && ((primary.type === 'node' && nodeIds.has(primary.id)) || (primary.type === 'edge' && edgeIds.has(primary.id)))
+      ? primary
+      : selection.nodes.length ? {type: 'node', id: selection.nodes[0]}
+      : selection.edges.length ? {type: 'edge', id: selection.edges[0]}
+      : null;
+    state.viewBox = before.viewBox;
+    applyCamera();
+    invalidateSelectionCache();
+    queueRender(true, true);
+    saveSoon();
+  }
+  // Absent marker -> legacy partial CSV. Present but empty -> error. Complete
+  // -> replace/append as before. Subset -> patch only those sections into the
+  // current graph; Append is ignored because it would duplicate the host data.
+  function csvDamageMessage(damage: CsvAppendixDamage, section?: string): string {
+    if(damage === 'truncated') return I18N.t('csv_appendix_truncated', {sections: section ? csvSectionLabels([section]) : '—'});
+    if(damage === 'rows') return I18N.t('csv_appendix_rows_mismatch');
+    return I18N.t('csv_document_incomplete');
+  }
+  function importCsvDocument(sections: Map<string, CsvSection> | null, append: boolean): 'absent' | 'invalid' | 'imported' {
+    if(!sections) return 'absent';
+    const names = CSV_DOC_SECTIONS.filter(name => sections.has(name));
+    if(!names.length){
+      toast(I18N.t('import_failed', {msg: I18N.t('csv_document_incomplete')}));
+      return 'invalid';
+    }
+    // A DAMAGED appendix never reaches the document. The state check above
+    // already refused a cut complete file, but a patch is applied too, and its
+    // section-shape problem is caught here so every caller is covered — the
+    // preview, clipboard paste and file import all funnel through this function.
+    const problem = csvSectionProblem(sections, names.length === CSV_DOC_SECTIONS.length);
+    const shortSection = csvShortSection(sections);
+    if(problem || shortSection){
+      const damage: CsvAppendixDamage = shortSection || problem === 'quote' ? 'truncated' : 'rows';
+      toast(I18N.t('import_failed', {msg: csvDamageMessage(damage, shortSection || undefined)}));
+      return 'invalid';
+    }
+    // A section with MORE rows than declared is not truncation (nothing was
+    // lost), but the counts cannot be trusted for the rest of the file either,
+    // so the reader is told they were ignored rather than left believing them.
+    const declared = csvDeclaredCounts(sections);
+    if(declared && [...declared].some(([name, count]) => name !== CSV_INTEGRITY_SECTION
+      && (sections.get(name)?.rows.length ?? 0) !== count))
+      toast(I18N.t('csv_declared_count_ignored'));
+    const complete = names.length === CSV_DOC_SECTIONS.length;
+    let baseline: AnyRecord | null = null;
+    let effectiveAppend = append;
+    let before: { viewBox: ViewBox; selected: any; selection: { nodes: string[]; edges: string[] } } | null = null;
+    if(!complete){
+      before = {
+        viewBox: {...currentCamera()},
+        selected: state.selected ? {...state.selected} : null,
+        selection: {nodes: [...state.selection.nodes], edges: [...state.selection.edges]},
+      };
+      baseline = JSON.parse(snapshot()) as AnyRecord;
+      baseline.viewBox = graphBounds();
+      effectiveAppend = false;
+    }
+    const payload = csvDocumentPayload(sections, baseline);
+    if(!payload){
+      toast(I18N.t('import_failed', {msg: I18N.t('csv_document_incomplete')}));
+      return 'invalid';
+    }
+    // The appendix crosses a file boundary like any other import: its identities
+    // are decoded above and the definition merge/rebind runs, so a definition can
+    // no longer claim the host's identity by carrying its token. (`internal`
+    // remains for truly in-process payloads; a CSV is not one of them.)
+    importGraphData(payload, complete ? 'CSV' : 'CSV sections', effectiveAppend, false);
+    // Restore FIRST, then record the history entry: `snapshot()` carries the
+    // camera and the selection, so the entry `importGraphData` already pushed
+    // described the state the patch produced (cleared selection, fitted view).
+    // Undo put the pre-patch state back, and REDO then replayed that stale
+    // entry — the user's selection and view disappeared on redo even though the
+    // patch itself had preserved them. Amending the top entry replaces that
+    // description with the state the user actually sees.
+    if(before) restorePatchView(before);
+    if(before && !effectiveAppend) amendHistoryEntry();
+    return 'imported';
+  }
   // Style columns come from the resolved visual, like every other exporter: a
   // value the edge leaves unset is inherited from the edge defaults or its type
   // style, and writing the raw field would record a blank and lose it on import.
-  function edgeCsv(){
+  function edgeCsv(selected: Set<string> = csvExportSections()){
     const rows: unknown[][] = [['id','source_id','source_label','target_id','target_label','weight','directed','label','type','color','stroke_size','stroke_style','arrow_size','label_color','label_size']];
     for(const e of state.edges){
       const a = nodeById(e.from), b = nodeById(e.to), v = edgeVisual(e);
@@ -62,7 +648,7 @@
         v.type || '', v.color || '', v.strokeSize ?? '', v.strokeStyle || '', v.arrowSize ?? '',
         v.labelColor || '', v.labelSize ?? '']);
     }
-    return rowsToCsv(rows);
+    return csvWithDocument(rows, selected);
   }
   // A node carries far more than position and fill colour, and a CSV that only
   // wrote those silently reset the rest on re-import. The columns are the same
@@ -73,16 +659,23 @@
   const NODE_CSV_COLUMNS = ['order','id','label','x','y','shape','color','type',
     'width','height','stroke_color','stroke_size','stroke_style',
     'label_color','label_size','label_position','label_font'];
-  function nodeCsv(){
+  function nodeCsv(selected: Set<string> = csvExportSections()){
     const sorted = state.nodes.toSorted((a,b) => (a.order ?? 0) - (b.order ?? 0));
-    return rowsToCsv([NODE_CSV_COLUMNS, ...sorted.map(n => {
+    return csvWithDocument([NODE_CSV_COLUMNS, ...sorted.map(n => {
       const v = nodeVisual(n);
       return [n.order ?? 0, n.id, n.label, fmtCoord(n.x), fmtCoord(n.y), v.shape || '', v.color || '', v.type || '',
         v.width ?? '', v.height ?? '', v.strokeColor || '', v.strokeSize ?? '', v.strokeStyle || '',
         v.labelColor || '', v.labelSize ?? '', v.labelPosition || '', v.labelFont || ''];
-    })]);
+    })], selected);
   }
-  function matrixCsv(){
+  // The visible grid is an ordinary adjacency matrix: weights only, with an
+  // undirected or mutual edge written into BOTH mirror cells so a reader sees
+  // it from either end. Spreadsheets stay happy because the first rows never
+  // change. Optional document sections (see csvDocumentRows) make an
+  // all-sections export/import round-trip lossless; unchecked sections leave
+  // a clean grid or a patch, and the grid alone remains ambiguous — which is
+  // why matrixImportMode() exists for hand-written / third-party matrices.
+  function matrixCsv(selected: Set<string> = csvExportSections()){
     const sorted = state.nodes.toSorted((a,b) => (a.order ?? 0) - (b.order ?? 0));
     const index = new Map(sorted.map((node, position) => [node.id, position]));
     const sparseRows = Array.from({length:sorted.length}, () => new Map());
@@ -96,14 +689,30 @@
         sparseRows[to].get(from).push(weight);
       }
     }
-    const lines = [['', ...sorted.map(node => node.label)].map(csvCell).join(',')];
+    const rows: unknown[][] = [['', ...sorted.map(node => node.label)]];
     sorted.forEach((node, rowIndex) => {
       const row = Array.from({length:sorted.length + 1}, () => '');
       row[0] = node.label;
       for(const [column, weights] of sparseRows[rowIndex]) row[column + 1] = weights.join(';');
-      lines.push(row.map(csvCell).join(','));
+      rows.push(row);
     });
-    return '\ufeff' + lines.join('\r\n') + '\r\n';
+    return csvWithDocument(rows, selected);
+  }
+  function isCsvFormat(format: string): boolean {
+    return ['matrix-csv','edges-csv','nodes-csv'].includes(format);
+  }
+  function csvFormatNote(format: string, info: CsvAppendixInfo, edited = false, gridOnly = false): string {
+    if(!isCsvFormat(format)) return '';
+    // Editing any appendix-bearing export makes it stale: the visible table is
+    // what the user just authored, so import it as a plain partial CSV.
+    if(edited && info.state !== 'none') return I18N.t('csv_document_edited_note');
+    if(info.state === 'complete') return I18N.t('csv_document_note');
+    if(info.state === 'partial') return I18N.t('csv_partial_note', {sections: csvSectionLabels(info.names)});
+    if(info.state === 'invalid') return csvDamageMessage(info.damage, info.section);
+    if(gridOnly) return I18N.t('csv_grid_only_note');
+    if(format === 'matrix-csv') return I18N.t('matrix_csv_legacy_note');
+    if(format === 'edges-csv') return I18N.t('import_modal_edges_note');
+    return I18N.t('import_modal_nodes_note');
   }
   function downloadBlob(name, content, type='application/octet-stream'){
     const blob = new Blob([content], {type}); const url = URL.createObjectURL(blob);
@@ -114,7 +723,7 @@
       toast(I18N.t('download_hint', {name: name}));
     }, 100);
   }
-  function showExportPreview(name, content, type){
+  function showExportPreview(name, content, type, csvBuilder: ((sections: Set<string>) => string) | null = null){
     // Show export content in an editable modal textarea.
     // Dual-purpose: export (edit/copy/download) AND import (paste/edit/import).
     // Detect format from filename extension so the Import button knows how to parse.
@@ -125,6 +734,23 @@
     else if(lowerName.includes('edges')) format = 'edges-csv';
     else if(lowerName.includes('matrix')) format = 'matrix-csv';
     else if(lowerName.includes('nodes')) format = 'nodes-csv';
+    const hasCsvBuilder = isCsvFormat(format) && !!csvBuilder;
+    // A <textarea> normalises CRLF to LF, so compare line endings away —
+    // otherwise a perfectly unedited export would look "edited" and lose its
+    // lossless appendix.
+    const normalizeCsv = (s: string) => s.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n');
+    // Granular CSV export options: the visible table is always kept, and each
+    // document section can be included or left out. No presets — the default
+    // (all checked) is the lossless app copy; unchecking all gives a clean grid.
+    const csvOptionsHtml = hasCsvBuilder ? `
+        <fieldset id="expCsvContents" style="border:1px solid #334155;border-radius:8px;padding:8px;margin:0;display:flex;flex-direction:column;gap:5px">
+          <legend class="tiny muted" style="padding:0 4px">${esc(I18N.t('csv_export_options'))}</legend>
+          <label class="row tiny muted" style="gap:6px;margin:0"><input type="checkbox" checked disabled /> ${esc(I18N.t('csv_export_visible_table'))}</label>
+          <div style="display:flex;flex-wrap:wrap;gap:4px 12px">
+            ${CSV_DOC_SECTIONS.map(section => `<label class="row tiny" style="gap:4px;margin:0"><input type="checkbox" data-csv-section="${section}" checked /> ${esc(I18N.t(CSV_EXPORT_LABEL_KEYS[section]))}</label>`).join('')}
+          </div>
+          <p class="tiny muted" style="margin:2px 0 0">${esc(I18N.t('csv_export_options_hint'))}</p>
+        </fieldset>` : '';
     document.querySelector('.export-modal')?.remove();
     const returnFocus = document.activeElement as HTMLElement;
     const modal = document.createElement('div');
@@ -146,6 +772,8 @@
           </div>
         </div>
         <p class="tiny muted" style="margin:0">${esc(I18N.t('export_modal_desc'))}</p>
+        ${isCsvFormat(format) ? `<p class="tiny" id="expFormatNote" role="note" style="margin:0;color:#fbbf24"></p>` : ''}
+        ${csvOptionsHtml}
         <textarea aria-label="${esc(name)}" style="flex:1;min-height:clamp(100px,32vh,240px);width:100%;background:#020617;border:1px solid var(--control-border);color:#dbeafe;border-radius:8px;padding:8px;font-family:ui-monospace,monospace;font-size:.6875rem;resize:vertical" spellcheck="false"></textarea>
       </div>`;
     document.body.appendChild(modal);
@@ -155,16 +783,128 @@
     };
     const ta = modal.querySelector<HTMLTextAreaElement>('textarea');
     ta.value = content;
+    const noteEl = modal.querySelector<HTMLElement>('#expFormatNote');
+    const sectionInputs = hasCsvBuilder ? $$('input[data-csv-section]', modal) : [];
+    const selectedSections = () => new Set<string>(sectionInputs.filter(input => input.checked).map(input => input.dataset.csvSection || ''));
+    // Is the box still showing the export this preview generated? Regenerating
+    // from the checkboxes updates `content`, so a match means "untouched".
+    const isOwnExport = (text: string) => hasCsvBuilder && normalizeCsv(text) === normalizeCsv(content);
+    // The nonce is what makes "another document" decidable. Every export stamps
+    // each of its marker rows with a fresh one; an edit to this preview's own
+    // text leaves it untouched, while a file from another document carries a
+    // different one. So same nonce = this export, possibly edited (drop the
+    // stale appendix); different nonce = a foreign document (keep its appendix).
+    const exportNonce = csvAppendixNonce(content);
+    const sameLineage = (text: string) => exportNonce !== '' && csvAppendixNonce(text) === exportNonce;
+    // The box holds a COMPLETE appendix from ANOTHER document: a file pasted in
+    // for the advertised paste fallback. Its appendix is that document, not a
+    // stale copy of this one, so it is imported rather than dropped.
+    const isForeignComplete = (text: string) =>
+      !isOwnExport(text) && !sameLineage(text) && csvAppendixInfo(text).state === 'complete';
+    // `rows` is the parse the caller already did, when it has one: the note and
+    // the import decision must never disagree about what the file is, and a
+    // second parse of the same text is the single most expensive thing here.
+    const csvNote = (text: string, rows?: string[][] | null) => csvFormatNote(format,
+      csvAppendixInfo(rows || text),
+      normalizeCsv(text) !== normalizeCsv(content), hasCsvBuilder && selectedSections().size === 0);
+    const refreshNote = (text: string, rows?: string[][] | null) => {
+      if(!noteEl) return;
+      const note = csvNote(text, rows);
+      // A foreign complete CSV keeps its appendix, so the "your edits dropped
+      // it" wording would be wrong and the real risk is different: a complete
+      // document REPLACES the graph, and its definitions can only be restored
+      // when this export carries that section at all.
+      const foreign = isForeignComplete(text);
+      const missingDefs = foreign && hasCsvBuilder
+        && !sectionInputs.some(input => input.checked && input.dataset.csvSection === 'attributes');
+      noteEl.textContent = missingDefs
+        ? I18N.t('csv_preview_foreign_note') + ' ' + I18N.t('csv_preview_foreign_keys_missing')
+        : foreign ? I18N.t('csv_preview_foreign_note') : note;
+      noteEl.hidden = !noteEl.textContent;
+    };
+    refreshNote(content);
+    // Pasting a different CSV into the box changes what Import will do; keep
+    // the note honest instead of leaving the exporter's wording on screen.
+    //
+    // This runs on EVERY keystroke of a textarea that can hold tens of
+    // megabytes, so it parses at most once per burst and reuses the rows: the
+    // note only needs the appendix's shape, and the parse is the expensive part
+    // (a 3,000-node grid took a quarter of a second per keystroke). The trailing
+    // edge runs after the keystroke has been painted, so typing never waits for
+    // it; the Import button always re-reads the text, so a stale note can never
+    // change what Import does.
+    let noteTimer: any = null;
+    const scheduleNote = () => {
+      if(noteTimer != null) return;
+      const run = () => {
+        noteTimer = null;
+        refreshNote(ta.value, parseCsv(ta.value));
+      };
+      if(typeof (window as any).requestIdleCallback === 'function'){
+        noteTimer = (window as any).requestIdleCallback(run, {timeout: 200});
+      } else {
+        noteTimer = setTimeout(run, 150);
+      }
+    };
+    ta.addEventListener('input', () => {
+      // An empty / short box is cheap and the note is what tells the user why
+      // nothing will import; keep that instant.
+      if(ta.value.length <= NOTE_FULL_PARSE_CHARS) refreshNote(ta.value);
+      else scheduleNote();
+    });
+    // Anything the user hands to Copy/Download must mean what it says. An
+    // edited export still carried the original appendix, so a later import used
+    // the appendix and silently discarded the edit (a label changed on screen
+    // came back as the old one). The appendix describes the document as it was
+    // exported, so it is dropped from the output as soon as the text diverges
+    // from the generated export — exactly what the Import button already did.
+    // `content` is the generated export (updated by the checkboxes below), so
+    // a mismatch means the user typed something.
+    const outputText = () => {
+      const text = ta.value;
+      // A foreign COMPLETE CSV is the documented paste-and-import fallback: it is
+      // another document's file, so its appendix is that document, not a stale
+      // copy of this one, and dropping it would discard exactly the fields the
+      // user pasted the file for (custom values, settings, title). Only text
+      // derived from THIS export can be stale.
+      if(!isOwnExport(text) && isForeignComplete(text)) return text;
+      if(hasCsvBuilder && normalizeCsv(text) !== normalizeCsv(content)
+        && csvAppendixInfo(text).state !== 'none') return stripCsvDocument(text);
+      return text;
+    };
+    // Regenerating from the checkboxes resets the "edited" baseline: the new
+    // text IS the export the user chose, not a hand edit of the old one.
+    if(csvBuilder){
+      for(const input of sectionInputs) input.addEventListener('change', () => {
+        content = csvBuilder(selectedSections());
+        ta.value = content;
+        refreshNote(content);
+      });
+    }
     // Sync the append checkbox with the global one
     const appendChk = modal.querySelector<HTMLInputElement>('#expAppendChk');
     const globalAppend = $('#optImportAppend');
     if(globalAppend) appendChk.checked = globalAppend.checked;
     appendChk.addEventListener('change', () => { if(globalAppend) globalAppend.checked = appendChk.checked; });
-    modal.querySelector('#expImportBtn').addEventListener('click', () => {
-      const text = ta.value;
+    modal.querySelector('#expImportBtn').addEventListener('click', async () => {
+      let text = ta.value;
       if(!text || !text.trim()){ toast(I18N.t('textarea_empty')); return; }
+      // An edited file is a hand-authored CSV: drop the appendix so the edits
+      // in the visible table actually take effect. A regenerated export has
+      // `content` updated above, so its appendix is deliberately kept.
+      //
+      // A foreign COMPLETE CSV keeps its appendix (see outputText): importing it
+      // is the advertised way to load a file whose text was pasted into this box,
+      // and it replaces the graph with the document it carries.
+      const info = csvAppendixInfo(text);
+      if(!isForeignComplete(text) && normalizeCsv(text) !== normalizeCsv(content) && info.state !== 'none') text = stripCsvDocument(text);
+      // Pasting a document into the preview is still a full replacement of the
+      // user's graph: ask, exactly as the file picker and clipboard paste do.
+      if(isCsvFormat(format) && isForeignComplete(text) && (state.nodes.length || state.edges.length)
+        && !await uiConfirm(importReplacementMessage(format, matrixImportMode(), info),
+          {danger: true, confirmLabel: I18N.t('import_btn')})) return;
       try {
-        assertImportTextSize(text);
+        assertImportTextSize(text, format);
         if(format === 'json') importGraphData(decodeForeignGraphJson(JSON.parse(text)), 'JSON', appendChk.checked);
         else if(format === 'dot') importGraphData(parseDot(text, { units: dotUnitsChoice() }), 'DOT', appendChk.checked);
         else if(format === 'graphml') importGraphData(parseGraphml(text), 'GraphML', appendChk.checked);
@@ -174,8 +914,18 @@
         closeModal();
       } catch(err){ toast(I18N.t('import_failed', {msg: err.message})); }
     });
-    modal.querySelector('#expCopyBtn').addEventListener('click', () => { copyText(ta.value); });
-    modal.querySelector('#expDlBtn').addEventListener('click', () => { downloadBlob(name, ta.value, type); });
+    modal.querySelector('#expCopyBtn').addEventListener('click', () => {
+      const text = outputText();
+      copyText(text);
+      // Say so, otherwise the clipboard quietly differs from the box on screen
+      // and a later import would apply the plain table instead of the appendix.
+      if(text !== ta.value) toast(I18N.t('csv_export_stale_dropped'));
+    });
+    modal.querySelector('#expDlBtn').addEventListener('click', () => {
+      const text = outputText();
+      downloadBlob(name, text, type);
+      if(text !== ta.value) toast(I18N.t('csv_export_stale_dropped'));
+    });
     modal.querySelector('#expCloseBtn').addEventListener('click', closeModal);
     modal.addEventListener('click', ev => { if(ev.target === modal) closeModal(); });
     modal.addEventListener('keydown', ev => {
@@ -310,6 +1060,23 @@
     const el = document.querySelector('#optDotUnits') as HTMLSelectElement | null;
     const v = el?.value;
     return v === 'inches' || v === 'legacyPixels' ? v : 'auto';
+  }
+  // A matrix cell says "there is a connection with this weight", never which
+  // of two readings is meant. `cells` is the historical, literal reading (each
+  // populated cell is one edge, so the editor's own undirected edge comes back
+  // as two). `mirror` folds a symmetric pair of cells with identical weights
+  // into one undirected edge, which is how an undirected graph round-trips.
+  // Neither reading can recover the original from the file alone: two directed
+  // A→B/B→A edges with the same weights look exactly like one undirected edge.
+  // All matrix import paths (file, clipboard, preview textarea) read this one
+  // explicit choice; JSON remains the only exact round-trip.
+  type MatrixImportMode = 'cells' | 'mirror';
+  function matrixImportMode(): MatrixImportMode {
+    const el = document.querySelector('#optMatrixImportMode') as HTMLSelectElement | null;
+    return el?.value === 'mirror' ? 'mirror' : 'cells';
+  }
+  function matrixModeLabel(mode: MatrixImportMode): string {
+    return I18N.t(mode === 'mirror' ? 'matrix_mode_mirror' : 'matrix_mode_cells');
   }
   function exportDotText(){
     // DOT grammar: the edge operator is fixed by the graph kind — `graph` takes
@@ -762,6 +1529,10 @@
   // spellings as GraphML — one format at every document boundary, and a
   // foreign payload may not mint a token.
   function jsonExportText(){
+    // A CLONE of the snapshot: `snapshot()` returns a string, so the parse is
+    // already a deep copy — but the loop below rewrites `origin` in place, and a
+    // future refactor that passed the live state here would mutate the document
+    // on every export (the CSV appendix had exactly that bug in its JSON cells).
     const obj = JSON.parse(snapshot()) as AnyRecord;
     if(isRecord(obj)){
       // `viewBox` is the camera, and the camera is where the user is looking,
@@ -1371,20 +2142,59 @@
       // identity must be stable across one import, one export, forever.
       // A bare key id is not an identity claim either — it mints the
       // literal fingerprint exactly once, at this fallback.
+      // The identity is re-encoded on the way out, not stored verbatim: it came
+      // from a file, so it is a literal (a token must round-trip through the wire
+      // spelling, which originForWire/originFromForeign handle for every other
+      // import). Writing the raw string instead minted a definition whose origin
+      // could not be decoded again, so the next import of the same file failed to
+      // recognise it and bound the property to the wrong definition.
+      // Record an identity only when the stored id cannot say it by itself: a
+      // carried origin (re-exported, re-encoded for the wire), a key longer than
+      // the storage bound (its fingerprint is the only thing that tells it apart
+      // from another key sharing its first 128 characters) or a renamed id. A
+      // plain short key needs nothing — minting `origin: 'priority'` for it made a
+      // CSV/JSON round-trip change the document, because every definition came
+      // back carrying an identity its original never had.
+      // "The whole key survives in the id" is what decides it: a key longer than
+      // the 128-character storage bound is indistinguishable from another key
+      // sharing that prefix, so its fingerprint is the identity. A key that fits
+      // needs no identity of its own — the id is it.
+      //
+      // Identities reaching this function are INTERNAL (the file parsers already
+      // decoded their wire spellings at the boundary), so they are stored as they
+      // are. Re-encoding here with originForWire escaped a real token (`h106:…`)
+      // into a literal (`l106:h106…`), so the next import could no longer match
+      // it and the property lost its identity on the second round trip.
+      //
+      // A definition that keeps the id it already had needs no recorded origin;
+      // one that is NEW here, or whose key does not survive in its id, records the
+      // carried key so the next import of the same file resolves to it again.
+      // Record the carried key only when the stored id does NOT spell it back.
+      // That covers the three cases where the id alone is not the identity: a key
+      // longer than the 128-character storage bound (two keys can share the
+      // prefix), a key that had to be re-tagged for the wire (token-shaped, so
+      // its export spelling differs from itself), and an id that was renamed.
+      // A key that fits records nothing: minting `origin: 'priority'` for it made
+      // a CSV/JSON round-trip change the document.
       const keepOriginRaw = String((inc as AnyRecord)?.origin ?? '').trim();
-      const keepOrigin = keepOriginRaw || literalForeignIdentity(fullId);
+      const keepOrigin = keepOriginRaw ? keepOriginRaw
+        : finalId !== fullId || fullId !== id || originForWire(fullId) !== fullId ? literalForeignIdentity(fullId) : '';
       // Register the origin-bearing copy in byPair too — the exact-pair
       // branch above compares recorded origins to tell same-named keys
       // apart, and a minted definition without its origin in the pair map
       // silently merges every later key sharing its truncated id.
-      const finalDef = { ...def, origin: keepOrigin };
+      const finalDef = keepOrigin ? { ...def, origin: keepOrigin } : def;
       kept.push(finalDef);
       byPair.set(finalId + '|' + scope, finalDef);
       claimed.add(pairOf2(finalId, scope));
     }
     return { defs: kept, skipped, renameByPair, renamed };
   }
-  function importGraphData(data: any, label, append){
+  // `internal` marks a payload written by this same build (the CSV appendix):
+  // its custom-attribute identities are already internal, so the foreign
+  // definition merge/rebind must not run — it would add provenance markers
+  // that were never in the document.
+  function importGraphData(data: any, label, append, internal = false){
     // A blank or non-graph input ({}, an empty <graphml>, bare prose as DOT,
     // a truncated file) must never reach the document: replacing with zero
     // nodes destroys it silently. Fail loudly, change nothing.
@@ -1422,7 +2232,7 @@
       return;
     }
     const graph = data as AnyRecord;
-    if(!append && isRecord(graph)){
+    if(!append && !internal && isRecord(graph)){
       const customAttributes = graph.customAttributes;
       if(Array.isArray(customAttributes)){
         const { defs, skipped, renameByPair, renamed } = capCustomDefinitions(customAttributes, []);
@@ -1446,8 +2256,20 @@
     try{
       const text = await navigator.clipboard.readText();
       if(!text || !text.trim()){ toast(I18N.t('clipboard_empty')); return; }
-      assertImportTextSize(text);
+      assertImportTextSize(text, format);
       const append = $('#optImportAppend')?.checked;
+      // A partial appendix is a PATCH: it restores only its own sections and
+      // keeps the rest of the graph, so Append is ignored for it. File import
+      // asks before doing that; clipboard paste used to apply it silently, so
+      // pasting a nodes-only file with Append checked replaced the host's nodes
+      // (and its now-dangling edges) with no warning at all.
+      if(isCsvFormat(format)){
+        const info = csvAppendixInfo(text);
+        if((info.state === 'partial' || info.state === 'invalid')
+          && (state.nodes.length || state.edges.length)
+          && !await uiConfirm(importReplacementMessage(format, matrixImportMode(), info),
+            {danger: true, confirmLabel: I18N.t('import_btn')})) return;
+      }
       if(format === 'json'){
         const data = JSON.parse(text);
         importGraphData(decodeForeignGraphJson(data), 'JSON', append);
@@ -1472,11 +2294,19 @@
       }
     } catch(err){ toast(I18N.t('paste_failed', {msg: err.message})); }
   }
-  function parseCsv(text){
+  // `openQuote` reports a quoted field that never closed. Only text CUT inside a
+  // quoted cell can produce it (every export writes balanced quotes), so the
+  // caller treats it as proof of truncation instead of importing the tail as
+  // ordinary data — a cut in the middle of a JSON value otherwise became an
+  // absent field and the row was applied as if it had been written that way.
+  function parseCsv(text, rowStarts: number[] | null = null, state: { openQuote?: boolean } | null = null){
     const rows = [];
     let row = [], field = '', inQuotes = false;
-    text = text.replace(/^\ufeff/, '');
-    for(let i = 0; i < text.length; i++){
+    // Keep the original text: `rowStarts` records each row's offset so the
+    // preview can slice at the appendix without confusing quoted newlines.
+    const offset = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+    let rowStart = offset;
+    for(let i = offset; i < text.length; i++){
       const c = text[i];
       if(inQuotes){
         if(c === '"'){ if(text[i+1] === '"'){ field += '"'; i++; } else inQuotes = false; }
@@ -1485,11 +2315,19 @@
         if(c === '"') inQuotes = true;
         else if(c === ','){ row.push(field); field = ''; }
         else if(c === '\r'){ /* skip */ }
-        else if(c === '\n'){ row.push(field); rows.push(row); row = []; field = ''; }
+        else if(c === '\n'){
+          row.push(field); rows.push(row); rowStarts?.push(rowStart);
+          row = []; field = ''; rowStart = i + 1;
+        }
         else field += c;
       }
     }
-    if(field || row.length){ row.push(field); rows.push(row); }
+    if(field || row.length){ row.push(field); rows.push(row); rowStarts?.push(rowStart); }
+    // A trailing newline leaves `inQuotes` false; a cut inside a quoted cell
+    // leaves it true. That single flag distinguishes "the file ended" from
+    // "the file was cut", which is the whole difference between importing a
+    // document and importing a fragment of one.
+    if(state){ state.openQuote = inQuotes; }
     return rows.map(cells => cells.map(csvUnescapeCell));
   }
   // Every CSV importer used to write straight into state.nodes/state.edges, so
@@ -1514,10 +2352,12 @@
     pushHistory(label); queueRender(true, true); saveSoon();
     return { droppedNodes, droppedEdges };
   }
-  function csvImportToast(imported: number, dropped: number, skipped: number, limit: number, key: string, renamed = 0) {
-    // One toast, not a stack of four: the import reports itself once, and a
-    // rename note is appended rather than pushed on top of the summary.
-    const suffix = renamed > 0 ? ' · ' + I18N.t('csv_ids_renamed', {n: renamed}) : '';
+  function csvImportToast(imported: number, dropped: number, skipped: number, limit: number, key: string, renamed = 0, note = '') {
+    // One toast, not a stack of four: the import reports itself once, and the
+    // rename / interpretation notes are appended rather than pushed on top of
+    // the summary.
+    const suffix = (renamed > 0 ? ' · ' + I18N.t('csv_ids_renamed', {n: renamed}) : '')
+      + (note ? ' · ' + note : '');
     if(dropped > 0){ toast(I18N.t('csv_import_capped', {imported, dropped, limit}) + suffix); return; }
     if(skipped > 0){ toast(I18N.t('csv_import_skipped', {imported, skipped}) + suffix); return; }
     toast(I18N.t(key, {n: imported}) + suffix);
@@ -1578,7 +2418,12 @@
     };
   }
   function importEdgesCsv(text, append){
-    const rows = parseCsv(text);
+    // An unedited app export is a complete document; its appendix restores
+    // every field. Files without one keep the legacy partial behaviour.
+    const csvParts = splitCsvDocument(parseCsv(text));
+    const docStatus = importCsvDocument(csvParts.sections, append);
+    if(docStatus !== 'absent') return;
+    const rows = csvParts.main;
     if(rows.length < 2){ toast(I18N.t('no_edge_data')); return; }
     const header = rows[0].map(h => h.toLowerCase().trim());
     const idx = name => header.indexOf(name);
@@ -1640,8 +2485,20 @@
     const { droppedEdges } = commitCsvGraph(state.nodes, edges, 'import edges csv');
     csvImportToast(state.edges.length - initialEdges, droppedEdges, skipped, 8000, 'imported_n_edges', edgeIds.renamed());
   }
-  function importMatrixCsv(text, append){
-    const rows = parseCsv(text);
+  // The reader cannot infer direction from a matrix, so it applies the one
+  // interpretation the user selected (see matrixImportMode). Every populated
+  // cell becomes a list of edges in `cells` mode; in `mirror` mode a pair of
+  // symmetric cells with identical weights becomes ONE undirected edge per
+  // weight. Cells without a matching mirror (different weights, a one-sided
+  // cell, or a self-loop) keep the literal reading and use the graph's default
+  // direction. A symmetric pair that is *not* collapsed is reported in the
+  // toast, because two directed edges and one undirected edge are the same
+  // bytes in this format — no import can recover which one was exported.
+  function importMatrixCsv(text, append, mode: MatrixImportMode = matrixImportMode()){
+    const csvParts = splitCsvDocument(parseCsv(text));
+    const docStatus = importCsvDocument(csvParts.sections, append);
+    if(docStatus !== 'absent') return;
+    const rows = csvParts.main;
     if(rows.length < 2){ toast(I18N.t('no_matrix_data')); return; }
     const labels = rows[0].slice(1);
     const labelToId = new Map(state.nodes.map(n => [n.label, n.id]));
@@ -1668,7 +2525,9 @@
     const resolvableColumns = labels.reduce((n, l) => n + (resolveNode(l) != null ? 1 : 0), 0);
     const initialEdges = append ? state.edges.length : 0;
     const edges: GraphEdge[] = append ? state.edges.slice() : [];
-    let parsed = 0, skipped = 0, validRows = 0;
+    type MatrixCell = { from: string; to: string; weights: string[] };
+    const cells: MatrixCell[] = [];
+    let skipped = 0, validRows = 0;
     for(let r = 1; r < rows.length; r++){
       const row = rows[r]; if(!row.length) continue;
       const fromId = resolveNode(row[0]);
@@ -1698,12 +2557,47 @@
           skipped++;
           continue;
         }
-        for(const w of weights){
-          const dir = normalizeDirection((state.settings as any).direction ?? state.settings.directed);
-          edges.push({ id:'e' + (state.nextEdge + parsed), from: fromId, to: toId, weight: w.slice(0,50), label:'', directed: (dir !== 'undirected') as any, direction: dir as any, type:'' });
-          parsed++;
-        }
+        cells.push({from: fromId, to: toId, weights});
       }
+    }
+    // Resolve the ambiguity before creating any edge. JSON is the only exact
+    // format; these two readings are both guesses, so the toast says which one
+    // was applied whenever a symmetric pair was involved.
+    const dir = normalizeDirection((state.settings as any).direction ?? state.settings.directed);
+    const keyOf = (from: string, to: string) => JSON.stringify([from, to]);
+    const byKey = new Map<string, number[]>();
+    cells.forEach((cell, i) => {
+      const key = keyOf(cell.from, cell.to);
+      const list = byKey.get(key);
+      if(list) list.push(i); else byKey.set(key, [i]);
+    });
+    const sameWeights = (a: string[], b: string[]) => a.length === b.length && a.every((w, i) => w === b[i]);
+    const consumed = new Set<number>(), symmetricSeen = new Set<number>();
+    let parsed = 0, mirroredPairs = 0, ambiguousPairs = 0;
+    const pushEdge = (from: string, to: string, weight: string, undirected: boolean) => {
+      const d = undirected ? 'undirected' : dir;
+      edges.push({ id:'e' + (state.nextEdge + parsed), from, to, weight: weight.slice(0,50), label:'', directed: (d !== 'undirected') as any, direction: d as any, type:'' });
+      parsed++;
+    };
+    for(let i = 0; i < cells.length; i++){
+      if(consumed.has(i)) continue;
+      const cell = cells[i];
+      // A self-loop has no distinct mirror cell, so it can never be collapsed.
+      const partner = cell.from === cell.to ? undefined
+        : (byKey.get(keyOf(cell.to, cell.from)) || []).find(j =>
+            !consumed.has(j) && j !== i && sameWeights(cells[j].weights, cell.weights));
+      if(partner !== undefined && mode === 'mirror'){
+        consumed.add(i); consumed.add(partner);
+        mirroredPairs++;
+        for(const w of cell.weights) pushEdge(cell.from, cell.to, w, true);
+        continue;
+      }
+      if(partner !== undefined && !symmetricSeen.has(i) && !symmetricSeen.has(partner)){
+        // Literal reading: both cells stay edges, but warn that the same file
+        // could just as well have described one undirected edge.
+        ambiguousPairs++; symmetricSeen.add(i); symmetricSeen.add(partner);
+      }
+      for(const w of cell.weights) pushEdge(cell.from, cell.to, w, false);
     }
     // Commit zero edges only when the file says "empty graph": rows of live
     // nodes over live columns, and no populated byte anywhere that was not
@@ -1716,10 +2610,15 @@
       && validRows > 0 && skipped === 0;
     if(parsed === 0 && !append && !recognizable){ toast(I18N.t('csv_nothing_parsed')); return; }
     const { droppedEdges } = commitCsvGraph(state.nodes, edges, 'import matrix csv');
-    csvImportToast(state.edges.length - initialEdges, droppedEdges, skipped, 8000, 'imported_n_edges');
+    const note = mirroredPairs > 0 ? I18N.t('matrix_mirror_applied', {n: mirroredPairs})
+      : ambiguousPairs > 0 ? I18N.t('matrix_pairs_ambiguous', {n: ambiguousPairs}) : '';
+    csvImportToast(state.edges.length - initialEdges, droppedEdges, skipped, 8000, 'imported_n_edges', 0, note);
   }
   function importNodesCsv(text, append){
-    const rows = parseCsv(text);
+    const csvParts = splitCsvDocument(parseCsv(text));
+    const docStatus = importCsvDocument(csvParts.sections, append);
+    if(docStatus !== 'absent') return;
+    const rows = csvParts.main;
     if(rows.length < 2){ toast(I18N.t('no_node_data')); return; }
     const header = rows[0].map(h => h.toLowerCase().trim());
     const idx = name => header.indexOf(name);
@@ -2469,49 +3368,84 @@
     // changing defaults later affects all nodes with unset properties.
     return {title:'imported-graphml', nodes, edges, customAttributes, graphCustom, settings};
   }
+  // Auto-detection is resolved BEFORE the replace confirmation, so the dialog
+  // can name the operation the chosen format actually performs. An explicit
+  // per-format Import button skips this heuristic: pressing "Import Nodes CSV"
+  // means nodes, whatever the file is called, and the readers validate columns.
+  function csvKindFrom(name: string, text: string): string {
+    if(name.includes('edge')) return 'edges-csv';
+    if(name.includes('matrix')) return 'matrix-csv';
+    if(name.includes('node')) return 'nodes-csv';
+    const firstLine = text.split('\n')[0].toLowerCase();
+    if(firstLine.includes('source_id') || firstLine.includes('from')) return 'edges-csv';
+    if(firstLine.startsWith('id,') || firstLine.includes('label') && !firstLine.includes('source')) return 'nodes-csv';
+    return 'matrix-csv';
+  }
+  // Partial CSV imports do not replace the whole graph: Edges/Matrix CSV keep
+  // the nodes, Nodes CSV drops the old edges. The generic whole-graph wording
+  // used to claim otherwise for every format.
+  function importReplacementMessage(format: string, matrixMode: MatrixImportMode, csvInfo: CsvAppendixInfo): string {
+    // A complete appendix replaces the whole graph; a subset patches only the
+    // named parts; no appendix is a legacy/foreign partial CSV.
+    if(csvInfo.state === 'complete') return I18N.t('replace_with_full_csv');
+    if(csvInfo.state === 'partial') return I18N.t('apply_csv_sections', {sections: csvSectionLabels(csvInfo.names)});
+    if(csvInfo.state === 'invalid') return csvDamageMessage(csvInfo.damage, csvInfo.section);
+    if(format === 'edges-csv') return I18N.t('replace_edges_with_import');
+    if(format === 'matrix-csv') return I18N.t('replace_edges_with_matrix', {mode: matrixModeLabel(matrixMode)});
+    if(format === 'nodes-csv') return I18N.t('replace_nodes_with_import');
+    return I18N.t('replace_with_import');
+  }
   function importFile(file, forcedFormat='auto'){
     if(!file) return;
-    if(file.size > MAX_IMPORT_BYTES){
-      toast(I18N.t('import_too_large', {mb: Math.round(MAX_IMPORT_BYTES / 1024 / 1024)}));
+    if(file.size > MAX_CSV_IMPORT_BYTES){
+      toast(I18N.t('import_too_large', {mb: Math.round(MAX_CSV_IMPORT_BYTES / 1024 / 1024)}));
       return;
     }
     const reader = new FileReader();
+    const fileName = file.name || I18N.t('file_unnamed');
+    // FileReader.onload alone left a read failure (moved/deleted/locked file,
+    // permission error) or an abort completely silent: no toast, no dialog,
+    // and the user could not tell whether the import had run. Report each
+    // terminal state once, with something the user can do about it.
+    let readSettled = false;
+    const reportReadProblem = (message: string) => {
+      if(readSettled) return;
+      readSettled = true;
+      toast(message);
+    };
+    reader.onerror = () => {
+      const detail = reader.error?.message || I18N.t('file_read_unknown');
+      reportReadProblem(I18N.t('file_read_failed', {name: fileName, msg: detail}));
+    };
+    reader.onabort = () => reportReadProblem(I18N.t('file_read_aborted', {name: fileName}));
     reader.onload = async () => {
+      readSettled = true;
       try{
         const text = String(reader.result || '');
-        assertImportTextSize(text);
         const name = (file.name || '').toLowerCase();
-        const format = forcedFormat !== 'auto' ? forcedFormat : name.endsWith('.dot') || name.endsWith('.gv') ? 'dot' : name.endsWith('.graphml') || name.endsWith('.xml') ? 'graphml' : name.endsWith('.csv') ? 'csv' : 'json';
+        let format: string = forcedFormat !== 'auto' ? forcedFormat : name.endsWith('.dot') || name.endsWith('.gv') ? 'dot' : name.endsWith('.graphml') || name.endsWith('.xml') ? 'graphml' : name.endsWith('.csv') ? 'csv' : 'json';
+        if(format === 'csv') format = csvKindFrom(name, text);
+        // The per-format ceiling only applies once the kind is known; a CSV that
+        // arrives named `.txt` is still read as CSV and gets CSV's allowance.
+        assertImportTextSize(text, format);
         const append = $('#optImportAppend')?.checked;
-        // An explicit CSV kind (chosen with a per-format Import button) skips
-        // the filename/header heuristic below: a user who pressed "Import Nodes
-        // CSV" means nodes, whatever the file is called. The three readers keep
-        // their own column validation, so a mismatched file reports itself.
-        if(format !== 'auto' && format.endsWith('-csv')){
-          if(!append && (state.nodes.length || state.edges.length) && !await uiConfirm(I18N.t('replace_with_import'), {danger: true, confirmLabel: I18N.t('import_btn')})) return;
-          if(format === 'edges-csv') importEdgesCsv(text, append);
-          else if(format === 'matrix-csv') importMatrixCsv(text, append);
-          else importNodesCsv(text, append);
-          return;
-        }
-        if(!append && (state.nodes.length || state.edges.length) && !await uiConfirm(I18N.t('replace_with_import'), {danger: true, confirmLabel: I18N.t('import_btn')})) return;
-        if(format === 'dot') importGraphData(parseDot(text, { units: dotUnitsChoice() }), 'DOT', append);
+        const matrixMode = matrixImportMode();
+        const csvInfo = csvAppendixInfo(text);
+        // A partial appendix replaces selected parts even when Append is on:
+        // ask before patching, rather than silently ignoring that checkbox.
+        const needsConfirm = !append || csvInfo.state === 'partial' || csvInfo.state === 'invalid';
+        if(needsConfirm && (state.nodes.length || state.edges.length)
+          && !await uiConfirm(importReplacementMessage(format, matrixMode, csvInfo), {danger: true, confirmLabel: I18N.t('import_btn')})) return;
+        if(format === 'edges-csv') importEdgesCsv(text, append);
+        else if(format === 'matrix-csv') importMatrixCsv(text, append, matrixMode);
+        else if(format === 'nodes-csv') importNodesCsv(text, append);
+        else if(format === 'dot') importGraphData(parseDot(text, { units: dotUnitsChoice() }), 'DOT', append);
         else if(format === 'graphml') importGraphData(parseGraphml(text), 'GraphML', append);
-        else if(format === 'csv'){
-          // Auto-detect CSV type from filename or header
-          if(name.includes('edge')) importEdgesCsv(text, append);
-          else if(name.includes('matrix')) importMatrixCsv(text, append);
-          else if(name.includes('node')) importNodesCsv(text, append);
-          else {
-            // Detect by header
-            const firstLine = text.split('\n')[0].toLowerCase();
-            if(firstLine.includes('source_id') || firstLine.includes('from')) importEdgesCsv(text, append);
-            else if(firstLine.startsWith('id,') || firstLine.includes('label') && !firstLine.includes('source')) importNodesCsv(text, append);
-            else importMatrixCsv(text, append);
-          }
-        }
         else { importGraphData(decodeForeignGraphJson(JSON.parse(text)), 'JSON', append); }
       } catch(err){ toast(I18N.t('could_not_import', {msg: err.message})); }
     };
-    reader.readAsText(file);
+    try { reader.readAsText(file); }
+    catch(err){
+      reportReadProblem(I18N.t('file_read_failed', {name: fileName, msg: err.message || I18N.t('file_read_unknown')}));
+    }
   }
