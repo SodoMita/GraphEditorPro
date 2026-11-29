@@ -1485,6 +1485,21 @@
 
           <!-- ================= DATA ================= -->
           <section id="panel-data" class="tab-panel" role="tabpanel" aria-labelledby="tab-data" aria-hidden="true">
+            <details class="section">
+              <summary class="section-title" data-i18n="collab_title">Collaboration server</summary>
+              <div class="sec-body">
+                <p class="tiny muted" data-i18n="collab_help">Connect to this server to receive updates automatically. Send publishes the entire graph; unsent edits are never overwritten automatically.</p>
+                <label class="field" for="collabToken"><span data-i18n="collab_token">Access token</span><input id="collabToken" type="password" autocomplete="off"></label>
+                <div class="row" style="margin-top:8px">
+                  <button id="collabConnect" class="btn small" data-i18n="collab_connect">Connect</button>
+                  <button id="collabSend" class="btn small good" disabled data-i18n="collab_send">Send edits</button>
+                  <button id="collabReload" class="btn small" disabled data-i18n="collab_reload">Use server graph</button>
+                  <button id="collabDisconnect" class="btn small" disabled data-i18n="collab_disconnect">Disconnect</button>
+                </div>
+                <p id="collabStatus" class="tiny muted" role="status" aria-live="polite" data-i18n="collab_offline">Offline</p>
+              </div>
+            </details>
+
 
             <details class="section" open>
               <summary class="section-title"><span data-i18n="custom_attributes">Custom attributes</span></summary>
@@ -3179,6 +3194,20 @@ const I18N = {
         'dot_legacy_units': { en: 'DOT positions were read as pixels (an older GEP export), so the graph came in {f}× larger than its node sizes — use Fit', ru: 'Позиции DOT прочитаны как пиксели (старый экспорт GEP), граф пришёл в {f}× крупнее размеров узлов — нажмите «Fit»' },
         'csv_ids_renamed': { en: '{n} imported edge id(s) were already taken and got a new id', ru: '{n} id рёбер из файла уже заняты — выданы новые' },
         'clipboard_empty': { en: 'Clipboard is empty', ru: 'Буфер обмена пуст' },
+        'collab_title': { en: 'Collaboration server', ru: 'Сервер совместной работы' },
+        'collab_help': { en: 'Connect to this server to receive updates automatically. Send publishes the entire graph; unsent edits are never overwritten automatically.', ru: 'Подключитесь к серверу для автоматического получения изменений. Отправка публикует весь граф; неотправленные изменения не перезаписываются автоматически.' },
+        'collab_token': { en: 'Access token', ru: 'Токен доступа' },
+        'collab_connect': { en: 'Connect', ru: 'Подключить' },
+        'collab_send': { en: 'Send edits', ru: 'Отправить изменения' },
+        'collab_reload': { en: 'Use server graph', ru: 'Загрузить граф с сервера' },
+        'collab_disconnect': { en: 'Disconnect', ru: 'Отключить' },
+        'collab_offline': { en: 'Offline', ru: 'Не подключено' },
+        'collab_connected': { en: 'Connected · revision {n}', ru: 'Подключено · версия {n}' },
+        'collab_waiting': { en: 'Server update waiting until you finish editing.', ru: 'Обновление сервера ожидает завершения редактирования.' },
+        'collab_conflict': { en: 'Server changed. Your local edits are safe; use server graph to discard them.', ru: 'Сервер изменился. Ваши локальные изменения сохранены; загрузка графа с сервера их отменит.' },
+        'collab_error': { en: 'Server error: {msg}', ru: 'Ошибка сервера: {msg}' },
+        'collab_confirm': { en: 'Replace the local graph with the server graph? Local edits can be recovered with Undo.', ru: 'Заменить локальный граф графом с сервера? Локальные изменения можно восстановить через Отмену.' },
+        'collab_empty': { en: 'Connected · server is empty. Send edits to initialize it.', ru: 'Подключено · сервер пуст. Отправьте изменения для его инициализации.' },
         'paste_failed': { en: 'Paste failed: {msg}', ru: 'Ошибка вставки: {msg}' },
         'paste_invalid_fields': { en: 'Ignored {n} invalid clipboard field(s)', ru: 'Некорректные поля буфера обмена пропущены: {n}' },
         'nothing_to_import': { en: 'Nothing to import: {label} contains no nodes or edges', ru: 'Нечего импортировать: {label} не содержит узлов или рёбер' },
@@ -22167,11 +22196,318 @@ function wireUi() {
         resetInteractionState();
     });
 }
+// Optional same-origin collaboration. No request or credential storage occurs
+// until the user connects; Send is explicit, receive polls only while connected.
+function wireCollaboration() {
+    const token = $('#collabToken');
+    const connect = $('#collabConnect');
+    const send = $('#collabSend');
+    const reload = $('#collabReload');
+    const disconnect = $('#collabDisconnect');
+    const status = $('#collabStatus');
+    let active = false, busy = false, epoch = 0, revision = 0, baseline = '', secret = '', unsentInitial = false;
+    let timer = null;
+    let pending = null;
+    let requestController = null;
+    const message = (key, params) => { status.textContent = I18N.t(key, params); };
+    const buttons = () => { connect.disabled = active || busy; token.disabled = active || busy; send.disabled = !active || busy; reload.disabled = !active || busy; disconnect.disabled = !active; };
+    const localGraph = () => {
+        const graph = JSON.parse(snapshot());
+        // Camera, tools and selection belong to each user, not the shared graph.
+        for (const key of ['viewBox', 'selected', 'selection', 'mode', 'selectTool', 'selectCombine'])
+            delete graph[key];
+        // Autosave is a browser preference, never shared document data.
+        delete graph.settings.autosave;
+        return graph;
+    };
+    const serialized = () => JSON.stringify(localGraph());
+    const interactionInProgress = () => {
+        if (uiDialogOpen() || gestureActive || gizmoDrag || activePointers.size)
+            return true;
+        const focused = document.activeElement;
+        if (!focused || focused === token)
+            return false;
+        if (focused.isContentEditable)
+            return true;
+        if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement)
+            return !focused.disabled && !focused.readOnly;
+        return focused instanceof HTMLSelectElement && !focused.disabled;
+    };
+    // Prefer the same sparse node/edge upserts as paste. A removal or document
+    // metadata change cannot be expressed by that format, so use replacement.
+    const makePatch = (before, after) => {
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const metadata = (graph) => {
+            const copy = { ...graph };
+            delete copy.nodes;
+            delete copy.edges;
+            return copy;
+        };
+        if (!same(metadata(before), metadata(after)))
+            return null;
+        const patch = { nodes: [], edges: [] };
+        for (const group of ['nodes', 'edges']) {
+            const previous = new Map((before[group] || []).map((item) => [String(item.id), item]));
+            const current = after[group];
+            if (previous.size !== current.length || current.some((item, index) => String(item.id) !== String(before[group][index]?.id)))
+                return null;
+            for (const item of current) {
+                const original = previous.get(String(item.id));
+                if (Object.keys(original).some(key => !(key in item)))
+                    return null;
+                const delta = { id: item.id };
+                for (const key of Object.keys(item)) {
+                    if (key === 'id' || same(original[key], item[key]))
+                        continue;
+                    if (key === 'custom' && isRecord(original.custom) && isRecord(item.custom)) {
+                        if (Object.keys(original.custom).some(k => !Object.prototype.hasOwnProperty.call(item.custom, k)))
+                            return null;
+                        const custom = Object.create(null);
+                        for (const name of Object.keys(item.custom))
+                            if (!same(original.custom[name], item.custom[name]))
+                                custom[name] = item.custom[name];
+                        delta.custom = custom;
+                    }
+                    else
+                        delta[key] = item[key];
+                }
+                if (Object.keys(delta).length > 1)
+                    patch[group].push(delta);
+            }
+        }
+        return patch;
+    };
+    const applyRemote = (graph) => {
+        flushPendingHistory();
+        pushHistory('before server update');
+        const local = JSON.parse(snapshot());
+        // Replacement is based on defaults, not the previous document. Retain
+        // only explicitly local view/selection/tool state and autosave preference.
+        const incoming = { ...defaultState(), ...graph,
+            settings: { ...(isRecord(graph.settings) ? graph.settings : {}), autosave: state.settings.autosave },
+            viewBox: local.viewBox, selected: local.selected, selection: local.selection,
+            mode: local.mode, selectTool: local.selectTool, selectCombine: local.selectCombine };
+        applySnapshot(incoming);
+        pushHistory('server update');
+        baseline = serialized();
+    };
+    const request = async (method, body) => {
+        const controller = new AbortController();
+        requestController = controller;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        try {
+            const response = await fetch('/api/graph', { method, cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal,
+                headers: { 'Authorization': 'Bearer ' + secret, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+                ...(body ? { body: JSON.stringify(body) } : {}) });
+            const value = await response.json();
+            if (!response.ok) {
+                const error = new Error(value.error || `HTTP ${response.status}`);
+                error.status = response.status;
+                throw error;
+            }
+            return value;
+        }
+        finally {
+            clearTimeout(timeout);
+            if (requestController === controller)
+                requestController = null;
+        }
+    };
+    const later = () => { if (timer)
+        clearTimeout(timer); if (active)
+        timer = setTimeout(() => { void poll(); }, 3000); };
+    const poll = async () => {
+        if (!active || busy) {
+            later();
+            return;
+        }
+        const generation = epoch;
+        busy = true;
+        buttons();
+        try {
+            const data = await request('GET');
+            if (!active || generation !== epoch)
+                return;
+            if (data.revision !== revision) {
+                if (pending || unsentInitial || serialized() !== baseline) {
+                    message('collab_conflict');
+                }
+                else if (interactionInProgress()) {
+                    message('collab_waiting');
+                }
+                else if (data.graph) {
+                    applyRemote(data.graph);
+                    revision = data.revision;
+                    message('collab_connected', { n: revision });
+                }
+            }
+            else
+                message('collab_connected', { n: revision });
+        }
+        catch (error) {
+            if (active && generation === epoch)
+                message('collab_error', { msg: error.message });
+        }
+        finally {
+            busy = false;
+            buttons();
+            later();
+        }
+    };
+    connect.addEventListener('click', async () => {
+        if (active || busy)
+            return;
+        if (!/^https?:$/.test(location.protocol)) {
+            message('collab_error', { msg: 'Open the editor from the collaboration server' });
+            return;
+        }
+        if (!token.value) {
+            message('collab_error', { msg: 'Access token required' });
+            return;
+        }
+        secret = token.value;
+        const generation = ++epoch;
+        busy = true;
+        buttons();
+        try {
+            const before = serialized(), data = await request('GET');
+            if (generation !== epoch)
+                return;
+            if (data.graph) {
+                const confirmed = await showDialog({ title: I18N.t('collab_title'), message: I18N.t('collab_confirm'), danger: true });
+                if (!confirmed || generation !== epoch)
+                    return;
+                // Do not overwrite an edit that arrived while the confirmation was open.
+                if (serialized() !== before) {
+                    message('collab_conflict');
+                    return;
+                }
+                applyRemote(data.graph);
+                unsentInitial = false;
+            }
+            else {
+                baseline = serialized();
+                unsentInitial = true;
+            }
+            revision = data.revision;
+            active = true;
+            token.value = '';
+            pending = null;
+            message(data.graph ? 'collab_connected' : 'collab_empty', { n: revision });
+        }
+        catch (error) {
+            if (generation === epoch)
+                message('collab_error', { msg: error.message });
+        }
+        finally {
+            busy = false;
+            buttons();
+            later();
+        }
+    });
+    send.addEventListener('click', async () => {
+        if (!active || busy)
+            return;
+        const generation = epoch;
+        busy = true;
+        buttons();
+        try {
+            if (!pending) {
+                const bytes = new Uint8Array(16);
+                crypto.getRandomValues(bytes);
+                const graph = localGraph();
+                const patch = unsentInitial ? null : makePatch(JSON.parse(baseline), graph);
+                const changeId = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+                pending = patch ? { method: 'PATCH', body: { baseRevision: revision, changeId, patch }, graph }
+                    : { method: 'PUT', body: { baseRevision: revision, changeId, graph }, graph };
+            }
+            const submitted = pending;
+            const data = await request(submitted.method, submitted.body);
+            if (!active || generation !== epoch)
+                return;
+            revision = data.revision;
+            baseline = JSON.stringify(submitted.graph);
+            unsentInitial = false;
+            pending = null;
+            message('collab_connected', { n: revision });
+        }
+        catch (error) {
+            if (active && generation === epoch) {
+                if (error.status === 409) {
+                    pending = null;
+                    message('collab_conflict');
+                }
+                else {
+                    if (error.status >= 400 && error.status < 500)
+                        pending = null;
+                    message('collab_error', { msg: error.message });
+                }
+            }
+        }
+        finally {
+            busy = false;
+            buttons();
+            later();
+        }
+    });
+    reload.addEventListener('click', async () => {
+        if (!active || busy)
+            return;
+        const generation = epoch;
+        busy = true;
+        buttons();
+        try {
+            const before = serialized(), data = await request('GET');
+            if (!active || generation !== epoch)
+                return;
+            if (!data.graph) {
+                message('collab_empty');
+                return;
+            }
+            const confirmed = await showDialog({ title: I18N.t('collab_title'), message: I18N.t('collab_confirm'), danger: true });
+            if (!confirmed || !active || generation !== epoch)
+                return;
+            if (serialized() !== before) {
+                message('collab_conflict');
+                return;
+            }
+            applyRemote(data.graph);
+            revision = data.revision;
+            pending = null;
+            unsentInitial = false;
+            message('collab_connected', { n: revision });
+        }
+        catch (error) {
+            if (active && generation === epoch)
+                message('collab_error', { msg: error.message });
+        }
+        finally {
+            busy = false;
+            buttons();
+            later();
+        }
+    });
+    disconnect.addEventListener('click', () => {
+        epoch++;
+        active = false;
+        secret = '';
+        pending = null;
+        requestController?.abort();
+        if (timer)
+            clearTimeout(timer);
+        timer = null;
+        token.value = '';
+        message('collab_offline');
+        buttons();
+    });
+    buttons();
+}
 function init() {
     // Загрузить язык и применить переводы до рендеринга
     I18N.load();
     I18N.applyAll();
     wireUi();
+    wireCollaboration();
     loadSaved();
     syncControls();
     syncHotkeyInputs();
