@@ -73,7 +73,7 @@
   function beginPinch(a,b){
     if(pinch) return;
     gestureActive = true;
-    if(edgeDraft){ edgeDraft = null; dragLine.style.display = 'none'; dragLine.setAttribute('d',''); }
+    if(edgeDraft){ edgeDraft = null; dragLine.style.display = 'none'; dragLine.setAttribute('d',''); if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender(); }
     if(gizmoDrag) endGizmoDrag(true);
     if(drag){
       if(drag.fastNodeId) moveNodeFast(drag.fastNodeId);
@@ -217,6 +217,7 @@
       markSidebarDirty();
       queueRender(false);
     }
+    if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
   }
   function polygonCloseThreshold(){ return Math.max(10, state.viewBox.w / 160); }
   function handlePolygonPointerDown(ev){
@@ -262,6 +263,7 @@
       toast(I18N.t('polygon_selected', {n: hit.nodes.length, m: hit.edges.length}));
     } else if(!cancel) toast(I18N.t('polygon_needs_3'));
     setStatusOnly();
+    if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
   }
 
   function renderSelectionDraft(){
@@ -293,6 +295,7 @@
         start.setAttribute('class','selection-draft');
         selectionOverlayLayer.appendChild(start);
       }
+      if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
       return;
     } else {
       el = document.createElementNS(NS,'path');
@@ -302,6 +305,7 @@
     }
     el.setAttribute('class', (el.getAttribute('class') || '') + ' selection-draft');
     selectionOverlayLayer.appendChild(el);
+    if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
   }
   function hitTestSelection(draft, _liveBrush=false){
     const nodes = [], edges = [];
@@ -504,7 +508,14 @@
   function doubleClickTarget(ev){
     const direct = (ev.target as Element | null)?.closest?.('.node, .edge') as HTMLElement | null;
     if(direct?.dataset?.id) return {kind: direct.classList.contains('node') ? 'node' as const : 'edge' as const, id: direct.dataset.id};
-    return documentHitAt(ev.clientX, ev.clientY) || lastPressed;
+    const domHit = documentHitAt(ev.clientX, ev.clientY);
+    if(domHit) return domHit;
+    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+      const p = clientToWorld(ev.clientX, ev.clientY, currentCamera());
+      const gh = graphWebglHitTest(p);
+      if (gh) return { kind: gh.type, id: gh.id };
+    }
+    return lastPressed;
   }
   function editQuickByHit(hit: {kind: 'node' | 'edge'; id: string}){
     // Only in the tools where a double click is unambiguous. In the drag-select
@@ -576,7 +587,6 @@
       const centerR = nodeCentreHitRadius(n);
       if(Math.hypot(p.x - n.x, p.y - n.y) > centerR){ deselect(); return; }
     }
-
     // === ROBUST GROUP DRAG FIX ===
     // When the clicked node is already in the current multi-selection,
     // do NOT call setSelection (which would collapse it in Override mode).
@@ -611,6 +621,109 @@
     $('#canvasWrap').classList.add('fast-interaction');
     setStatusOnly();
   }
+  function pointToSegDist(px,py,ax,ay,bx,by){
+    const dx=bx-ax, dy=by-ay;
+    const len2=dx*dx+dy*dy;
+    if(len2===0) return Math.hypot(px-ax,py-ay);
+    let t=((px-ax)*dx + (py-ay)*dy)/len2;
+    t=Math.max(0,Math.min(1,t));
+    return Math.hypot(px-(ax+t*dx), py-(ay+t*dy));
+  }
+
+  function graphWebglHitTest(p): { type: 'node' | 'edge'; id: string } | null {
+    if(!p) return null;
+    // Nodes on top (rendered last -> check from end)
+    for(let i = state.nodes.length - 1; i >= 0; i--){
+      const n = state.nodes[i];
+      if(!n || n.hidden) continue;
+      const v = typeof nodeVisualC === 'function' ? nodeVisualC(n) : {width:n.width||100,height:n.height||60,shape:n.shape||'rect'};
+      const geo = typeof nodeHitGeometry === 'function' ? nodeHitGeometry(v) : {enlarged:false, radius:Math.min((v.width||100),(v.height||60))/2};
+      const dx = p.x - n.x, dy = p.y - n.y;
+      if (geo.enlarged) {
+        if (dx*dx + dy*dy <= geo.radius*geo.radius) return { type:'node' as const, id:String(n.id) };
+        continue;
+      }
+      const hw = Math.max(1, (v.width||100)/2);
+      const hh = Math.max(1, (v.height||60)/2);
+      let inside = false;
+      const shape = String(v.shape || 'rect');
+      if (shape === 'circle' || shape === 'ellipse' || shape === 'database' || shape === 'cylinder') {
+        inside = ((dx*dx)/(hw*hw) + (dy*dy)/(hh*hh)) <= 1;
+      } else if (shape === 'diamond') {
+        inside = (Math.abs(dx)/hw + Math.abs(dy)/hh) <= 1;
+      } else {
+        // rect / rounded / default
+        inside = Math.abs(dx) <= hw && Math.abs(dy) <= hh;
+      }
+      if (inside) return { type:'node' as const, id:String(n.id) };
+    }
+    // Edges (hit-test by distance to rendered path)
+    const cam = currentCamera();
+    const rect = canvasViewportRect();
+    const ppu = (rect.width && rect.height) ? Math.min(rect.width / cam.w, rect.height / cam.h) : 1;
+    const thresholdWorld = Math.max(6, 10 / Math.max(0.001, ppu));
+    const rs = (typeof renderScale === 'number' && renderScale) ? renderScale : 1;
+    const prx = (typeof renderX === 'function') ? renderX(p.x) : p.x * rs;
+    const pry = (typeof renderY === 'function') ? renderY(p.y) : p.y * rs;
+    const rThreshold = thresholdWorld * rs;
+    for(let i = state.edges.length - 1; i >= 0; i--){
+      const e = state.edges[i];
+      if(!e || e.hidden) continue;
+      const a = nodeById(e.from), b = nodeById(e.to);
+      if(!a || !b) continue;
+      if (typeof edgePath !== 'function') continue;
+      const d = edgePath(a, b, e);
+      if (!d) continue;
+      let hit = false;
+      if (d.kind === 'quad' && d.cx != null) {
+        let prev = {x:d.sx, y:d.sy};
+        for(let t=1;t<=14;t++){
+          const tt=t/14, mt=1-tt;
+          const x = mt*mt*d.sx + 2*mt*tt*d.cx + tt*tt*d.ex;
+          const y = mt*mt*d.sy + 2*mt*tt*d.cy + tt*tt*d.ey;
+          if (pointToSegDist(prx,pry,prev.x,prev.y,x,y) <= rThreshold) { hit = true; break; }
+          prev = {x,y};
+        }
+      } else if (d.kind === 'cubic' && d.c1x != null) {
+        let prev = {x:d.sx, y:d.sy};
+        for(let t=1;t<=18;t++){
+          const tt=t/18, mt=1-tt;
+          const x = mt*mt*mt*d.sx + 3*mt*mt*tt*d.c1x + 3*mt*tt*tt*d.c2x + tt*tt*tt*d.ex;
+          const y = mt*mt*mt*d.sy + 3*mt*mt*tt*d.c1y + 3*mt*tt*tt*d.c2y + tt*tt*tt*d.ey;
+          if (pointToSegDist(prx,pry,prev.x,prev.y,x,y) <= rThreshold) { hit = true; break; }
+          prev = {x,y};
+        }
+      } else {
+        hit = pointToSegDist(prx,pry,d.sx,d.sy,d.ex,d.ey) <= rThreshold;
+      }
+      if (hit) return { type:'edge' as const, id:String(e.id) };
+    }
+    return null;
+  }
+
+  function handleWebglEdgePointerDown(ev, edgeId){
+    const e = edgeById(edgeId);
+    if(!e) return;
+    ev.stopPropagation();
+    flushZoomPreview();
+    notePress('edge', edgeId);
+    if(ev.button === 1 || ev.button === 2){ registerPointer(ev); pendingEdgeFrom = null; startPan(ev); return; }
+    if(ev.button !== 0) return;
+    if(polygonToolActive()){ registerPointer(ev); handlePolygonPointerDown(ev); return; }
+    if(state.mode === 'move'){ centerOnFurthestNodeOfEdge(e); return; }
+    if(state.settings.hitTestMode === 'center'){
+      const pa = nodeById(e.from), pb = nodeById(e.to);
+      if(pa && pb){
+        const p = clientToWorld(ev.clientX, ev.clientY, currentCamera());
+        const mx=(pa.x+pb.x)/2, my=(pa.y+pb.y)/2;
+        const len = Math.hypot(pb.x-pa.x, pb.y-pa.y) || 1;
+        if(Math.hypot(p.x-mx, p.y-my) > Math.max(10, len*0.18)){ deselect(); return; }
+      }
+    }
+    const combine = effectiveSelectCombine(ev);
+    setSelection([], [edgeId], {type:'edge', id:edgeId}, combine);
+  }
+
   // Attach canvas pointer/wheel listeners to the stable, viewport-sized
   // #canvasWrap rather than the <svg> it contains, so input over every pixel of
   // the canvas viewport is always received.
@@ -630,6 +743,16 @@
     }
     if(ev.button !== 0) return;
     if(ev.target.closest && ev.target.closest('.node,.edge')) return;
+    // WebGL mode: no SVG node/edge DOM, so hit-test graph geometry here.
+    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+      // Don't hijack gizmo interactions (gizmo is SVG overlay).
+      const inGizmo = ev.target && ev.target.closest && ev.target.closest('#gizmoLayer, .gizmo, [data-gizmo]');
+      if (inGizmo) return;
+      const hit = graphWebglHitTest(pointFromEvent(ev));
+      if (hit && hit.type === 'node') { onNodePointerDown(ev, hit.id); return; }
+      if (hit && hit.type === 'edge') { handleWebglEdgePointerDown(ev, hit.id); return; }
+      // no graph hit -> continue to empty-space handling below
+    }
     if(polygonToolActive()){
       pendingEdgeFrom = null;
       handlePolygonPointerDown(ev);
@@ -819,6 +942,7 @@
         toast(I18N.t('source_tap_target'));
         queueRender(false);
       } else queueRender(false);
+      if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
     }
     if(gizmoDrag && ev.pointerId === gizmoDrag.pointerId){
       endGizmoDrag(!cancel);
@@ -847,6 +971,7 @@
       // The snapshot for undo is deferred to idle time: it serialises the whole
       // document, and the release frame must belong to the gesture.
       if(moved) pushHistorySoon('move node');
+      if(moved && typeof isWebglBackendActive === 'function' && isWebglBackendActive()) { try { graphGlRender(); } catch {} }
     }
     if(pan){
       const completedPan = pan;
@@ -873,10 +998,18 @@
   function updateDragLine(p, clientX, clientY){
     const from = nodeById(edgeDraft.from); if(!from) return;
     dragLine.setAttribute('d', `M ${renderX(from.x)} ${renderY(from.y)} L ${renderX(p.x)} ${renderY(p.y)}`); dragLine.style.display = 'block';
-    
+
     // Detect if pointer is over a node and adjust line appearance
-    const target = document.elementFromPoint(clientX, clientY)?.closest?.('.node') as HTMLElement | null;
-    if(target && target.dataset.id){
+    let targetNodeId: string | null = null;
+    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+      const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(p) : null;
+      if (hit && hit.type === 'node' && hit.id !== String(edgeDraft.from)) targetNodeId = String(hit.id);
+    } else {
+      const target = document.elementFromPoint(clientX, clientY)?.closest?.('.node') as HTMLElement | null;
+      if(target && target.dataset.id) targetNodeId = String(target.dataset.id);
+    }
+    if (edgeDraft) edgeDraft.targetNodeId = targetNodeId;
+    if(targetNodeId){
       // Over a node: make line wider and brighter
       dragLine.style.strokeWidth = '4';
       dragLine.style.stroke = 'var(--accent)';
@@ -887,6 +1020,7 @@
       dragLine.style.stroke = '';
       dragLine.style.opacity = '';
     }
+    if(typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
   }
 
   function startPan(ev){

@@ -655,6 +655,9 @@
     const inhEl = $('#optInheritDefaults'); if(inhEl) inhEl.checked = state.settings.inheritDefaults !== false;
     const noLblEl = $('#optNoLabel'); if(noLblEl) noLblEl.checked = Boolean(state.settings.noLabel);
     const chkPreserve = document.getElementById('chkCopyPreserve') as HTMLInputElement | null; if(chkPreserve) chkPreserve.checked = state.settings.copyPreserveExternal !== false;
+    const rbEl = document.getElementById('renderBackendSelect') as HTMLSelectElement | null;
+    if(rbEl) rbEl.value = state.settings.renderBackend === 'webgl' ? 'webgl' : 'svg';
+    if(typeof syncRenderBackendToSetting === 'function') syncRenderBackendToSetting();
     if(syncUiHooks) syncUiHooks();
     syncStyleControls();
     syncEditTypeLists();
@@ -820,6 +823,7 @@
     renderCanvasActive = true;
     try {
     beginRenderPass();
+    const webglActiveNow = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
     // One decision per pass: is this selection too large to decorate item by
     // item? Both layer passes read it, so the look can never be half outline
     // and half colour within one frame.
@@ -832,19 +836,29 @@
     // A new generation: from here on, every element the passes touch is stamped
     // with this number, and anything still carrying an older one is out of date.
     renderGen++;
-    renderEdges();
-    renderNodes();
-    // Both layers now match this revision; a pass before the next mutation can
-    // trust geometry, label visibility and selection as they are.
-    paintedRev = graphRev;
-    paintedStyleRev = styleRev;
-    paintedNodeStyle = styleFingerprint('node');
-    paintedEdgeStyle = styleFingerprint('edge');
-    lastPaintedGen = renderGen;
+    if (webglActiveNow) {
+      // Performance: do not build/update SVG node/edge DOM in WebGL mode.
+      // The WebGL renderer draws the graph; hit-testing uses graph geometry.
+      clearGraphSvgDomForWebgl();
+    } else {
+      markSvgGraphDomDirty();
+      renderEdges();
+      renderNodes();
+      // Both layers now match this revision; a pass before the next mutation can
+      // trust geometry, label visibility and selection as they are.
+      paintedRev = graphRev;
+      paintedStyleRev = styleRev;
+      paintedNodeStyle = styleFingerprint('node');
+      paintedEdgeStyle = styleFingerprint('edge');
+      lastPaintedGen = renderGen;
+    }
     renderGizmo();
     updateUndoRedo();
     resetSelectionMirror();
     endRenderPass();
+    if(webglActiveNow) {
+      try { graphGlRender(); } catch (err) { console.warn('graphGlRender failed', err); }
+    }
     } finally {
       renderCanvasActive = false;
     }
@@ -982,6 +996,9 @@
     setAttr(cameraLayer, 'transform', cameraMatrixText(cameraDeltaMatrix(cam, REFERENCE_VIEWBOX, projViewport)));
     updateGridBackground(cam, projViewport);
     syncEdgeLabelVisibility();
+    if(typeof isWebglBackendActive === 'function' && isWebglBackendActive() && !renderCanvasActive){
+      try { graphGlRender(camera); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
+    }
     return (viewport.width && viewport.height) ? viewport : null;
   }
   function applyPreviewCamera(preview, rect=null){
@@ -1042,6 +1059,8 @@
     const v = BigInt(Math.trunc(finite(origin, 0)));
     return Number(((v % m) + m) % m);
   }
+  let webglGridGeom: any = null;
+  function getWebglGridGeom(){ return webglGridGeom; }
   function updateGridBackground(vb=renderCamera(), cachedRect=null){
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
@@ -1049,14 +1068,15 @@
     const rect = canvasViewportRect(cachedRect);
     if(!rect.width || !rect.height) return;
     updateCameraViewportAspect(rect);
-    setStyleIfChanged(gridLayer.style, 'backgroundColor', state.settings.canvasBgColor || '#020617');
+    const bgColor = state.settings.canvasBgColor || '#020617';
+    setStyleIfChanged(gridLayer.style, 'backgroundColor', bgColor);
     const settings = state.settings;
     const gx = settings.gridSizeX || settings.gridSize || 40;
     const gy = settings.gridSizeY || settings.gridSize || 40;
     const cam = boundedCamera(vb);
     // Match SVG preserveAspectRatio="xMidYMid meet" exactly.
     const pitch = Math.min(rect.width / cam.w, rect.height / cam.h);
-    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; return; }
+    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; return; }
     // Visible world rectangle (including letterboxing) is needed by the
     // decimation budget below.
     const offX = (rect.width - cam.w * pitch) / 2;
@@ -1106,7 +1126,7 @@
        visX0 < -L || visX1 > L || visY0 < -L || visY1 > L ||
        Math.max(Math.abs(visX0), Math.abs(visX1)) / stepX > GRID_INDEX_LIMIT ||
        Math.max(Math.abs(visY0), Math.abs(visY1)) / stepY > GRID_INDEX_LIMIT){
-      clearGridPaths(); gridBounds = null; return;
+      clearGridPaths(); gridBounds = null; webglGridGeom = null; return;
     }
     // Keep the existing paths while the camera stays inside their apron.
     const marginX = spanX * 0.75, marginY = spanY * 0.75;
@@ -1158,20 +1178,31 @@
     const majorEveryY = Math.max(1, Math.round(majorY / stepY));
     let minorD = '', majorD = '';
     const nX = Math.max(0, lastX - firstX + 1), nY = Math.max(0, lastY - firstY + 1);
+    const vMinor: number[] = [], vMajor: number[] = [], hMinor: number[] = [], hMajor: number[] = [];
     for(let i = 0; i < nX; i++){
       const k = firstX + i, x = clampRenderCoord(k * stepX - phaseX);
-      if(k % majorEveryX === 0) majorD += `M ${x} ${drawnY0} V ${drawnY1} `;
-      else minorD += `M ${x} ${drawnY0} V ${drawnY1} `;
+      if(k % majorEveryX === 0){ majorD += `M ${x} ${drawnY0} V ${drawnY1} `; vMajor.push(x); }
+      else { minorD += `M ${x} ${drawnY0} V ${drawnY1} `; vMinor.push(x); }
     }
     for(let i = 0; i < nY; i++){
       const k = firstY + i, y = clampRenderCoord(k * stepY - phaseY);
-      if(k % majorEveryY === 0) majorD += `M ${drawnX0} ${y} H ${drawnX1} `;
-      else minorD += `M ${drawnX0} ${y} H ${drawnX1} `;
+      if(k % majorEveryY === 0){ majorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMajor.push(y); }
+      else { minorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMinor.push(y); }
     }
-    setAttr(gridMinorLines, 'd', minorD.trim());
-    setAttr(gridMajorLines, 'd', majorD.trim());
-    setAttr(gridMinorLines, 'stroke', minorColor);
-    setAttr(gridMajorLines, 'stroke', majorColor);
+    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1 };
+    const webglActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    if (webglActive) {
+      // Grid is drawn by the WebGL renderer in webgl mode.
+      setAttr(gridMinorLines, 'd', '');
+      setAttr(gridMajorLines, 'd', '');
+      // Keep GL canvas in sync when grid settings/camera change outside a full GL render pass.
+      if (typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
+    } else {
+      setAttr(gridMinorLines, 'd', minorD.trim());
+      setAttr(gridMajorLines, 'd', majorD.trim());
+      setAttr(gridMinorLines, 'stroke', minorColor);
+      setAttr(gridMajorLines, 'stroke', majorColor);
+    }
     // Cache comparisons are in raw world units; only the path strings are
     // scaled into safe SVG coordinates.
     gridBounds = {tileSig, x0:rawX0, x1:rawX1, y0:rawY0, y1:rawY1};
@@ -1310,6 +1341,7 @@
     drag.fastFrame = true;
     requestAnimationFrame(() => {
       moveDragFast();
+      if(typeof isWebglBackendActive === 'function' && isWebglBackendActive()) { try { graphGlRender(); } catch {} }
       if(drag) drag.fastFrame = false;
     });
   }
@@ -1365,6 +1397,26 @@
   function newSpine(){ return { arr: [] as any[], dirty: false } as any; }
   const edgeSpine = newSpine(), nodeSpine = newSpine();
   function spineFor(layer){ return layer === edgesLayer ? edgeSpine : nodeSpine; }
+  let svgGraphDomClearedForWebgl = false;
+  function clearGraphSvgDomForWebgl(){
+    if(svgGraphDomClearedForWebgl) return;
+    try { edgesLayer.replaceChildren(); } catch { edgesLayer.innerHTML = ''; }
+    try { nodesLayer.replaceChildren(); } catch { nodesLayer.innerHTML = ''; }
+    nodeEls.clear();
+    edgeEls.clear();
+    edgeSpine.arr.length = 0;
+    nodeSpine.arr.length = 0;
+    // Force a full SVG rebuild when returning to SVG mode.
+    paintedRev = -1;
+    paintedStyleRev = -1;
+    paintedNodeStyle = '';
+    paintedEdgeStyle = '';
+    lastPaintedGen = -1;
+    svgGraphDomClearedForWebgl = true;
+  }
+  function markSvgGraphDomDirty(){
+    svgGraphDomClearedForWebgl = false;
+  }
   // `gen` is the pass generation the element was last fully written in; -1
   // means "never", which also covers elements created outside a pass.
   function spineEntry(id, el){
@@ -1688,7 +1740,7 @@
     if(!isRenderablePoint(mx, my)) return false;
     return Boolean(bounds) && mx >= bounds.x0 && mx <= bounds.x1 && my >= bounds.y0 && my <= bounds.y1;
   }
-  function edgePath(a,b,e,vc=null){
+  function edgePath(a,b,e,vc=null,skipPath=false){
     const ra = nodeRadiusC(a, vc), rb = nodeRadiusC(b, vc);
     const rc = clampRenderCoord;
     const rawAx = rawRenderX(a.x), rawAy = rawRenderY(a.y);
@@ -1699,7 +1751,7 @@
     const arrowGapEnd = hasEnd ? arrowLen : 2;
     const arrowGapStart = hasStart ? arrowLen : 2;
     const arrowSize = v.arrowSize;
-    const empty = () => ({ path:'', labelX:0, labelY:0, tx:0, ty:0, tipX:null, tipY:null, arrowAngle:null, startTipX:null, startTipY:null, startArrowAngle:null, arrowSize });
+    const empty = () => ({ path:'', labelX:0, labelY:0, tx:0, ty:0, tipX:null, tipY:null, arrowAngle:null, startTipX:null, startTipY:null, startArrowAngle:null, arrowSize, kind:'none', sx:0, sy:0, ex:0, ey:0, cx:null, cy:null, c1x:null, c1y:null, c2x:null, c2y:null });
     // A self-loop lives entirely around one node: if that node is outside the
     // safe render window the loop cannot have a visible segment.
     if(a.id === b.id){
@@ -1736,7 +1788,7 @@
         startTipY = rc(syRaw + sas * arrowGapStart);
         startArrowAngle = startAngle;
       }
-      return { path:`M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize };
+      return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'cubic', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x, c1y, c2x, c2y };
     }
     const clip = clipEdgeSegment(rawAx, rawAy, rawBx, rawBy);
     if(!clip) return empty();
@@ -1763,7 +1815,7 @@
       const tipY = clip.endClipped || !hasEnd ? null : rc(tyRaw + as * arrowGapEnd);
       const startTipX = clip.startClipped || !hasStart ? null : rc(sxRaw + sac * arrowGapStart);
       const startTipY = clip.startClipped || !hasStart ? null : rc(syRaw + sas * arrowGapStart);
-      return { path:`M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX:mx, labelY:my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize };
+      return { path: skipPath ? '' : `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX:mx, labelY:my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'quad', sx, sy, ex:tx, ey:ty, cx:mx, cy:my, c1x:null, c1y:null, c2x:null, c2y:null };
     }
     const arrowAngle = Math.atan2(uy, ux);
     const startArrowAngle = Math.atan2(-uy, -ux);
@@ -1771,7 +1823,7 @@
     const tipY = clip.endClipped || !hasEnd ? null : rc(clip.y1 - uy * rb);
     const startTipX = clip.startClipped || !hasStart ? null : rc(clip.x0 + ux * ra);
     const startTipY = clip.startClipped || !hasStart ? null : rc(clip.y0 + uy * ra);
-    return { path:`M ${sx} ${sy} L ${tx} ${ty}`, labelX:rc(midRawX), labelY:rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize };
+    return { path: skipPath ? '' : `M ${sx} ${sy} L ${tx} ${ty}`, labelX:rc(midRawX), labelY:rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'line', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x:null, c1y:null, c2x:null, c2y:null };
   }
   // A 50-unit node becomes sub-pixel when Fit spans millions of units, so
   // Chromium cannot hit-test the visible shape. Keep a transparent circular
@@ -2442,6 +2494,25 @@
     const note = $('#matrixNote');
     const vr = state.settings.visibleRange || {start:-1, end:-1};
     const rangeActive = vr.start >= 0 || vr.end >= 0;
+    const useCanvas = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+
+    if(useCanvas){
+      // Canvas backend: matrix and edge list rendered as canvases.
+      try {
+        if(typeof renderMatrixCanvas === 'function') renderMatrixCanvas();
+        if(typeof renderEdgeListCanvas === 'function') renderEdgeListCanvas();
+        return;
+      } catch (err) {
+        console.warn('Canvas matrix/edge-list render failed, falling back to DOM', err);
+        if(typeof teardownMatrixCanvasHost === 'function') try { teardownMatrixCanvasHost(); } catch {}
+        if(typeof teardownEdgeListCanvasHost === 'function') try { teardownEdgeListCanvasHost(); } catch {}
+        // fall through to DOM rendering
+      }
+    }
+
+    // DOM/SVG backend (default): restore existing table rendering exactly.
+    if(typeof teardownMatrixCanvasHost === 'function') teardownMatrixCanvasHost();
+    if(typeof teardownEdgeListCanvasHost === 'function') teardownEdgeListCanvasHost();
     // The rebuild replaces #matrixHost: remember an editor the user has open
     // (value and caret) so it can be re-opened on the fresh DOM below.
     captureMatrixEditSession();
@@ -2686,5 +2757,9 @@
 
   function showMoreEdgeRows(){
     edgeListRenderLimit += configuredEdgeListPageSize();
+    if(typeof isWebglBackendActive === 'function' && isWebglBackendActive()){
+      if(typeof renderEdgeListCanvas === 'function') renderEdgeListCanvas();
+      return;
+    }
     $('#edgeListHost').innerHTML = edgeListHtml();
   }

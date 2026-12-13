@@ -739,6 +739,11 @@
       nodeCustom: Object.create(null), edgeCustom: Object.create(null),
       snap:false, snapX:false, snapY:false, gridSize:40, gridSizeX:40, gridSizeY:40,
       autosave:true, matrixLimit:90, edgeListPageSize:250, matrixDimension:0, brushDiameter:80,
+      // Rendering backend. 'svg' is the default and always-available DOM/SVG
+      // renderer. 'webgl' opts into the canvas/WebGL renderer for the graph
+      // canvas, adjacency matrix, and edge list; it falls back to 'svg' when
+      // WebGL is unavailable or fails at runtime.
+      renderBackend: 'svg',
       // Hit-testing for selection: 'any' selects nodes/edges by any part of
       // them; 'center' selects only at the exact centre of a node/edge.
       hitTestMode: 'any',
@@ -1831,6 +1836,7 @@
     settings.edgeLabelFont = String(settings.edgeLabelFont || 'Inter').slice(0, 60);
     settings.edgeLabelSize = clamp(finite(settings.edgeLabelSize, 12), 4, 72);
     settings.hitTestMode = ['any','center'].includes(settings.hitTestMode) ? settings.hitTestMode : 'any';
+    settings.renderBackend = settings.renderBackend === 'webgl' ? 'webgl' : 'svg';
     // Merge nested defaults objects
     settings.graphDefaults = {
       ...base.settings.graphDefaults,

@@ -162,6 +162,28 @@
       overscroll-behavior:none;
     }
     #graphCanvas *{user-select:none; -webkit-user-select:none; -webkit-touch-callout:none}
+    #graphGlCanvas{
+      position:absolute; inset:0; width:100%; height:100%; display:none; pointer-events:none;
+    }
+    .canvas-wrap.webgl-active #graphGlCanvas{display:block}
+        .canvas-wrap.webgl-active #edgesLayer .edge-line,
+    .canvas-wrap.webgl-active #edgesLayer .edge-arrow,
+    .canvas-wrap.webgl-active #edgesLayer .edge-arrow-start,
+    .canvas-wrap.webgl-active #edgesLayer .edge-sel,
+    .canvas-wrap.webgl-active #edgesLayer .edge-sel-arrow,
+    .canvas-wrap.webgl-active #edgesLayer .edge-label,
+    .canvas-wrap.webgl-active #edgesLayer .edge-weight,
+    .canvas-wrap.webgl-active #edgesLayer .label-plate,
+    .canvas-wrap.webgl-active #nodesLayer .node-shape,
+    .canvas-wrap.webgl-active #nodesLayer .node-sel,
+    .canvas-wrap.webgl-active #nodesLayer text,
+    .canvas-wrap.webgl-active #nodesLayer .label-plate,
+    .canvas-wrap.webgl-active #nodesLayer .node-hit,
+    .canvas-wrap.webgl-active #selectionLayer *,
+    .canvas-wrap.webgl-active #selectionOverlayLayer *,
+    .canvas-wrap.webgl-active #dragLine { fill:transparent !important; stroke:transparent !important; color:transparent !important; }
+    .canvas-wrap.webgl-active #edgesLayer .edge-hit { stroke:transparent !important; fill:none !important; }
+    .graph-a11y-layer{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
     .canvas-hud{position:absolute; left:10px; top:10px; display:flex; gap:6px; flex-wrap:wrap; pointer-events:none; max-width:60%}
     .canvas-hud > *{pointer-events:auto}
     .status-pill{

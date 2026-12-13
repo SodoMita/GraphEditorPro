@@ -235,6 +235,10 @@
     // The gizmo frames the selection, so it follows every selection change
     // that did not go through a full render pass.
     renderGizmo();
+    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+      if (typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
+      else if (typeof graphGlRender === 'function') { try { graphGlRender(); } catch {} }
+    }
   }
   function matrixAttrValue(value: string){
     // Ids are sanitised to [A-Za-z0-9_-], so an attribute selector is safe;
@@ -243,8 +247,14 @@
     return api && typeof api.escape === 'function' ? api.escape(value) : String(value).replace(/["\\]/g, '\\$&');
   }
   function updateMatrixSelectionDom(changedNodes: string[] | null = null, changedEdges: string[] | null = null){
+    if(typeof isWebglBackendActive === 'function' && isWebglBackendActive()){
+      if(typeof renderMatrixCanvas === 'function' && document.getElementById('matrixHost')?.dataset.canvasRenderer === '1') renderMatrixCanvas();
+      if(typeof renderEdgeListCanvas === 'function' && document.getElementById('edgeListHost')?.dataset.canvasRenderer === '1') renderEdgeListCanvas();
+      // keep selection mirror but DOM table is not present in canvas mode
+    }
     const host = $('#matrixHost');
     if(!host || !host.firstElementChild) return;
+    if(host.dataset && host.dataset.canvasRenderer === '1') return;
     // The matrix panel is hidden in "graph" view and its HTML is rebuilt from
     // the current selection whenever the view switches back — no need to sync.
     const mainEl = document.querySelector('.main');
