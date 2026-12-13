@@ -1195,6 +1195,8 @@
       // Grid is drawn by the WebGL renderer in webgl mode.
       setAttr(gridMinorLines, 'd', '');
       setAttr(gridMajorLines, 'd', '');
+      // Keep GL canvas in sync when grid settings/camera change outside a full GL render pass.
+      if (typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
     } else {
       setAttr(gridMinorLines, 'd', minorD.trim());
       setAttr(gridMajorLines, 'd', majorD.trim());

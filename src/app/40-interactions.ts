@@ -747,11 +747,10 @@
     if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
       // Don't hijack gizmo interactions (gizmo is SVG overlay).
       const inGizmo = ev.target && ev.target.closest && ev.target.closest('#gizmoLayer, .gizmo, [data-gizmo]');
-      if (!inGizmo) {
-        const hit = graphWebglHitTest(pointFromEvent(ev));
-        if (hit && hit.type === 'node') { onNodePointerDown(ev, hit.id); return; }
-        if (hit && hit.type === 'edge') { handleWebglEdgePointerDown(ev, hit.id); return; }
-      }
+      if (inGizmo) return;
+      const hit = graphWebglHitTest(pointFromEvent(ev));
+      if (hit && hit.type === 'node') { onNodePointerDown(ev, hit.id); return; }
+      if (hit && hit.type === 'edge') { handleWebglEdgePointerDown(ev, hit.id); return; }
       // no graph hit -> continue to empty-space handling below
     }
     if(polygonToolActive()){
@@ -999,10 +998,18 @@
   function updateDragLine(p, clientX, clientY){
     const from = nodeById(edgeDraft.from); if(!from) return;
     dragLine.setAttribute('d', `M ${renderX(from.x)} ${renderY(from.y)} L ${renderX(p.x)} ${renderY(p.y)}`); dragLine.style.display = 'block';
-    
+
     // Detect if pointer is over a node and adjust line appearance
-    const target = document.elementFromPoint(clientX, clientY)?.closest?.('.node') as HTMLElement | null;
-    if(target && target.dataset.id){
+    let targetNodeId: string | null = null;
+    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+      const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(p) : null;
+      if (hit && hit.type === 'node' && hit.id !== String(edgeDraft.from)) targetNodeId = String(hit.id);
+    } else {
+      const target = document.elementFromPoint(clientX, clientY)?.closest?.('.node') as HTMLElement | null;
+      if(target && target.dataset.id) targetNodeId = String(target.dataset.id);
+    }
+    if (edgeDraft) edgeDraft.targetNodeId = targetNodeId;
+    if(targetNodeId){
       // Over a node: make line wider and brighter
       dragLine.style.strokeWidth = '4';
       dragLine.style.stroke = 'var(--accent)';

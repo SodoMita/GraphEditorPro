@@ -22,6 +22,9 @@
   function getGraphGlCanvas(): HTMLCanvasElement | null {
     return document.getElementById('graphGlCanvas') as HTMLCanvasElement | null;
   }
+  function getGraphA11yLayer(): HTMLElement | null {
+    return document.getElementById('graphA11yLayer');
+  }
 
   function setRenderBackendStatus(text: string, tone: 'muted' | 'warn' | 'ok' = 'muted'): void {
     const el = document.getElementById('renderBackendStatus');
@@ -140,9 +143,12 @@
       void main(){
         if(uUseTex > 0.5){
           vec4 t = texture2D(uTex, vUv);
-          gl_FragColor = vec4(vColor.rgb, vColor.a * t.a);
+          // Canvas textures are uploaded as premultiplied alpha; output premultiplied.
+          // vColor.rgb = tint color, vColor.a = tint alpha (straight).
+          gl_FragColor = vec4(t.rgb * vColor.rgb, t.a * vColor.a);
         } else {
-          gl_FragColor = vColor;
+          // Solid colors are passed as straight-alpha RGBA; convert to premultiplied.
+          gl_FragColor = vec4(vColor.rgb * vColor.a, vColor.a);
         }
       }`;
     const prog = glCreateProgram(gl, vs, fs);
@@ -422,6 +428,7 @@
   class GlShapeAtlas {
     gl: WebGLRenderingContext;
     pageSize = 1024;
+    maxPages = 8;
     pages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture; x: number; y: number; rowH: number; dirty: boolean; }> = [];
     map: Map<string, ShapeAtlasEntry> = new Map();
     tick = 0;
@@ -461,6 +468,7 @@
       const pad = 2;
       const W = Math.ceil(w) + pad * 2;
       const H = Math.ceil(h) + pad * 2;
+      if (W > this.pageSize || H > this.pageSize) return null;
       for (let i = 0; i < this.pages.length; i++) {
         const p = this.pages[i];
         if (p.x + W > this.pageSize) { p.x = 0; p.y += p.rowH; p.rowH = 0; }
@@ -469,10 +477,13 @@
         p.x += W; p.rowH = Math.max(p.rowH, H);
         return { pageIndex: i, x, y, W, H };
       }
+      // Add a new page if we haven't exceeded the cap.
+      if (this.pages.length >= this.maxPages) return null;
       const p = this.addPage();
       if (!p) return null;
       const i = this.pages.length - 1;
-      if (W > this.pageSize || H > this.pageSize) return null;
+      if (p.x + W > this.pageSize) { p.x = 0; p.y += p.rowH; p.rowH = 0; }
+      if (p.y + H > this.pageSize) return null;
       const x = p.x + pad, y = p.y + pad;
       p.x += W; p.rowH = Math.max(p.rowH, H);
       return { pageIndex: i, x, y, W, H };
@@ -547,67 +558,95 @@
       const q=w/4;
       ctx.moveTo(cx-hw+q, cy-hh); ctx.lineTo(cx+hw-q, cy-hh); ctx.lineTo(cx+hw, cy);
       ctx.lineTo(cx+hw-q, cy+hh); ctx.lineTo(cx-hw+q, cy+hh); ctx.lineTo(cx-hw, cy); ctx.closePath();
-    } else {
-      // rect / rounded / default
+    } else if (shape === 'square' || shape === 'rect') {
+      ctx.rect(cx-hw, cy-hh, w, h);
+    } else if (shape === 'roundrect' || shape === 'rounded') {
       const r = Math.min(10, hw, hh);
-      if (shape === 'roundrect' || shape === 'rounded' || shape === 'rect' || shape === 'square') {
-        if (typeof (ctx as any).roundRect === 'function') {
-          (ctx as any).roundRect(cx-hw, cy-hh, w, h, r);
-        } else {
-          ctx.moveTo(cx-hw+r, cy-hh);
-          ctx.arcTo(cx+hw, cy-hh, cx+hw, cy+hh, r);
-          ctx.arcTo(cx+hw, cy+hh, cx-hw, cy+hh, r);
-          ctx.arcTo(cx-hw, cy+hh, cx-hw, cy-hh, r);
-          ctx.arcTo(cx-hw, cy-hh, cx+hw, cy-hh, r);
-          ctx.closePath();
-        }
+      if (typeof (ctx as any).roundRect === 'function') {
+        (ctx as any).roundRect(cx-hw, cy-hh, w, h, r);
       } else {
-        ctx.rect(cx-hw, cy-hh, w, h);
+        ctx.moveTo(cx-hw+r, cy-hh);
+        ctx.arcTo(cx+hw, cy-hh, cx+hw, cy+hh, r);
+        ctx.arcTo(cx+hw, cy+hh, cx-hw, cy+hh, r);
+        ctx.arcTo(cx-hw, cy+hh, cx-hw, cy-hh, r);
+        ctx.arcTo(cx-hw, cy-hh, cx+hw, cy-hh, r);
+        ctx.closePath();
+      }
+    } else {
+      // default: ellipse/circle (matches mesh fallback)
+      if (typeof (ctx as any).ellipse === 'function') {
+        ctx.ellipse(cx, cy, Math.max(0.5,hw), Math.max(0.5,hh), 0, 0, Math.PI*2);
+      } else {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(Math.max(0.5,hw), Math.max(0.5,hh));
+        ctx.arc(0, 0, 1, 0, Math.PI*2);
+        ctx.restore();
       }
     }
   }
 
-  function getShapeAtlasEntry(shape: string, w: number, h: number, fillCss: string, strokeCss: string, strokeW: number, strokeStyle: string, selected: boolean): ShapeAtlasEntry | null {
+  function getShapeAtlasEntry(shape: string, w: number, h: number, fillCss: string, strokeCss: string, strokeW: number, strokeStyle: string, selected: boolean, pixelScale: number): ShapeAtlasEntry | null {
     const atlas = getShapeAtlas();
     if (!atlas || atlas.disabled) return null;
-    // Quantize size to reduce atlas explosion (nodes often share sizes)
-    const qw = Math.max(4, Math.round(w));
-    const qh = Math.max(4, Math.round(h));
+    // Quantize to reduce atlas explosion (nodes often share sizes/styles).
+    const qw = Math.max(4, Math.round(w * 2) / 2);
+    const qh = Math.max(4, Math.round(h * 2) / 2);
     const qsw = Math.round(strokeW * 10) / 10;
-    const key = `s:${shape}|${qw}x${qh}|f:${fillCss}|st:${strokeCss}|sw:${qsw}|ss:${strokeStyle||'solid'}|sel:${selected?1:0}`;
+    // Rasterize at screen resolution (quantized) so shapes stay crisp when zoomed.
+    const ps = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
+    const key = `s:${shape}|${qw}x${qh}|f:${fillCss}|st:${strokeCss}|sw:${qsw}|ss:${strokeStyle||'solid'}|sel:${selected?1:0}|ps:${ps}`;
     const existing = atlas.map.get(key);
     if (existing) { existing.lastUse = ++atlas.tick; return existing; }
-    const pad = Math.ceil(Math.max(2, qsw * 1.5 + (selected ? 6 : 0) + 2));
-    const W = Math.ceil(qw + pad*2);
-    const H = Math.ceil(qh + pad*2);
-    const slot = (atlas as any).alloc(W, H);
+
+    // Pad in world units, then scale to bitmap pixels.
+    const padW = Math.max(2, qsw * 1.5 + (selected ? 6 : 0) + 2);
+    const worldW = qw + padW * 2;
+    const worldH = qh + padW * 2;
+    let bw = Math.max(4, Math.ceil(worldW * ps));
+    let bh = Math.max(4, Math.ceil(worldH * ps));
+    // Cap bitmap size to keep atlas stable.
+    const MAX_TEX = 512;
+    const cap = Math.min(1, MAX_TEX / Math.max(bw, bh));
+    const rs = ps * cap;
+    bw = Math.max(4, Math.ceil(worldW * rs));
+    bh = Math.max(4, Math.ceil(worldH * rs));
+
+    // Allocate space in atlas. alloc() adds its own 2px gutter.
+    const slot = (atlas as any).alloc(bw, bh);
     if (!slot) return null;
     const p = atlas.pages[slot.pageIndex];
-    const ox = slot.x, oy = slot.y;
+    const ox = slot.x; // inner origin (alloc already inset by its pad)
+    const oy = slot.y;
     p.ctx.save();
-    p.ctx.clearRect(ox - 2, oy - 2, W + 4, H + 4);
-    p.ctx.translate(ox + pad + qw/2, oy + pad + qh/2);
+    // Clear the full reserved block (including gutter) to avoid edge bleeding.
+    p.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    p.ctx.clearRect(ox - 2, oy - 2, bw + 4, bh + 4);
+    // Draw in world units scaled to bitmap pixels.
+    p.ctx.translate(ox + bw / 2, oy + bh / 2);
+    p.ctx.scale(rs, rs);
+
     // selection ring
     if (selected) {
       p.ctx.save();
-      p.ctx.shadowColor = 'rgba(34,211,238,0.0)';
       drawNodeShapePath(p.ctx, shape, 0, 0, qw + 6, qh + 6);
       p.ctx.strokeStyle = 'rgba(34,211,238,0.95)';
       p.ctx.lineWidth = 4;
+      p.ctx.setLineDash([]);
       p.ctx.stroke();
       p.ctx.restore();
     }
     // fill
     drawNodeShapePath(p.ctx, shape, 0, 0, qw, qh);
-    p.ctx.fillStyle = fillCss || '#334155';
+    p.ctx.fillStyle = fillCss || '#0ea5e9';
     p.ctx.fill();
     // stroke
     if (qsw > 0 && strokeStyle !== 'none') {
       p.ctx.strokeStyle = strokeCss || '#94a3b8';
       p.ctx.lineWidth = qsw;
       if (strokeStyle && strokeStyle !== 'solid') {
-        const dash = edgeDashPatternFor(strokeStyle, qsw) || [4,2];
-        try { p.ctx.setLineDash(dash.map((v:number)=>Math.max(0.5, v*qsw))); } catch {}
+        const dash = edgeDashPatternFor(strokeStyle, qsw) || [4, 2];
+        try { p.ctx.setLineDash(dash.map((v: number) => Math.max(0.5, v * qsw))); } catch {}
       } else {
         try { p.ctx.setLineDash([]); } catch {}
       }
@@ -619,10 +658,15 @@
     const entry: ShapeAtlasEntry = {
       tex: p.tex, page: slot.pageIndex,
       u0: ox / atlas.pageSize, v0: oy / atlas.pageSize,
-      u1: (ox + W) / atlas.pageSize, v1: (oy + H) / atlas.pageSize,
-      w: W, h: H, lastUse: atlas.tick, key
+      u1: (ox + bw) / atlas.pageSize, v1: (oy + bh) / atlas.pageSize,
+      w: worldW, h: worldH, lastUse: atlas.tick, key
     };
     atlas.map.set(key, entry);
+    // Simple eviction of map entries (texture space is not reclaimed; page count is bounded by alloc).
+    if (atlas.map.size > 1500) {
+      const entries = [...atlas.map.values()].sort((a, b) => a.lastUse - b.lastUse);
+      for (let i = 0; i < 400 && i < entries.length; i++) atlas.map.delete(entries[i].key);
+    }
     return entry;
   }
 
@@ -977,13 +1021,14 @@
         const hw=q.w/2, hh=q.h/2;
         const x0=q.cx-hw, y0=q.cy-hh, x1=q.cx+hw, y1=q.cy+hh;
         const a=q.alpha;
+        // tint = white * alpha (straight RGBA)
         b.data.push(
-          x0,y0,a,a,a,a,q.u0,q.v0,
-          x1,y0,a,a,a,a,q.u1,q.v0,
-          x1,y1,a,a,a,a,q.u1,q.v1,
-          x0,y0,a,a,a,a,q.u0,q.v0,
-          x1,y1,a,a,a,a,q.u1,q.v1,
-          x0,y1,a,a,a,a,q.u0,q.v1,
+          x0,y0,1,1,1,a,q.u0,q.v0,
+          x1,y0,1,1,1,a,q.u1,q.v0,
+          x1,y1,1,1,1,a,q.u1,q.v1,
+          x0,y0,1,1,1,a,q.u0,q.v0,
+          x1,y1,1,1,1,a,q.u1,q.v1,
+          x0,y1,1,1,1,a,q.u0,q.v1,
         );
       }
       glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
@@ -1015,6 +1060,7 @@
       graphGlClear(bg);
       const m = graphCameraMapping(camera);
       const shapes = new GlMeshBuilder();
+      const nodeSolidShapes = new GlMeshBuilder();
       // Grid in WebGL mode (SVG grid paths are cleared by updateGridBackground).
       const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
       if (grid) {
@@ -1176,8 +1222,10 @@
           const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
           const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
           const selRing = selected && !bulk;
-          const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing);
+          const pixelScale = m.scale * (graphGl.lastDpr || 1);
+          const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
           if (entry) {
+            // entry.w/h are in world units (visual size); map to CSS px at current camera scale.
             shapeQuads.push({ tex: entry.tex, u0: entry.u0, v0: entry.v0, u1: entry.u1, v1: entry.v1, cx: p.x, cy: p.y, w: entry.w * m.scale, h: entry.h * m.scale, alpha: 1 });
             drewAtlas = true;
           }
@@ -1187,7 +1235,7 @@
           const fill = parseCssColorToRgba(v.color || '#0ea5e9', '#0ea5e9');
           const strokeColor = v.strokeStyle === 'none' ? null : parseCssColorToRgba(v.strokeColor || '#e2e8f0', '#e2e8f0');
           const strokeW = (v.strokeSize ?? 2.2) * m.scale;
-          drawNodeShape(shapes, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', selected && !bulk);
+          drawNodeShape(nodeSolidShapes, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', selected && !bulk);
         }
 
         // Label
@@ -1219,7 +1267,7 @@
               else if (anchor === 'end') px = tx - plateW + platePad;
               if (baseline === 'auto') py = ty - plateH + fontSizeCss * 0.2;
               else if (baseline === 'hanging') py = ty - fontSizeCss * 0.2;
-              shapes.pushRect(px + plateW/2, py + plateH/2, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+              nodeSolidShapes.pushRect(px + plateW/2, py + plateH/2, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
               textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeCss / tex.fontPx, alpha: 1 });
             }
           } else {
@@ -1237,15 +1285,18 @@
         if (from) {
           const a = mapWorldToCss(m, from.x, from.y);
           const b = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
-          shapes.pushLine(a.x,a.y,b.x,b.y, Math.max(1.5, 2*m.scale), parseCssColorToRgba('#22d3ee','#22d3ee'));
+          const draftTarget = (edgeDraft as any).targetNodeId;
+          const draftColor = parseCssColorToRgba(draftTarget ? '#22d3ee' : '#22d3ee', '#22d3ee');
+          const draftW = Math.max(1.5, (draftTarget ? 4 : 2) * m.scale);
+          shapes.pushLine(a.x,a.y,b.x,b.y, draftW, draftColor);
           // arrow head
           const ang = Math.atan2(b.y-a.y, b.x-a.x);
-          const ah = 10 * m.scale;
+          const ah = (draftTarget ? 12 : 10) * m.scale;
           const baseX = b.x - Math.cos(ang)*ah;
           const baseY = b.y - Math.sin(ang)*ah;
           const nx = -Math.sin(ang)*ah*0.45;
           const ny = Math.cos(ang)*ah*0.45;
-          shapes.pushTri(b.x,b.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, parseCssColorToRgba('#22d3ee','#22d3ee'));
+          shapes.pushTri(b.x,b.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, draftColor);
         }
       }
 
@@ -1301,7 +1352,14 @@
       if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
       glDrawArrays(gl, prog, vbo, shapes, m, false);
       glRenderAtlasQuads(m, shapeQuads);
+      if (nodeSolidShapes.data.length) glDrawArrays(gl, prog, vbo, nodeSolidShapes, m, false);
       glRenderTexturedQuads(m, textQuads);
+
+      // Lightweight accessibility summary (no per-node SVG/DOM in WebGL mode).
+      try {
+        const a11y = getGraphA11yLayer();
+        if (a11y) a11y.textContent = `Graph (WebGL): ${state.nodes.length} nodes, ${state.edges.length} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`;
+      } catch {}
     } catch (err) {
       console.warn('WebGL graph render failed', err);
       handleGraphGlRuntimeError(err);
@@ -1386,6 +1444,8 @@
     // SVG
     effectiveRenderBackend = 'svg';
     syncRenderBackendDom();
+    const a11y = getGraphA11yLayer();
+    if (a11y) a11y.textContent = '';
     if (!opts.silent) {
       // only show toast for explicit user switch, not silent fallbacks
     }
@@ -1409,6 +1469,8 @@
         }
       }
     }
+    const a11y = getGraphA11yLayer();
+    if (a11y && effectiveRenderBackend !== 'webgl') a11y.textContent = '';
     // Matrix/edge list follow the same backend selection.
     syncMatrixEdgeListBackendDom();
     updateRenderBackendUi();
