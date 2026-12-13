@@ -93,7 +93,7 @@
   }
 
   // --- Minimal WebGL 2D renderer for graph canvas ---
-  type GlProg = { prog: WebGLProgram; aPos: number; aColor: number; aUv: number; uClip: WebGLUniformLocation | null; uUseTex: WebGLUniformLocation | null; uTex: WebGLUniformLocation | null; };
+  type GlProg = { prog: WebGLProgram; aPos: number; aColor: number; aUv: number; uClip: WebGLUniformLocation | null; uUseTex: WebGLUniformLocation | null; uTex: WebGLUniformLocation | null; uPointSize: WebGLUniformLocation | null; };
 
   function glCreateShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader {
     const sh = gl.createShader(type);
@@ -128,11 +128,13 @@
       attribute vec4 aColor;
       attribute vec2 aUv;
       uniform vec4 uClip; // sx, sy, tx, ty
+      uniform float uPointSize;
       varying vec4 vColor;
       varying vec2 vUv;
       void main(){
         vec2 c = vec2(aPos.x * uClip.x + uClip.z, aPos.y * uClip.y + uClip.w);
         gl_Position = vec4(c, 0.0, 1.0);
+        gl_PointSize = uPointSize > 0.0 ? uPointSize : 1.0;
         vColor = aColor;
         vUv = aUv;
       }`;
@@ -162,6 +164,7 @@
       uClip: gl.getUniformLocation(prog, 'uClip'),
       uUseTex: gl.getUniformLocation(prog, 'uUseTex'),
       uTex: gl.getUniformLocation(prog, 'uTex'),
+      uPointSize: gl.getUniformLocation(prog, 'uPointSize'),
     };
   }
 
@@ -890,7 +893,7 @@
   }
 
   function pushEdgePath(builder: GlMeshBuilder, m: GraphCameraMapping, d: any, thicknessCss: number, color: [number,number,number,number], dashPattern: number[] | null) {
-    if (!d || !d.path) return;
+    if (!d || d.kind === 'none') return;
     let pts: Array<{x:number;y:number}> = [];
     if (d.kind === 'line') {
       pts = [mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.ex, d.ey)];
@@ -1081,6 +1084,7 @@
     const u = graphGlClipUniform(m);
     gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
     gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
+    gl.uniform1f(prog.uPointSize, 1);
     if (useTex && tex) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1089,7 +1093,7 @@
     gl.drawArrays(gl.TRIANGLES, 0, data.length / 8);
   }
 
-  function glDrawPrepared(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, vertCount: number, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null, firstVert = 0) {
+  function glDrawPrepared(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, vertCount: number, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null, firstVert = 0, mode: number = 0, pointSize = 1) {
     if (!vertCount) return;
     gl.useProgram(prog.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -1103,12 +1107,13 @@
     const u = graphGlClipUniform(m);
     gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
     gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
+    gl.uniform1f(prog.uPointSize, pointSize);
     if (useTex && tex) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1i(prog.uTex, 0);
     }
-    gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
+    gl.drawArrays(mode || gl.TRIANGLES, firstVert, vertCount);
   }
 
   function graphGlDrawText(builder: GlMeshBuilder, tex: TextTex, cxCss: number, cyCss: number, anchor: string, baseline: string, scale: number, alpha = 1) {
@@ -1257,11 +1262,9 @@
     const mixStr = (s: any) => {
       const str = s == null ? '' : String(s);
       mix(str.length);
-      // sample a few chars for speed (enough to catch typical edits)
-      if (str.length > 0) {
-        mix(str.charCodeAt(0));
-        mix(str.charCodeAt(str.length - 1));
-        mix(str.charCodeAt((str.length / 2) | 0));
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
       }
     };
     const s = state.settings || ({} as any);
@@ -1280,6 +1283,8 @@
     mixStr(s.gridColor || '');
     mix((Number(s.edgeArrowScale) || 0) * 1000);
     mix((renderScale || 1) * 1000);
+    // graphDefaults affects node/edge visual resolution (weight viz, defaults, etc.)
+    try { mixStr(JSON.stringify(s.graphDefaults || {})); } catch { mixStr(String(s.graphDefaults || '')); }
     // selection (hash all ids to avoid false negatives on same-size swaps)
     const selN = selectedNodeIds();
     const selE = selectedEdgeIds();
@@ -1334,47 +1339,59 @@
       }
     }
     // camera/viewport keys are handled separately (pan fast path)
-    return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
+        return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
   }
+
 
   function graphGlDrawRetained(m: GraphCameraMapping) {
     const gl = graphGl.gl; const prog = graphGl.prog;
     if (!gl || !prog) return;
     gl.useProgram(prog.prog);
+    const pointMode = !!(graphGl as any).lastPointMode;
     // grid
     if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
     // edges
-    if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null);
-    // node atlas quads
-    if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
-      const nodeCount = graphGl.lastNodeCount;
-      const quadTexBySlot = graphGl.lastQuadTexBySlot;
-      const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
-      let i = 0;
-      while (i < nodeCount) {
-        const tex = quadTexBySlot[i];
-        if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
-        let j = i + 1;
-        while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
-        const startVert = i * 6;
-        const vertCount = (j - i) * 6;
-        glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
-        i = j;
+    if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
+      glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
+    }
+    if (pointMode) {
+      // nodes as GL_POINTS (no textured quads / no thick node meshes)
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
+        const psize = Math.max(1, Math.min(64, Math.round(m.scale * 50 * (graphGl.lastDpr || 1)))); // ~node diameter in device px
+        glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null, 0, gl.POINTS, psize);
+      }
+    } else {
+      // node atlas quads
+      if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
+        const nodeCount = graphGl.lastNodeCount;
+        const quadTexBySlot = graphGl.lastQuadTexBySlot;
+        const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
+        let i = 0;
+        while (i < nodeCount) {
+          const tex = quadTexBySlot[i];
+          if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
+          let j = i + 1;
+          while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
+          const startVert = i * 6;
+          const vertCount = (j - i) * 6;
+          glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
+          i = j;
+        }
+      }
+      // fallback node solid shapes + plates
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null);
+      // text plates
+      const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
+      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+      // text glyphs
+      if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
+        for (const batch of graphGl.lastTextBatches) {
+          glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
+        }
       }
     }
-    // fallback node solid shapes + plates
-    if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null);
-    // overlay
+    // overlay (selection/drag) - always triangles
     if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
-    // text plates
-    const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
-    if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
-    // text glyphs
-    if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
-      for (const batch of graphGl.lastTextBatches) {
-        glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
-      }
-    }
   }
 
   function graphGlRender(camera: any = currentCamera()) {
@@ -1395,11 +1412,14 @@
       const selectedEdges = selectedEdgeIds();
       const bulk = accentBudgetExceeded(selectedNodes.size, selectedEdges.size);
 
-      // Fast path: on pan-only (camera tx/ty changed, zoom/viewport/scene unchanged)
-      // skip all geometry rebuilds and redraw retained buffers with the new uniform.
+      // Fast path: on camera-only (pan/zoom, scene unchanged) skip geometry rebuilds
+      // and redraw retained buffers with the new uniform.
       const cameraKey = `${m.tx.toFixed(3)}|${m.ty.toFixed(3)}|${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
       const zoomKey = `${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
-      const sceneKey = graphGlSceneFingerprint();
+      // Zoomed-out LOD: same threshold family as nodeHitGeometry (shape radius < 3px).
+      const nodePointMode = (m.scale * 25) < 3;
+      (graphGl as any).lastPointMode = nodePointMode;
+      const sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
       const cameraOnly = sceneKey === graphGl.lastSceneKey && cameraKey !== graphGl.lastCameraKey;
       const noChange = sceneKey === graphGl.lastSceneKey && cameraKey === graphGl.lastCameraKey;
       if (noChange) {
@@ -1438,14 +1458,16 @@
 
       // --- Build edge data (needed for labels and edge rendering) ---
       const edgeData: Array<{e:any; d:any; v:any; selected:boolean}> = [];
-      for (const e of state.edges) {
-        const a = nodeById(e.from), b = nodeById(e.to);
-        if (!a || !b) continue;
-        if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
-        const d = edgePath(a,b,e, localVC, true);
-        if (!d || !d.path) continue;
-        const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
-        edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });
+      if (!nodePointMode) {
+        for (const e of state.edges) {
+          const a = nodeById(e.from), b = nodeById(e.to);
+          if (!a || !b) continue;
+          if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
+          const d = edgePath(a,b,e, localVC, true);
+          if (!d || d.kind === 'none') continue;
+          const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+          edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });
+        }
       }
 
       // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
@@ -1465,6 +1487,141 @@
         }
         const gridKey = grid ? `g:${grid.x0}:${grid.x1}:${grid.y0}:${grid.y1}:${(grid.vMinor||[]).length}:${(grid.vMajor||[]).length}:${(grid.hMinor||[]).length}:${(grid.hMajor||[]).length}` : 'g:none';
         glUploadSeg(graphGl.gridSeg, gl, b, gridKey);
+      }
+
+      if (nodePointMode) {
+        // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS.
+        // Skips textured node quads + text glyph passes (the expensive ones).
+        // Overlay (selection/edge draft) is still built as triangles below-like minimal pass.
+        {
+          const b = new GlMeshBuilder();
+          const edges = state.edges;
+          for (let i = 0; i < edges.length; i++) {
+            const e: any = edges[i];
+            const a = nodeById(e.from), bb = nodeById(e.to);
+            if (!a || !bb) continue;
+            if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
+            const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+            const color = parseCssColorToRgba(v.color || '#94a3b8', '#94a3b8');
+            const pa = mapWorldToCss(m, a.x, a.y);
+            const pb = mapWorldToCss(m, bb.x, bb.y);
+            b.pushVert(pa.x, pa.y, color);
+            b.pushVert(pb.x, pb.y, color);
+          }
+          glUploadSeg(graphGl.edgesSeg, gl, b, 'edges-lines');
+        }
+        {
+          const b = new GlMeshBuilder();
+          const nodes = state.nodes;
+          for (let i = 0; i < nodes.length; i++) {
+            const n: any = nodes[i];
+            if (rangeActive && visIds && !visIds.has(n.id)) continue;
+            const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+            const selected = selectedNodes.has(n.id);
+            const color = parseCssColorToRgba(selected ? '#22d3ee' : (v.color || '#0ea5e9'), '#0ea5e9');
+            const p = mapWorldToCss(m, n.x, n.y);
+            b.pushVert(p.x, p.y, color);
+          }
+          glUploadSeg(graphGl.nodeSolidSeg, gl, b, 'nodes-points');
+        }
+        // Clear textured/text segments so retained draw doesn't show stale normal-mode data.
+        if (graphGl.nodeQuadSeg.vertCount > 0 || graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.key) {
+          graphGl.nodeQuadSeg.data = null;
+          graphGl.nodeQuadSeg.vertCount = 0;
+          graphGl.nodeQuadSeg.key = '';
+          graphGl.nodeQuadSeg.slots = 0;
+          graphGl.nodeQuadSeg.nodeSlot = new Map();
+          (graphGl.nodeQuadSeg as any)._hashes = null;
+          graphGl.nodeQuadSeg.gpuBytes = 0;
+          graphGl.lastQuadVisibleBySlot = null;
+          graphGl.lastQuadTexBySlot = [];
+          graphGl.lastNodeCount = 0;
+        }
+        if (graphGl.textSeg.vertCount > 0 || graphGl.textSeg.data || graphGl.textSeg.key) {
+          const empty = new GlMeshBuilder();
+          glUploadSeg(graphGl.textSeg, gl, empty, 'text-empty');
+          graphGl.lastTextBatches = [];
+        }
+        const tps: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
+        if (tps && (tps.vertCount > 0 || tps.data || tps.key)) {
+          const empty = new GlMeshBuilder();
+          glUploadSeg(tps, gl, empty, 'text-plates-empty');
+        }
+        // Overlay: keep selection/edge-draft feedback (cheap, triangles).
+        {
+          const b = new GlMeshBuilder();
+          if (edgeDraft && typeof edgeDraft.x === 'number') {
+            const from = nodeById(edgeDraft.from);
+            if (from) {
+              const a = mapWorldToCss(m, from.x, from.y);
+              const bb = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
+              const draftTarget = (edgeDraft as any).targetNodeId;
+              const draftColor = parseCssColorToRgba('#22d3ee', '#22d3ee');
+              const draftW = Math.max(1.5 * inv, (draftTarget ? 3 : 2) * inv);
+              b.pushLine(a.x,a.y,bb.x,bb.y, draftW, draftColor);
+              const ang = Math.atan2(bb.y-a.y, bb.x-a.x);
+              const ah = (draftTarget ? 12 : 10) * rs;
+              const baseX = bb.x - Math.cos(ang)*ah;
+              const baseY = bb.y - Math.sin(ang)*ah;
+              const nx = -Math.sin(ang)*ah*0.45;
+              const ny = Math.cos(ang)*ah*0.45;
+              b.pushTri(bb.x,bb.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, draftColor);
+            }
+          }
+          if (selectDraft) {
+            const color = parseCssColorToRgba('rgba(34,211,238,0.85)', '#22d3ee');
+            const fill = parseCssColorToRgba('rgba(34,211,238,0.10)', '#22d3ee');
+            const strokeW = Math.max(1, 1.5) * rs / Math.max(0.001, m.scale);
+            if (selectDraft.tool === 'rect') {
+              const x0 = Math.min(selectDraft.start.x, selectDraft.end.x);
+              const y0 = Math.min(selectDraft.start.y, selectDraft.end.y);
+              const x1 = Math.max(selectDraft.start.x, selectDraft.end.x);
+              const y1 = Math.max(selectDraft.start.y, selectDraft.end.y);
+              const p0 = mapWorldToCss(m, x0, y0), p1 = mapWorldToCss(m, x1, y1);
+              const cx = (p0.x+p1.x)/2, cy = (p0.y+p1.y)/2, w = Math.abs(p1.x-p0.x), h = Math.abs(p1.y-p0.y);
+              b.pushRect(cx,cy,w,h,fill);
+              b.pushRectStroke(cx,cy,w,h,strokeW,color);
+            } else if (selectDraft.tool === 'line') {
+              const a = mapWorldToCss(m, selectDraft.start.x, selectDraft.start.y);
+              const bb = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+              b.pushLine(a.x,a.y,bb.x,bb.y,strokeW,color);
+            } else if (selectDraft.tool === 'brush') {
+              const c = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+              const r = ((state.settings.brushDiameter || 80) / 2) * rs;
+              b.pushCircle(c.x,c.y,r,fill,32);
+              b.pushEllipseStroke(c.x,c.y,r,r,strokeW,color,32);
+            } else if (selectDraft.tool === 'polygon') {
+              const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+              if (pts.length >= 2) {
+                b.pushPolyline(pts, strokeW, color, false);
+                if (selectDraft.end && selectDraft.points && selectDraft.points.length) {
+                  const last = mapWorldToCss(m, selectDraft.points[selectDraft.points.length-1].x, selectDraft.points[selectDraft.points.length-1].y);
+                  const cur = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+                  b.pushLine(last.x,last.y,cur.x,cur.y,strokeW,color);
+                }
+              }
+            } else {
+              const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+              if (pts.length >= 3) {
+                b.pushPolygon(pts, fill);
+                b.pushPolyline(pts, strokeW, color, true);
+              } else if (pts.length === 2) {
+                b.pushLine(pts[0].x,pts[0].y,pts[1].x,pts[1].y,strokeW,color);
+              }
+            }
+          }
+          glUploadSeg(graphGl.overlaySeg, gl, b, `overlay-point:${edgeDraft ? 1 : 0}:${selectDraft ? 1 : 0}`);
+        }
+
+        graphGl.lastSceneKey = sceneKey;
+        graphGl.lastCameraKey = cameraKey;
+        graphGl.lastZoomKey = zoomKey;
+        graphGlDrawRetained(m);
+        try {
+          const a11y = getGraphA11yLayer();
+          if (a11y) a11y.textContent = `Graph (WebGL, zoomed out): ${state.nodes.length} nodes, ${state.edges.length} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`;
+        } catch {}
+        return;
       }
 
       // --- EDGES (retained buffer, camera-independent in render-space) ---
@@ -1547,7 +1704,7 @@
 
       for (let i = 0; i < nodeCount; i++) {
         const n = state.nodes[i];
-        const visible = isRenderablePoint(n.x, n.y) && !(rangeActive && visIds && !visIds.has(n.id));
+        const visible = !(rangeActive && visIds && !visIds.has(n.id));
         const selected = selectedNodes.has(n.id);
         const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
         const shape = v.shape || 'circle';
@@ -1626,7 +1783,6 @@
       {
         const b = new GlMeshBuilder();
         for (const n of state.nodes) {
-          if (!isRenderablePoint(n.x, n.y)) continue;
           if (rangeActive && visIds && !visIds.has(n.id)) continue;
           const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
           const p = mapWorldToCss(m, n.x, n.y); // render-space
@@ -1803,7 +1959,6 @@
         // node labels
         for (const n of state.nodes) {
           if (!n.label) continue;
-          if (!isRenderablePoint(n.x, n.y)) continue;
           if (rangeActive && visIds && !visIds.has(n.id)) continue;
           const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
           const p = mapWorldToCss(m, n.x, n.y);
@@ -1885,7 +2040,7 @@
     if (graphGlRaf) return;
     graphGlRaf = requestAnimationFrame(() => {
       graphGlRaf = 0;
-      try { graphGlRender(); } catch (err) { console.warn('graphGlRender failed', err); }
+      try { graphGlRender(); } catch (err) { console.warn('graphGlRender failed', err); handleGraphGlRuntimeError(err); }
     });
   }
 
@@ -1900,6 +2055,10 @@
       setRenderBackendStatus(I18N.t('render_backend_error'), 'warn');
       toast(I18N.t('render_backend_error'));
       applyRenderBackend('svg', { reason: 'runtime-error', silent: true });
+      // The graph SVG layers may have been cleared before the GL render failed;
+      // repaint all three views so the UI is not left blank.
+      if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+      if (typeof queueRender === 'function') queueRender(true);
     } else {
       disposeGraphGl();
     }
@@ -2024,7 +2183,7 @@
       raf = requestAnimationFrame(() => {
         raf = 0;
         if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
-        try { syncGraphGlCanvasSize(); graphGlRender(); } catch (err) { console.warn('graph GL resize render failed', err); }
+        try { syncGraphGlCanvasSize(); graphGlRender(); } catch (err) { console.warn('graph GL resize render failed', err); handleGraphGlRuntimeError(err); }
       });
     };
     window.addEventListener('resize', handler);

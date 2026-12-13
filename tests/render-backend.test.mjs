@@ -6,7 +6,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 const html = await readFile('index.html', 'utf8');
 
 function makeFakeGl(canvas) {
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0 };
+  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, drawVerts: 0 };
   const gl = {
     canvas,
     _lost: false,
@@ -63,6 +63,7 @@ function makeFakeGl(canvas) {
     createBuffer() { return { _buf: true }; },
     bindBuffer() {},
     bufferData() { calls.bufferData++; },
+    bufferSubData() { calls.bufferSubData++; },
     deleteBuffer() {},
     viewport() { calls.viewport++; },
     clearColor() {},
@@ -79,8 +80,8 @@ function makeFakeGl(canvas) {
     uniform2f() {},
     uniform1f() {},
     uniform1i() {},
-    drawArrays() { calls.drawArrays++; },
-    drawElements() { calls.drawArrays++; },
+    drawArrays(_mode, _first, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
+    drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
     createTexture() { return { _tex: true }; },
     bindTexture() {},
     texParameteri() {},
@@ -522,6 +523,140 @@ test('WebGL context restore reactivates when setting is still webgl', async () =
   assert.ok(document.getElementById('canvasWrap').classList.contains('webgl-active'), 'reactivates after restore');
   assert.ok(document.getElementById('matrixHost').querySelector('canvas.matrix-canvas'), 'matrix canvas restored');
 });
+
+test('WebGL runtime render error falls back to SVG and repaints all views', async () => {
+  const graph = {
+    version: 2,
+    title: 'demo',
+    nodes: [
+      { id: 'n1', label: 'A', x: 0, y: 0 },
+      { id: 'n2', label: 'B', x: 100, y: 0 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', label: 'ab', weight: '1', direction: 'directed' }],
+    settings: { renderBackend: 'webgl' },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+
+  const wrap = document.getElementById('canvasWrap');
+  assert.ok(wrap.classList.contains('webgl-active'), 'starts in webgl mode with mock');
+  // In webgl mode graph SVG node/edge layers are cleared.
+  assert.equal(document.querySelectorAll('#nodesLayer .node').length, 0, 'webgl mode clears SVG node DOM');
+
+  const glCanvas = document.getElementById('graphGlCanvas');
+  // Make the next GL render throw (simulates runtime WebGL/render failure).
+  glCanvas.__fakeGl.drawArrays = () => { throw new Error('test render failure'); };
+  glCanvas.__fakeGl.drawElements = () => { throw new Error('test render failure'); };
+
+  // Trigger a rerender.
+  const trigger = document.getElementById('btnZoomReset') || document.getElementById('btnFit');
+  trigger.click();
+  await settle(dom.window);
+
+  assert.ok(!wrap.classList.contains('webgl-active'), 'falls back to SVG after runtime render error');
+  assert.ok(document.querySelectorAll('#nodesLayer .node').length === 2, 'graph nodes repainted after fallback');
+  assert.ok(document.getElementById('matrixHost').querySelector('table'), 'matrix DOM restored after runtime render error');
+  assert.ok(document.getElementById('edgeListHost').querySelector('table'), 'edge list DOM restored after runtime render error');
+});
+
+test('WebGL mode renders edge geometry (not just nodes/grid)', async () => {
+  const base = {
+    version: 2,
+    title: 'demo',
+    nodes: [
+      { id: 'n1', label: 'A', x: 0, y: 0 },
+      { id: 'n2', label: 'B', x: 200, y: 0 },
+    ],
+    edges: [],
+    settings: { renderBackend: 'webgl' },
+  };
+  const { dom: dom0 } = createEditorDom(structuredClone(base), {}, (window) => { installWebGLMock(window); });
+  await settle(dom0.window);
+  const vertsNoEdges = dom0.window.document.getElementById('graphGlCanvas').__fakeGl.__calls.drawVerts;
+  dom0.window.close();
+
+  const withEdge = structuredClone(base);
+  withEdge.edges = [{ id: 'e1', from: 'n1', to: 'n2', label: 'ab', weight: '1', direction: 'directed' }];
+  const { dom: dom1 } = createEditorDom(withEdge, {}, (window) => { installWebGLMock(window); });
+  await settle(dom1.window);
+  const vertsWithEdge = dom1.window.document.getElementById('graphGlCanvas').__fakeGl.__calls.drawVerts;
+  dom1.window.close();
+
+  assert.ok(vertsWithEdge > vertsNoEdges, `expected edge geometry to add draw verts (noEdge=${vertsNoEdges}, withEdge=${vertsWithEdge})`);
+  assert.ok(vertsWithEdge - vertsNoEdges >= 9, `expected at least line+arrow verts for one edge (delta=${vertsWithEdge - vertsNoEdges})`);
+});
+
+test('WebGL cache invalidates on node label edit (full-string fingerprint)', async () => {
+  const graph = {
+    version: 2,
+    title: 'demo',
+    nodes: [
+      { id: 'n1', label: 'abcdef', x: 0, y: 0, width: 120, height: 60 },
+    ],
+    edges: [],
+    settings: { renderBackend: 'webgl' },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+
+  // Select node (geometry hit-test in WebGL mode).
+  const wrap = document.getElementById('canvasWrap');
+  const rect = wrap.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window);
+
+  const input = document.getElementById('selNodeLabel');
+  assert.ok(input, 'selected node label input should exist');
+
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const before = gl.__calls.texImage2D;
+
+  // Change chars the old sampled fingerprint missed (samples 0, middle, last only).
+  input.value = 'aXYdef';
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  input.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+
+  const after = gl.__calls.texImage2D;
+  assert.ok(after > before, `expected WebGL rebuild/retxture after label edit (before texImage2D=${before}, after=${after})`);
+  dom.window.close();
+});
+
+test('WebGL cache invalidates on edge weight visualization setting change', async () => {
+  const graph = {
+    version: 2,
+    title: 'demo',
+    nodes: [
+      { id: 'n1', label: 'A', x: 0, y: 0 },
+      { id: 'n2', label: 'B', x: 200, y: 0 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', label: 'ab', weight: '5', direction: 'directed' }],
+    settings: { renderBackend: 'webgl', graphDefaults: { edgeWeightMode: 'number', edgeWeightMin: 1, edgeWeightMax: 10, edgeWeightColorLow: '#22d3ee', edgeWeightColorHigh: '#f59e0b', edgeWeightCorr: 'linear', edgeWidthMin: 1, edgeWidthMax: 8 } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const before = gl.__calls.bufferData + gl.__calls.bufferSubData;
+
+  // Change a render-affecting setting that was previously missing from the fingerprint.
+  const sel = document.getElementById('defEdgeWeightMode');
+  sel.value = 'width';
+  sel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+
+  const after = gl.__calls.bufferData + gl.__calls.bufferSubData;
+  assert.ok(after > before, `expected WebGL rebuild after weight-mode change (before=${before}, after=${after})`);
+  dom.window.close();
+});
+
+
+
 
 test('matrix canvas editing updates graph data', async () => {
   const graph = {
