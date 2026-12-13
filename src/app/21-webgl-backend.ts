@@ -1390,8 +1390,8 @@
         }
       }
     }
-    // overlay (selection/drag) - always triangles
-    if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
+    // overlay (selection/drag) - triangles (skipped in point LOD mode)
+    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
   }
 
   function graphGlRender(camera: any = currentCamera()) {
@@ -1419,14 +1419,17 @@
       // Zoomed-out LOD: same threshold family as nodeHitGeometry (shape radius < 3px).
       const nodePointMode = (m.scale * 25) < 3;
       (graphGl as any).lastPointMode = nodePointMode;
+      // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
+      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
+      const textNeedsReraster = !nodePointMode && textZoomBucket > (((graphGl as any).lastTextZoomBucket ?? -999) as number);
       const sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
       const cameraOnly = sceneKey === graphGl.lastSceneKey && cameraKey !== graphGl.lastCameraKey;
       const noChange = sceneKey === graphGl.lastSceneKey && cameraKey === graphGl.lastCameraKey;
-      if (noChange) {
+      if (noChange && !textNeedsReraster) {
         graphGlDrawRetained(m);
         return;
       }
-      if (cameraOnly) {
+      if (cameraOnly && !textNeedsReraster) {
         // Camera moved (pan/zoom) but scene data unchanged: update uniform + grid only, redraw retained buffers.
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
@@ -1453,6 +1456,7 @@
       graphGl.lastSceneKey = sceneKey;
       graphGl.lastCameraKey = cameraKey;
       graphGl.lastZoomKey = zoomKey;
+      (graphGl as any).lastTextZoomBucket = textZoomBucket;
 
       const localVC = newVisualCache();
 
@@ -1490,10 +1494,8 @@
       }
 
       if (nodePointMode) {
-        // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS.
-        // Skips textured node quads + text glyph passes (the expensive ones).
-        // Overlay (selection/edge draft / arrowheads) is still built as triangles.
-        const overlayB = new GlMeshBuilder();
+        // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS only.
+        // Skips textured node quads + text + triangle overlay passes.
         {
           const b = new GlMeshBuilder();
           const edges = state.edges;
@@ -1503,32 +1505,12 @@
             if (!a || !bb) continue;
             if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
             const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+            if (v.strokeStyle === 'none') continue;
             const color = parseCssColorToRgba(v.color || '#94a3b8', '#94a3b8');
             const pa = mapWorldToCss(m, a.x, a.y);
             const pb = mapWorldToCss(m, bb.x, bb.y);
-            if (v.strokeStyle !== 'none') {
-              b.pushVert(pa.x, pa.y, color);
-              b.pushVert(pb.x, pb.y, color);
-            }
-            // Preserve arrowheads in LOD (strokeStyle 'none' may still have arrows).
-            const dx = bb.x - a.x;
-            const dy = bb.y - a.y;
-            const lenW = Math.hypot(dx, dy);
-            if (lenW > 0.001) {
-              const uxw = dx / lenW, uyw = dy / lenW;
-              if (edgeHasEndArrow(e)) {
-                const rBw = ((nodeVisualC ? nodeVisualC(bb, localVC) : nodeVisual(bb)).width || 50) / 2;
-                const tipX = bb.x - uxw * rBw;
-                const tipY = bb.y - uyw * rBw;
-                drawArrowHead(overlayB, m, tipX, tipY, Math.atan2(uyw, uxw), v.arrowSize || DEFAULT_ARROW_SIZE, color);
-              }
-              if (edgeHasStartArrow(e)) {
-                const rAw = ((nodeVisualC ? nodeVisualC(a, localVC) : nodeVisual(a)).width || 50) / 2;
-                const tipX = a.x + uxw * rAw;
-                const tipY = a.y + uyw * rAw;
-                drawArrowHead(overlayB, m, tipX, tipY, Math.atan2(-uyw, -uxw), v.arrowSize || DEFAULT_ARROW_SIZE, color);
-              }
-            }
+            b.pushVert(pa.x, pa.y, color);
+            b.pushVert(pb.x, pb.y, color);
           }
           glUploadSeg(graphGl.edgesSeg, gl, b, 'edges-lines');
         }
@@ -1546,7 +1528,7 @@
           }
           glUploadSeg(graphGl.nodeSolidSeg, gl, b, 'nodes-points');
         }
-        // Clear textured/text segments so retained draw doesn't show stale normal-mode data.
+        // Clear textured/text/overlay segments so retained draw doesn't show stale normal-mode data.
         if (graphGl.nodeQuadSeg.vertCount > 0 || graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.key) {
           graphGl.nodeQuadSeg.data = null;
           graphGl.nodeQuadSeg.vertCount = 0;
@@ -1569,70 +1551,9 @@
           const empty = new GlMeshBuilder();
           glUploadSeg(tps, gl, empty, 'text-plates-empty');
         }
-        // Overlay: keep selection/edge-draft feedback (cheap, triangles).
-        {
-          const b = overlayB;
-          if (edgeDraft && typeof edgeDraft.x === 'number') {
-            const from = nodeById(edgeDraft.from);
-            if (from) {
-              const a = mapWorldToCss(m, from.x, from.y);
-              const bb = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
-              const draftTarget = (edgeDraft as any).targetNodeId;
-              const draftColor = parseCssColorToRgba('#22d3ee', '#22d3ee');
-              const draftW = Math.max(1.5 * inv, (draftTarget ? 3 : 2) * inv);
-              b.pushLine(a.x,a.y,bb.x,bb.y, draftW, draftColor);
-              const ang = Math.atan2(bb.y-a.y, bb.x-a.x);
-              const ah = (draftTarget ? 12 : 10) * rs;
-              const baseX = bb.x - Math.cos(ang)*ah;
-              const baseY = bb.y - Math.sin(ang)*ah;
-              const nx = -Math.sin(ang)*ah*0.45;
-              const ny = Math.cos(ang)*ah*0.45;
-              b.pushTri(bb.x,bb.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, draftColor);
-            }
-          }
-          if (selectDraft) {
-            const color = parseCssColorToRgba('rgba(34,211,238,0.85)', '#22d3ee');
-            const fill = parseCssColorToRgba('rgba(34,211,238,0.10)', '#22d3ee');
-            const strokeW = Math.max(1, 1.5) * rs / Math.max(0.001, m.scale);
-            if (selectDraft.tool === 'rect') {
-              const x0 = Math.min(selectDraft.start.x, selectDraft.end.x);
-              const y0 = Math.min(selectDraft.start.y, selectDraft.end.y);
-              const x1 = Math.max(selectDraft.start.x, selectDraft.end.x);
-              const y1 = Math.max(selectDraft.start.y, selectDraft.end.y);
-              const p0 = mapWorldToCss(m, x0, y0), p1 = mapWorldToCss(m, x1, y1);
-              const cx = (p0.x+p1.x)/2, cy = (p0.y+p1.y)/2, w = Math.abs(p1.x-p0.x), h = Math.abs(p1.y-p0.y);
-              b.pushRect(cx,cy,w,h,fill);
-              b.pushRectStroke(cx,cy,w,h,strokeW,color);
-            } else if (selectDraft.tool === 'line') {
-              const a = mapWorldToCss(m, selectDraft.start.x, selectDraft.start.y);
-              const bb = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-              b.pushLine(a.x,a.y,bb.x,bb.y,strokeW,color);
-            } else if (selectDraft.tool === 'brush') {
-              const c = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-              const r = ((state.settings.brushDiameter || 80) / 2) * rs;
-              b.pushCircle(c.x,c.y,r,fill,32);
-              b.pushEllipseStroke(c.x,c.y,r,r,strokeW,color,32);
-            } else if (selectDraft.tool === 'polygon') {
-              const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
-              if (pts.length >= 2) {
-                b.pushPolyline(pts, strokeW, color, false);
-                if (selectDraft.end && selectDraft.points && selectDraft.points.length) {
-                  const last = mapWorldToCss(m, selectDraft.points[selectDraft.points.length-1].x, selectDraft.points[selectDraft.points.length-1].y);
-                  const cur = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-                  b.pushLine(last.x,last.y,cur.x,cur.y,strokeW,color);
-                }
-              }
-            } else {
-              const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
-              if (pts.length >= 3) {
-                b.pushPolygon(pts, fill);
-                b.pushPolyline(pts, strokeW, color, true);
-              } else if (pts.length === 2) {
-                b.pushLine(pts[0].x,pts[0].y,pts[1].x,pts[1].y,strokeW,color);
-              }
-            }
-          }
-          glUploadSeg(graphGl.overlaySeg, gl, b, `overlay-point:${edgeDraft ? 1 : 0}:${selectDraft ? 1 : 0}`);
+        if (graphGl.overlaySeg.vertCount > 0 || graphGl.overlaySeg.data || graphGl.overlaySeg.key) {
+          const empty = new GlMeshBuilder();
+          glUploadSeg(graphGl.overlaySeg, gl, empty, 'overlay-empty');
         }
 
         graphGl.lastSceneKey = sceneKey;
@@ -1958,9 +1879,12 @@
           const hasBoth = Boolean(texts.labelText && texts.weightText);
           const labelOffsetY = hasBoth ? -((v.labelSize || 12) * 0.75 + 2) * rs : 0;
           const pushText = (txt: string, yOff: number) => {
+            const dpr = (m as any).dpr || graphGl.lastDpr || 1;
+            const fontPxRaster = Math.max(6, Math.round(fontSizeCss * dpr));
+            const outlineWRaster = outlineWScreen * dpr;
             if (outlineConf.mode === 'plate') {
-              const key = `t:${txt}|${fontSizeCss}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, txt, fontSizeCss, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
               if (tex) {
                 const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
                 const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -1969,9 +1893,9 @@
                 textQuads.push({ tex, x: lp.x, y: lp.y + yOff, anchor: 'middle', baseline: 'middle', scale: fontSizeRS / tex.fontPx, alpha: 1 });
               }
             } else {
-              const mode = (outlineConf.mode === 'outline' && outlineWScreen > 0) ? 'outline' : 'none';
-              const key = `t:${txt}|${fontSizeCss}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWScreen}`;
-              const tex = graphGl.textCache?.make(key, txt, fontSizeCss, fontFamily, labelColor, mode, outlineConf.color, outlineWScreen);
+              const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
+              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
+              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
               if (tex) textQuads.push({ tex, x: lp.x, y: lp.y + yOff, anchor: 'middle', baseline: 'middle', scale: fontSizeRS / tex.fontPx, alpha: 1 });
             }
           };
@@ -1986,10 +1910,13 @@
           const p = mapWorldToCss(m, n.x, n.y);
           const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
           const fontSizeRS = fontSizeScreen * inv;
+          const dpr = (m as any).dpr || graphGl.lastDpr || 1;
+          const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
           const fontFamily = v.labelFont || 'Inter, sans-serif';
           const labelColor = v.labelColor || '#f8fafc';
           const outlineConf = labelOutlineConf();
           const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale;
+          const outlineWRaster = outlineWScreen * dpr;
           let anchor = 'middle', baseline = 'middle';
           let lx = 0, ly = 0;
           const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * rs;
@@ -2000,13 +1927,13 @@
           const tx = p.x + lx;
           const ty = p.y + ly;
           if (outlineConf.mode === 'plate') {
-            const key = `t:${n.label}|${fontSizeScreen}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-            const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0);
+            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           } else {
-            const mode = (outlineConf.mode === 'outline' && outlineWScreen > 0) ? 'outline' : 'none';
-            const key = `t:${n.label}|${fontSizeScreen}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWScreen}`;
-            const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, mode, outlineConf.color, outlineWScreen);
+            const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
+            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
+            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           }
         }
