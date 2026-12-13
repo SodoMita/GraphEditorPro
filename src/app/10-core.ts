@@ -739,6 +739,10 @@
       nodeCustom: Object.create(null), edgeCustom: Object.create(null),
       snap:false, snapX:false, snapY:false, gridSize:40, gridSizeX:40, gridSizeY:40,
       autosave:true, matrixLimit:90, edgeListPageSize:250, matrixDimension:0, brushDiameter:80,
+      // Rendering backend: 'dom' (default, the SVG/DOM renderers) or 'webgl'
+      // (the optional WebGL canvas backend, opt-in). The background-grid
+      // renderer is unchanged in either mode.
+      renderBackend: 'dom',
       // Hit-testing for selection: 'any' selects nodes/edges by any part of
       // them; 'center' selects only at the exact centre of a node/edge.
       hitTestMode: 'any',
@@ -842,6 +846,7 @@
     try { if(typeof invalidateSelectionCache === 'function') invalidateSelectionCache(); } catch {}
     try { if(typeof selCacheRev !== 'undefined') selCacheRev++; } catch {}
     syncControls();
+    if(state.settings.renderBackend === 'webgl') startWebGLBackend();
     persistAutosavePreference(Boolean(state.settings.autosave));
     queueRender(true, true);
     saveSoon();
@@ -1831,6 +1836,9 @@
     settings.edgeLabelFont = String(settings.edgeLabelFont || 'Inter').slice(0, 60);
     settings.edgeLabelSize = clamp(finite(settings.edgeLabelSize, 12), 4, 72);
     settings.hitTestMode = ['any','center'].includes(settings.hitTestMode) ? settings.hitTestMode : 'any';
+    // Backend: the DOM renderer is always available; WebGL is opt-in. An
+    // unknown value degrades to the safe default rather than hiding the canvas.
+    settings.renderBackend = ['dom','webgl'].includes(settings.renderBackend) ? settings.renderBackend : 'dom';
     // Merge nested defaults objects
     settings.graphDefaults = {
       ...base.settings.graphDefaults,

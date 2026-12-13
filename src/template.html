@@ -709,6 +709,14 @@
                     <input id="optEdgeListPageSize" type="number" min="1" step="1" value="250" />
                   </label>
                 </div>
+                <label class="field" for="renderBackend" style="margin-top:8px">
+                  <span data-i18n="render_backend">Render backend</span>
+                  <select id="renderBackend">
+                    <option value="dom" data-i18n="backend_dom">DOM / SVG</option>
+                    <option value="webgl" data-i18n="backend_webgl">WebGL</option>
+                  </select>
+                </label>
+                <p class="tiny muted" data-i18n="render_backend_hint">WebGL draws the canvas, matrix and edge list with a single canvas per surface. The DOM/SVG renderer stays the default and the automatic fallback.</p>
               </div>
             </details>
           </section>

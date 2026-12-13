@@ -64,6 +64,8 @@ const ALLOWED_LATIN = [
   // GraphML attribute types are schema keywords written into the file as-is.
   /^(boolean|int|long|float|double|string)$/,
   /^Inter$/,
+  // Renderer technology names are schema/brand keywords, not translatable copy.
+  /^(WebGL|DOM \/ SVG|SVG)$/,
   /^[\d\s.,×·:/()%–-]+$/,
 ];
 

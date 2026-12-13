@@ -256,6 +256,9 @@
     setAttr(el, 'x1', x1); setAttr(el, 'y1', y1); setAttr(el, 'x2', x2); setAttr(el, 'y2', y2);
   }
   function renderGizmo(){
+    // WebGL backend: the canvas draws its own gizmo; the SVG passes would
+    // repaint hidden elements.
+    if(graphCanvasWebGLActive()){ webglRepaint(); return; }
     const wrap = $('#canvasWrap');
     const show = state.mode === 'select' && gizmoEnabled && !selectDraft && !edgeDraft;
     const nodes = show ? gizmoTargetNodes() : [];
@@ -428,6 +431,7 @@
       if(!gizmoDrag) return;
       if(gizmoDrag.handle !== 'pivot') moveDragFast(gizmoDrag);
       renderGizmo();
+      webglRepaint();
       setText($('#statusPill'), statusText()); // readout only; full command sync happens at gesture ends
     });
   }

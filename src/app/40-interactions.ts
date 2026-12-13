@@ -615,6 +615,7 @@
   // #canvasWrap rather than the <svg> it contains, so input over every pixel of
   // the canvas viewport is always received.
   canvasWrap.addEventListener('pointerdown', ev => {
+    if(graphCanvasWebGLActive()) return; // the WebGL graph canvas owns pointer gestures
     // A press on the canvas itself (empty space) means the double click was not
     // about any element; drop the previous attribution so a stale one cannot
     // make it edit something.
@@ -669,6 +670,7 @@
     }
   });
   canvasWrap.addEventListener('dblclick', ev => {
+    if(graphCanvasWebGLActive()) return; // WebGL graph canvas owns gestures
     if(isCanvasOverlayControl(ev.target)) return;
     if(polygonToolActive() && selectDraft?.tool === 'polygon'){
       ev.preventDefault();
@@ -689,6 +691,7 @@
     // This avoids accidental nodes from double-clicks in selection tools or edge mode.
   });
   canvasWrap.addEventListener('pointermove', ev => {
+    if(graphCanvasWebGLActive()) return; // WebGL graph canvas owns gestures
     updatePointer(ev);
     if(!pinch && !pan && !selectDraft && !pendingNodeTap && !singleSweep && !edgeDraft && !gizmoDrag && !drag) return;
     // A pending wheel-zoom distorts clientToWorld (the device camera is the
@@ -744,8 +747,8 @@
       scheduleFastNodeMove(n.id); return;
     }
   });
-  canvasWrap.addEventListener('pointerup', ev => finishPointer(ev));
-  canvasWrap.addEventListener('pointercancel', ev => finishPointer(ev, true));
+  canvasWrap.addEventListener('pointerup', ev => { if(graphCanvasWebGLActive()) return; finishPointer(ev); });
+  canvasWrap.addEventListener('pointercancel', ev => { if(graphCanvasWebGLActive()) return; finishPointer(ev, true); });
   function finishPointer(ev, cancel=false){
     // Ignore bubbling pointerup/pointercancel from floating HUD, mode, or zoom
     // buttons (and pointers that never started a canvas gesture) so physical
@@ -907,6 +910,7 @@
   }
 
   canvasWrap.addEventListener('wheel', ev => {
+    if(graphCanvasWebGLActive()) return;
     if(isCanvasOverlayControl(ev.target)) return;
     ev.preventDefault();
     zoomAt(ev.deltaY < 0 ? 0.88 : 1.14, ev.clientX, ev.clientY);

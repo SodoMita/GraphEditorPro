@@ -496,6 +496,11 @@ const I18N: I18nService = {
     'autosave': { en: 'Autosave to this browser', ru: 'Автосохранение в этом браузере' },
     'matrix_limit': { en: 'Matrix render limit', ru: 'Лимит отображения матрицы' },
     'edge_list_page_size': { en: 'Edge rows per page', ru: 'Строк рёбер на страницу' },
+    'webgl_fallback': { en: 'WebGL backend unavailable ({reason}) — using the DOM renderer.', ru: 'WebGL недоступен ({reason}) — используем рендерер DOM.' },
+    'render_backend': { en: 'Render backend', ru: 'Рендерер холста' },
+    'backend_dom': { en: 'DOM / SVG', ru: 'DOM / SVG' },
+    'backend_webgl': { en: 'WebGL', ru: 'WebGL' },
+    'render_backend_hint': { en: 'WebGL draws the canvas, matrix and edge list with a single canvas per surface. The DOM/SVG renderer stays the default and the automatic fallback.', ru: 'WebGL рисует холст, матрицу и список рёбер одним холстом на каждую поверхность. Рендерер DOM/SVG остаётся по умолчанию и автоматическим запасным.' },
     'performance_limits_desc': { en: 'Raise these limits on faster computers. Large editable tables can temporarily block the browser.', ru: 'Увеличьте лимиты на быстрых компьютерах. Большие редактируемые таблицы могут временно заблокировать браузер.' },
 
     // --- Help tab ---

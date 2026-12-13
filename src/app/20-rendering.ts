@@ -652,6 +652,8 @@
     $('#optBrushDiameter').value = state.settings.brushDiameter;
     $('#optMatrixLimit').value = state.settings.matrixLimit;
     $('#optEdgeListPageSize').value = state.settings.edgeListPageSize;
+    const backendEl = $('#renderBackend');
+    if(backendEl) backendEl.value = state.settings.renderBackend === 'webgl' ? 'webgl' : 'dom';
     const inhEl = $('#optInheritDefaults'); if(inhEl) inhEl.checked = state.settings.inheritDefaults !== false;
     const noLblEl = $('#optNoLabel'); if(noLblEl) noLblEl.checked = Boolean(state.settings.noLabel);
     const chkPreserve = document.getElementById('chkCopyPreserve') as HTMLInputElement | null; if(chkPreserve) chkPreserve.checked = state.settings.copyPreserveExternal !== false;
@@ -710,6 +712,13 @@
   // Otherwise run a geometry-only pass right here.
   let renderCanvasActive = false;
   function syncRenderOriginRepaint(){
+    if(graphCanvasWebGLActive()){
+      // WebGL: the SVG geometry passes are never run (the canvas draws its own
+      // content each frame). Drop the rebase flag — it is already consumed by
+      // the WebGL repaint that follows this call.
+      renderOriginMoved = false;
+      return;
+    }
     // A render-scale change is a geometry change too: write the inverse scene
     // transform in the SAME task as the camera matrix, before any repaint.
     syncRenderScaleDom();
@@ -819,6 +828,19 @@
   function renderCanvas(){
     renderCanvasActive = true;
     try {
+    // WebGL backend: the canvas is the single source of truth — the SVG and
+    // grid layers are hidden entirely, so the SVG geometry passes would be
+    // wasted work on hidden elements.
+    if(graphCanvasWebGLActive()){
+      // applyCamera() → renderGizmo() repaints the canvas (its grid included):
+      // no separate full render pass needed here.
+      applyCamera();
+      $('#canvasWrap').classList.toggle('empty', state.nodes.length === 0);
+      setText($('#statsPill'), I18N.t('n_nodes_m_edges', {n: state.nodes.length, m: state.edges.length}));
+      setText($('#statusPill'), statusText());
+      updateUndoRedo();
+      return;
+    }
     beginRenderPass();
     // One decision per pass: is this selection too large to decorate item by
     // item? Both layer passes read it, so the look can never be half outline
@@ -886,6 +908,12 @@
     // the matrix, so a style handler that fires during a preview cannot see a
     // different (committed) camera here.
     applyCameraTransform(currentCamera());
+    if(graphCanvasWebGLActive()){
+      // WebGL: applyCameraTransform just repainted the canvas (its grid
+      // included); the SVG passes and gizmo handles are no longer used.
+      syncCameraInputs();
+      return;
+    }
     syncNodeHitTargets();
     syncCameraInputs();
     // Gizmo handles are sized in screen pixels, so a committed zoom change
@@ -966,9 +994,6 @@
     }
   }
   function applyCameraTransform(camera=state.viewBox, rect=null){
-    // The reference frame does not depend on the viewport, so install it even
-    // when the canvas has no size yet (hidden tab, pre-layout render).
-    ensureReferenceViewBox();
     const viewport = canvasViewportRect(rect);
     updateCameraViewportAspect(viewport);
     const projViewport = (viewport.width && viewport.height) ? viewport : { width: REFERENCE_VIEWBOX.w, height: REFERENCE_VIEWBOX.h };
@@ -979,6 +1004,17 @@
     // while state.viewBox remains the exact world camera.
     const cam = renderCamera(camera);
     syncRenderOriginRepaint();
+    if(graphCanvasWebGLActive()){
+      // WebGL backend: the canvas paints the camera every frame (its grid
+      // included); the SVG camera matrix, the grid paths and the label
+      // visibility walk are never run — writing them would only burn CPU on
+      // hidden elements.
+      webglRepaint();
+      return (viewport.width && viewport.height) ? viewport : null;
+    }
+    // The reference frame does not depend on the viewport, so install it even
+    // when the canvas has no size yet (hidden tab, pre-layout render).
+    ensureReferenceViewBox();
     setAttr(cameraLayer, 'transform', cameraMatrixText(cameraDeltaMatrix(cam, REFERENCE_VIEWBOX, projViewport)));
     updateGridBackground(cam, projViewport);
     syncEdgeLabelVisibility();
@@ -1043,6 +1079,10 @@
     return Number(((v % m) + m) % m);
   }
   function updateGridBackground(vb=renderCamera(), cachedRect=null){
+    // WebGL backend: the grid is drawn inside the canvas pass (same as
+    // everything else). A style handler calling this must repaint the canvas
+    // so the grid and the graph reflect the new settings.
+    if(graphCanvasWebGLActive()){ webglRepaint(); return; }
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
     syncRenderOriginRepaint();
@@ -1311,6 +1351,7 @@
     requestAnimationFrame(() => {
       moveDragFast();
       if(drag) drag.fastFrame = false;
+      webglRepaint();
     });
   }
   // Retires whatever the last pass left in a layer that this pass did not
@@ -2436,6 +2477,13 @@
   }
   function renderMatrixAndList(){
     edgeListRenderLimit = configuredEdgeListPageSize();
+    // WebGL backend: the matrix and edge list are canvas-rendered, so the
+    // DOM innerHTML rebuild (n² cells) is skipped entirely.
+    if(matrixWebGLActive() || edgeListWebGLActive()){
+      if(matrixWebGLActive()) renderMatrixWebGL();
+      if(edgeListWebGLActive()) renderEdgeListWebGL();
+      return;
+    }
     const visNodes = matrixNodes();
     const n = visNodes.length, total = state.nodes.length, limit = state.settings.matrixLimit;
     const sizeInput = $('#matrixSize'); if(sizeInput){ sizeInput.value = Math.min(state.settings.matrixDimension || total, MATRIX_MAX_NODES); sizeInput.max = String(MATRIX_MAX_NODES); }

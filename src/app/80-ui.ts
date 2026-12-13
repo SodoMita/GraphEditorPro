@@ -364,6 +364,17 @@
       if(e.target.checked) saveSoon();
       pushHistory('autosave');
     });
+    // Render backend (DOM/SVG vs WebGL). Switching is a pure visual flip:
+    // the document, selection and camera are untouched.
+    const backendEl = $('#renderBackend');
+    if(backendEl) backendEl.addEventListener('change', e => {
+      const v = (e.target as HTMLSelectElement).value === 'webgl' ? 'webgl' : 'dom';
+      state.settings.renderBackend = v;
+      startWebGLBackend();
+      pushHistory('render backend');
+      saveSoon();
+      queueRender(true, true);
+    });
     $('#optInheritDefaults').addEventListener('change', e => { state.settings.inheritDefaults = e.target.checked; pushHistory('inherit defaults'); });
     $('#optNoLabel').addEventListener('change', e => { state.settings.noLabel = e.target.checked; pushHistory('no label'); });
     $('#optGizmo').addEventListener('change', e => setGizmoEnabled(e.target.checked));

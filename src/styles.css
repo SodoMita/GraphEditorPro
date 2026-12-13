@@ -958,3 +958,14 @@
         width:calc(2 * var(--split-half)); height:auto; cursor:col-resize;
       }
     }
+
+/* WebGL backend: the canvas paints the whole surface — opaque background,
+   grid and graph content — in a single textured-polygon pass. The SVG
+   (including the grid layer) is hidden, pointer-transparent and outside the
+   composite; only the HUD controls remain above the canvas. */
+.canvas-wrap.webgl-active #gridLayer { display: none; }
+.canvas-wrap.webgl-active #graphCanvas { display: none; pointer-events: none; }
+.canvas-wrap.webgl-active #graphCanvasWebGl { position: absolute; inset: 0; z-index: 1; }
+.canvas-wrap.webgl-active .canvas-hud,
+.canvas-wrap.webgl-active .zoom-controls,
+.canvas-wrap.webgl-active .empty-hint { z-index: 2; }

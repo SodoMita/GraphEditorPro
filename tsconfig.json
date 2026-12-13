@@ -33,6 +33,7 @@
     "src/app/00-i18n.ts",
     "src/app/10-core.ts",
     "src/app/20-rendering.ts",
+    "src/app/21-webgl.ts",
     "src/app/30-graph-editing.ts",
     "src/app/40-interactions.ts",
     "src/app/45-gizmo.ts",
