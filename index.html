@@ -11145,7 +11145,8 @@ function graphGlRender(camera = currentCamera()) {
         if (nodePointMode) {
             // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS.
             // Skips textured node quads + text glyph passes (the expensive ones).
-            // Overlay (selection/edge draft) is still built as triangles below-like minimal pass.
+            // Overlay (selection/edge draft / arrowheads) is still built as triangles.
+            const overlayB = new GlMeshBuilder();
             {
                 const b = new GlMeshBuilder();
                 const edges = state.edges;
@@ -11160,8 +11161,29 @@ function graphGlRender(camera = currentCamera()) {
                     const color = parseCssColorToRgba(v.color || '#94a3b8', '#94a3b8');
                     const pa = mapWorldToCss(m, a.x, a.y);
                     const pb = mapWorldToCss(m, bb.x, bb.y);
-                    b.pushVert(pa.x, pa.y, color);
-                    b.pushVert(pb.x, pb.y, color);
+                    if (v.strokeStyle !== 'none') {
+                        b.pushVert(pa.x, pa.y, color);
+                        b.pushVert(pb.x, pb.y, color);
+                    }
+                    // Preserve arrowheads in LOD (strokeStyle 'none' may still have arrows).
+                    const dx = bb.x - a.x;
+                    const dy = bb.y - a.y;
+                    const lenW = Math.hypot(dx, dy);
+                    if (lenW > 0.001) {
+                        const uxw = dx / lenW, uyw = dy / lenW;
+                        if (edgeHasEndArrow(e)) {
+                            const rBw = ((nodeVisualC ? nodeVisualC(bb, localVC) : nodeVisual(bb)).width || 50) / 2;
+                            const tipX = bb.x - uxw * rBw;
+                            const tipY = bb.y - uyw * rBw;
+                            drawArrowHead(overlayB, m, tipX, tipY, Math.atan2(uyw, uxw), v.arrowSize || DEFAULT_ARROW_SIZE, color);
+                        }
+                        if (edgeHasStartArrow(e)) {
+                            const rAw = ((nodeVisualC ? nodeVisualC(a, localVC) : nodeVisual(a)).width || 50) / 2;
+                            const tipX = a.x + uxw * rAw;
+                            const tipY = a.y + uyw * rAw;
+                            drawArrowHead(overlayB, m, tipX, tipY, Math.atan2(-uyw, -uxw), v.arrowSize || DEFAULT_ARROW_SIZE, color);
+                        }
+                    }
                 }
                 glUploadSeg(graphGl.edgesSeg, gl, b, 'edges-lines');
             }
@@ -11205,7 +11227,7 @@ function graphGlRender(camera = currentCamera()) {
             }
             // Overlay: keep selection/edge-draft feedback (cheap, triangles).
             {
-                const b = new GlMeshBuilder();
+                const b = overlayB;
                 if (edgeDraft && typeof edgeDraft.x === 'number') {
                     const from = nodeById(edgeDraft.from);
                     if (from) {

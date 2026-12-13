@@ -894,3 +894,50 @@ test('edge list canvas supports keyboard navigation', async () => {
   const saved = JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2'));
   assert.equal(saved.edges[0].weight, '9');
 });
+
+test('WebGL zoomed-out LOD skips strokeStyle:none edge line but preserves arrowhead', async () => {
+  const mkGraph = (edge) => ({
+    version: 2,
+    title: 'demo',
+    nodes: [
+      { id: 'n1', label: 'A', x: 0, y: 0, width: 80, height: 40 },
+      { id: 'n2', label: 'B', x: 200, y: 0, width: 80, height: 40 },
+    ],
+    edges: edge ? [edge] : [],
+    settings: { renderBackend: 'webgl' },
+  });
+
+  async function renderZoomedOut(edge) {
+    const { dom } = createEditorDom(mkGraph(edge), {}, (window) => { installWebGLMock(window); });
+    const { document } = dom.window;
+    await settle(dom.window);
+
+    const wrap = document.getElementById('canvasWrap');
+    const rect = wrap.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    // Zoom out past the LOD threshold (m.scale * 25 < 3).
+    for (let i = 0; i < 60; i++) {
+      wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: 200, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+    }
+    await settle(dom.window);
+
+    const a11y = document.getElementById('graphA11yLayer')?.textContent || '';
+    const gl = document.getElementById('graphGlCanvas').__fakeGl;
+    const drawVerts = gl.__calls.drawVerts;
+    dom.window.close();
+    return { a11y, drawVerts };
+  }
+
+  const solid = await renderZoomedOut({ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', strokeStyle: 'solid', color: '#94a3b8' });
+  const none = await renderZoomedOut({ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', strokeStyle: 'none', color: '#94a3b8' });
+  const noEdge = await renderZoomedOut(null);
+
+  assert.ok(/zoomed out/i.test(solid.a11y), `expected LOD mode for solid edge, got: ${solid.a11y}`);
+  assert.ok(/zoomed out/i.test(none.a11y), `expected LOD mode for none edge, got: ${none.a11y}`);
+  // strokeStyle:none should skip the line but keep arrowhead.
+  assert.ok(none.drawVerts < solid.drawVerts, `expected strokeStyle:none to draw fewer verts than solid in LOD (none=${none.drawVerts}, solid=${solid.drawVerts})`);
+  assert.ok(solid.drawVerts - none.drawVerts >= 2, `expected at least line verts difference (delta=${solid.drawVerts - none.drawVerts})`);
+  // Arrowhead should still be preserved for directed edge with strokeStyle:none.
+  assert.ok(none.drawVerts > noEdge.drawVerts, `expected arrowhead verts to remain for strokeStyle:none directed edge (none=${none.drawVerts}, noEdge=${noEdge.drawVerts})`);
+});
