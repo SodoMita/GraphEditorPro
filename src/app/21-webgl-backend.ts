@@ -729,7 +729,7 @@
   function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'' }; }
   function makeGlNodeQuadSeg(): GlNodeQuadSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', nodeSlot:new Map(), slots:0, itemCount:0 }; }
 
-  const graphGl: GraphGlRenderer = {
+  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number}>; } = {
     canvas: null, gl: null, prog: null, vbo: null, textCache: null,
     textBuilder: new GlMeshBuilder(), shapeBuilder: new GlMeshBuilder(),
     ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
@@ -740,6 +740,13 @@
     overlaySeg: makeGlSeg(),
     nodeQuadSeg: makeGlNodeQuadSeg(),
     textSeg: makeGlSeg(),
+    lastSceneKey: '',
+    lastCameraKey: '',
+    lastZoomKey: '',
+    lastQuadTexBySlot: [],
+    lastQuadVisibleBySlot: null,
+    lastNodeCount: 0,
+    lastTextBatches: [],
   };
 
   function resetGlSeg(seg: GlBufSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; }
@@ -761,6 +768,13 @@
     resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
     if ((graphGl as any).textPlateSeg) resetGlSeg((graphGl as any).textPlateSeg);
+    graphGl.lastSceneKey = '';
+    graphGl.lastCameraKey = '';
+    graphGl.lastZoomKey = '';
+    graphGl.lastQuadTexBySlot = [];
+    graphGl.lastQuadVisibleBySlot = null;
+    graphGl.lastNodeCount = 0;
+    graphGl.lastTextBatches = [];
     graphGl.ready = false; graphGl.contextLost = false;
   }
 
@@ -1138,7 +1152,11 @@
   function glRenderTexturedQuads(m: GraphCameraMapping, quads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>) {
     if (!graphGl.gl || !graphGl.prog || !quads.length) {
       // keep retained segment empty
-      if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0) { graphGl.textSeg.vertCount = 0; graphGl.textSeg.data = new Float32Array(0); }
+      if (graphGl.textSeg.data && graphGl.textSeg.data.length > 0) {
+        const b = new GlMeshBuilder();
+        glUploadSeg(graphGl.textSeg, graphGl.gl!, b, 'text-empty');
+      }
+      graphGl.lastTextBatches = [];
       return;
     }
     // Batch by texture but upload as one retained buffer (content-diffed / range-updated).
@@ -1159,6 +1177,7 @@
       if (vertCount > 0) batches.push({ tex, startVert, vertCount });
     }
     glUploadSeg(graphGl.textSeg, graphGl.gl, b, 'text');
+    graphGl.lastTextBatches = batches;
     if (!graphGl.textSeg.vbo || graphGl.textSeg.vertCount <= 0) return;
     for (const batch of batches) {
       glDrawPrepared(graphGl.gl, graphGl.prog!, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
@@ -1204,6 +1223,147 @@
     return seg.vbo!;
   }
 
+  function graphGlSceneFingerprint() {
+    // Cheap numeric fingerprint of render-relevant state. Used to skip rebuilds on pan-only frames.
+    let h = 2166136261 >>> 0;
+    const mix = (v: number) => { h ^= (v | 0); h = Math.imul(h, 16777619) >>> 0; };
+    const mixStr = (s: any) => {
+      const str = s == null ? '' : String(s);
+      mix(str.length);
+      // sample a few chars for speed (enough to catch typical edits)
+      if (str.length > 0) {
+        mix(str.charCodeAt(0));
+        mix(str.charCodeAt(str.length - 1));
+        mix(str.charCodeAt((str.length / 2) | 0));
+      }
+    };
+    const s = state.settings || ({} as any);
+    mix(state.nodes.length);
+    mix(state.edges.length);
+    mix((s.visibleRange?.start ?? -9999) | 0);
+    mix((s.visibleRange?.end ?? -9999) | 0);
+    mix(shouldShowLabels() ? 1 : 0);
+    mixStr(s.canvasBgColor || '');
+    mixStr(s.labelOutlineMode || '');
+    mixStr(s.labelOutlineColor || '');
+    mix(Number(s.labelOutlineWidth) || 0);
+    mixStr(s.gridMode || '');
+    mix((Number(s.gridSizeX) || 0) * 10);
+    mix((Number(s.gridSizeY) || 0) * 10);
+    mixStr(s.gridColor || '');
+    mix((Number(s.edgeArrowScale) || 0) * 1000);
+    mix((renderScale || 1) * 1000);
+    // selection (hash all ids to avoid false negatives on same-size swaps)
+    const selN = selectedNodeIds();
+    const selE = selectedEdgeIds();
+    mix(selN.size); mix(selE.size);
+    for (const id of selN) { mixStr(id); }
+    for (const id of selE) { mixStr(id); }
+    // nodes
+    const nodes = state.nodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const n: any = nodes[i];
+      mixStr(n.id);
+      mix((Number(n.x) * 10) | 0);
+      mix((Number(n.y) * 10) | 0);
+      mix((Number(n.width ?? n.w ?? 50) * 10) | 0);
+      mix((Number(n.height ?? n.h ?? 50) * 10) | 0);
+      mixStr(n.shape); mixStr(n.color); mixStr(n.strokeColor); mixStr(n.strokeStyle);
+      mix((Number(n.strokeSize) || 0) * 10);
+      mixStr(n.label); mixStr(n.labelPosition); mixStr(n.labelColor); mixStr(n.labelFont);
+      mix((Number(n.labelSize) || 0) * 10);
+    }
+    // edges
+    const edges = state.edges;
+    for (let i = 0; i < edges.length; i++) {
+      const e: any = edges[i];
+      mixStr(e.id); mixStr(e.from); mixStr(e.to);
+      mixStr(e.direction); mixStr(e.style); mixStr(e.color);
+      mix((Number(e.width) || 0) * 10);
+      mixStr(e.label); mix((Number(e.weight) || 0) * 1000);
+      mixStr(e.arrowSize);
+    }
+    // zoom/pan camera affects atlas crispness bucket.
+    // During active wheel zoom preview, keep the key stable so we stay on the camera-only
+    // fast path (uniform + grid redraw). On zoom settle (zoomPreview cleared) the key changes,
+    // triggering one full rebuild to re-rasterize atlas/text at the final resolution.
+    try {
+      const isZooming = typeof zoomPreview !== 'undefined' && !!zoomPreview;
+      if (!isZooming) {
+        const cam = currentCamera();
+        const mm = graphCameraMapping(cam);
+        const psBucket = Math.max(0.5, Math.min(4, Math.round(mm.scale * (graphGl.lastDpr || 1) * 4) / 4));
+        mix((psBucket * 100) | 0);
+      } else {
+        mix(-1);
+      }
+    } catch {}
+    // overlay state
+    mix(edgeDraft ? 1 : 0);
+    if (edgeDraft) {
+      mixStr((edgeDraft as any).from);
+      mix((Number((edgeDraft as any).x) * 10) | 0);
+      mix((Number((edgeDraft as any).y) * 10) | 0);
+      mixStr((edgeDraft as any).targetNodeId);
+    }
+    mix(selectDraft ? 1 : 0);
+    if (selectDraft) {
+      mixStr((selectDraft as any).tool);
+      const pts = (selectDraft as any).points;
+      mix((pts ? pts.length : 0) | 0);
+      const s0 = (selectDraft as any).start;
+      const s1 = (selectDraft as any).end;
+      if (s0) { mix((Number(s0.x) * 10) | 0); mix((Number(s0.y) * 10) | 0); }
+      if (s1) { mix((Number(s1.x) * 10) | 0); mix((Number(s1.y) * 10) | 0); }
+      if (pts && pts.length) {
+        const last = pts[pts.length - 1];
+        if (last) { mix((Number(last.x) * 10) | 0); mix((Number(last.y) * 10) | 0); }
+      }
+    }
+    // camera/viewport keys are handled separately (pan fast path)
+    return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
+  }
+
+  function graphGlDrawRetained(m: GraphCameraMapping) {
+    const gl = graphGl.gl; const prog = graphGl.prog;
+    if (!gl || !prog) return;
+    gl.useProgram(prog.prog);
+    // grid
+    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+    // edges
+    if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null);
+    // node atlas quads
+    if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
+      const nodeCount = graphGl.lastNodeCount;
+      const quadTexBySlot = graphGl.lastQuadTexBySlot;
+      const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
+      let i = 0;
+      while (i < nodeCount) {
+        const tex = quadTexBySlot[i];
+        if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
+        let j = i + 1;
+        while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
+        const startVert = i * 6;
+        const vertCount = (j - i) * 6;
+        glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
+        i = j;
+      }
+    }
+    // fallback node solid shapes + plates
+    if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null);
+    // overlay
+    if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
+    // text plates
+    const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
+    if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+    // text glyphs
+    if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
+      for (const batch of graphGl.lastTextBatches) {
+        glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
+      }
+    }
+  }
+
   function graphGlRender(camera: any = currentCamera()) {
     if (requestedRenderBackend() !== 'webgl') return;
     if (!ensureGraphGlReady()) return;
@@ -1221,6 +1381,47 @@
       const selectedNodes = selectedNodeIds();
       const selectedEdges = selectedEdgeIds();
       const bulk = accentBudgetExceeded(selectedNodes.size, selectedEdges.size);
+
+      // Fast path: on pan-only (camera tx/ty changed, zoom/viewport/scene unchanged)
+      // skip all geometry rebuilds and redraw retained buffers with the new uniform.
+      const cameraKey = `${m.tx.toFixed(3)}|${m.ty.toFixed(3)}|${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
+      const zoomKey = `${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
+      const sceneKey = graphGlSceneFingerprint();
+      const cameraOnly = sceneKey === graphGl.lastSceneKey && cameraKey !== graphGl.lastCameraKey;
+      const noChange = sceneKey === graphGl.lastSceneKey && cameraKey === graphGl.lastCameraKey;
+      if (noChange) {
+        // Nothing changed (e.g. redundant render). Redraw retained buffers to be safe after clear.
+        graphGlDrawRetained(m);
+        return;
+      }
+      if (cameraOnly) {
+        // Camera moved (pan/zoom) but scene data unchanged: update uniform + grid only, redraw retained buffers.
+        graphGl.lastCameraKey = cameraKey;
+        graphGl.lastZoomKey = zoomKey;
+        const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+        {
+          const b = new GlMeshBuilder();
+          if (grid) {
+            const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+            const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+            const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+            const lineW = Math.max(0.5, 1) * inv;
+            const lineWMajor = Math.max(0.5, 1.25) * inv;
+            for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
+            for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
+            for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
+            for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
+          }
+          glUploadSeg(graphGl.gridSeg, gl, b, 'grid');
+        }
+        graphGlDrawRetained(m);
+        return;
+      }
+
+      graphGl.lastSceneKey = sceneKey;
+      graphGl.lastCameraKey = cameraKey;
+      graphGl.lastZoomKey = zoomKey;
+
       const localVC = newVisualCache();
 
       // --- Build edge data (needed for labels and edge rendering) ---
@@ -1328,6 +1529,9 @@
       let lastChangedSlot = -1;
       const quadTexBySlot: Array<WebGLTexture | null> = new Array(nodeCount).fill(null);
       const quadVisibleBySlot: Uint8Array = new Uint8Array(nodeCount);
+      graphGl.lastQuadTexBySlot = quadTexBySlot;
+      graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
+      graphGl.lastNodeCount = nodeCount;
 
       for (let i = 0; i < nodeCount; i++) {
         const n = state.nodes[i];
