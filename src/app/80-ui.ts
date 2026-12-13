@@ -374,6 +374,10 @@
     $('#optGridY').addEventListener('change', e => { state.settings.gridSizeY = clamp(parseInt(e.target.value,10)||40,5,300); e.target.value=state.settings.gridSizeY; pushHistory('grid height'); updateGridBackground(); });
     $('#optMatrixLimit').addEventListener('change', e => { state.settings.matrixLimit = positiveInteger(e.target.value,90); e.target.value=state.settings.matrixLimit; pushHistory('matrix limit'); queueRender(true); });
     $('#optEdgeListPageSize').addEventListener('change', e => { state.settings.edgeListPageSize = positiveInteger(e.target.value,250); e.target.value=state.settings.edgeListPageSize; edgeListRenderLimit=state.settings.edgeListPageSize; pushHistory('edge list page size'); queueRender(true); });
+    const rbSel = document.getElementById('renderBackendSelect') as HTMLSelectElement | null;
+    if(rbSel){
+      rbSel.addEventListener('change', e => onRenderBackendSettingChanged((e.target as HTMLSelectElement).value));
+    }
     $('#btnUndo').addEventListener('click', undo); $('#btnRedo').addEventListener('click', redo);
     $('#btnDelete').addEventListener('click', deleteSelected);
     // Presets overlay

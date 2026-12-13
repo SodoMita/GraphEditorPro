@@ -232,6 +232,23 @@
               </div>
             </details>
 
+            <details class="section">
+              <summary class="section-title">
+                <span data-i18n="rendering_backend">Rendering backend</span>
+                <span class="tiny muted" data-i18n="rendering_backend_sub">(graph, matrix, edge list)</span>
+              </summary>
+              <div class="sec-body">
+                <label class="field col" for="renderBackendSelect"><span data-i18n="render_backend_label">Renderer</span>
+                  <select id="renderBackendSelect">
+                    <option value="svg" data-i18n="render_backend_svg">SVG / DOM (default)</option>
+                    <option value="webgl" data-i18n="render_backend_webgl">WebGL / Canvas (experimental)</option>
+                  </select>
+                </label>
+                <p class="tiny muted" style="margin:6px 0 0"><span data-i18n="render_backend_note">WebGL/Canvas rendering is opt-in. If WebGL is unavailable or fails, the editor falls back to the standard SVG/DOM renderer.</span></p>
+                <p id="renderBackendStatus" class="tiny muted" style="margin:6px 0 0" aria-live="polite"></p>
+              </div>
+            </details>
+
             <details class="section" open>
               <summary class="section-title">
                 <span data-i18n="edge_defaults">New edge defaults</span>
@@ -733,6 +750,7 @@
                 <p class="tiny muted"><span data-i18n-html="help_matrix_editing"><b>Matrix editing:</b> click a cell once to select it without triggering the keyboard; click again to edit it. This lets you select on mobile without the on-screen keyboard popping up.</span></p>
                 <p class="tiny muted"><span data-i18n-html="help_zoom"><b>Zoom:</b> mouse wheel / trackpad over the canvas, or pinch on mobile/tablet. Camera position can also be set numerically in the Data tab.</span></p>
                 <p class="tiny muted"><span data-i18n-html="help_exports"><b>Exports:</b> every format (JSON, DOT, GraphML, Edges/Matrix/Nodes CSV) supports both file download and copy-to-clipboard.</span></p>
+                <p class="tiny muted"><span data-i18n-html="help_render_backend"><b>Rendering backend:</b> SVG/DOM is the default and fallback. In Settings → Rendering backend you can opt into the WebGL backend (persisted). When active, the graph uses a WebGL canvas for drawing while keeping SVG hit-testing/interaction, and the matrix/edge list use canvas renderers to materially reduce DOM element count on large graphs. If WebGL is unavailable or the context is lost, the editor falls back to SVG/DOM automatically and keeps your data/selection. Known limitations: canvas matrix/edge-list rendering is visual (keyboard navigation and an overlay editor are supported, but it is not a full DOM table), and the WebGL graph renderer is an opt-in preview that may differ slightly from SVG in text/shape details.</span></p>
                 <p class="tiny muted"><span data-i18n-html="help_matrix_csv"><b>CSV exports are configurable:</b> the export preview starts with every document section checked, so an unedited export restores nodes, edges, direction, styles, ids, custom attributes, settings and title losslessly. Uncheck all sections for a spreadsheet-clean adjacency grid, or keep a subset to patch only those parts on import (the camera and your selection are kept). Editing the preview drops the stale appendix from Import, Copy and Download. A hand-written or older CSV is partial: Matrix CSV holds only weights, and a mirror pair of cells is ambiguous, so pick the interpretation in Data → Import / export for those files.</span></p>
                 <p class="tiny muted"><span data-i18n-html="help_copy_paste"><b>Copy / paste selection:</b> Ctrl+C copies the selected nodes with the edges between them, Ctrl+X cuts, Ctrl+D duplicates in place, Ctrl+V pastes with an offset (also across tabs, via the system clipboard). Ctrl+Alt+V (or Ctrl+Shift+V) pastes <b>in place</b>: at the copied coordinates, reusing nodes and edges whose ids already exist and updating only the carried values. Edges with only one endpoint in the selection are restored on paste when the other endpoint still exists — see "Preserve dangling edges" in the Edit tab.</span></p>
               </div>
@@ -772,6 +790,11 @@
                zoom can never drag its edge into view (a transformed, viewport-
                sized backdrop is what left a blank corner during gestures). -->
           <div id="gridLayer" class="grid-layer" aria-hidden="true"></div>
+          <!-- Optional WebGL graph renderer. When the WebGL backend is active this
+               canvas paints nodes/edges/labels/arrowheads/highlights; the SVG stays
+               in the DOM as the interaction + accessible semantic layer. -->
+          <canvas id="graphGlCanvas" class="graph-gl-canvas" aria-hidden="true"></canvas>
+          <div id="graphA11yLayer" class="graph-a11y-layer sr-only" aria-live="polite" aria-atomic="false"></div>
           <!-- === ONE CAMERA SURFACE, INSIDE THE SVG ===
                #cameraLayer is a <g> in the SVG scene, not an HTML wrapper: the
                camera matrix maps world coordinates into the SVG's fixed

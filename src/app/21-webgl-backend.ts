@@ -1,0 +1,2721 @@
+  // === Optional WebGL/Canvas rendering backend =========================
+  // The SVG/DOM renderer remains the default and the fallback. This module
+  // provides an opt-in WebGL renderer for the graph canvas and canvas renderers
+  // for the adjacency matrix and edge list. It never takes over unless the
+  // user selects it AND initialization succeeds.
+
+  type RenderBackendName = 'svg' | 'webgl';
+
+  function requestedRenderBackend(): RenderBackendName {
+    return state?.settings?.renderBackend === 'webgl' ? 'webgl' : 'svg';
+  }
+
+  function webglSupported(): boolean {
+    try {
+      const c = document.createElement('canvas');
+      return Boolean(c && (c.getContext('webgl') || c.getContext('experimental-webgl')));
+    } catch {
+      return false;
+    }
+  }
+
+  function getGraphGlCanvas(): HTMLCanvasElement | null {
+    return document.getElementById('graphGlCanvas') as HTMLCanvasElement | null;
+  }
+
+  function setRenderBackendStatus(text: string, tone: 'muted' | 'warn' | 'ok' = 'muted'): void {
+    const el = document.getElementById('renderBackendStatus');
+    if (!el) return;
+    el.textContent = text;
+    (el as HTMLElement).style.color = tone === 'warn' ? '#fbbf24' : tone === 'ok' ? '#86efac' : '';
+  }
+
+  function graphViewportSize(): { width: number; height: number } {
+    const rect = canvasViewportRect();
+    const width = Math.max(1, Math.floor((rect && rect.width) || svg?.clientWidth || 1));
+    const height = Math.max(1, Math.floor((rect && rect.height) || svg?.clientHeight || 1));
+    return { width, height };
+  }
+
+  function graphCanvasDpr(): number {
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
+    return clamp(Number.isFinite(dpr) ? dpr : 1, 1, 2);
+  }
+
+  // --- Shared camera mapping (matches SVG camera + reference viewBox) ---
+  type GraphCameraMapping = {
+    refX: number; refY: number; refW: number; refH: number;
+    vpW: number; vpH: number; dpr: number;
+    // maps rawRenderX/rawRenderY (world-origin local space) to CSS pixels in the canvas element
+    scale: number; tx: number; ty: number;
+    // maps CSS pixel to clip space for WebGL
+    clipScaleX: number; clipScaleY: number; clipTx: number; clipTy: number;
+  };
+
+  function graphCameraMapping(camera: any = currentCamera()): GraphCameraMapping {
+    const viewport = graphViewportSize();
+    const dpr = graphCanvasDpr();
+    const cam = renderCamera(camera);
+    const M = cameraDeltaMatrix(cam, REFERENCE_VIEWBOX, viewport);
+    // SVG viewBox meet mapping
+    const basePixels = Math.min(viewport.width / REFERENCE_VIEWBOX.w, viewport.height / REFERENCE_VIEWBOX.h);
+    const offX = (viewport.width - REFERENCE_VIEWBOX.w * basePixels) / 2;
+    const offY = (viewport.height - REFERENCE_VIEWBOX.h * basePixels) / 2;
+    // Combined affine from local (rawRenderX/Y) to CSS pixels:
+    // ref = M.scale * local + M.t
+    // px = offX + (ref.x - REFERENCE_VIEWBOX.x) * basePixels
+    const scale = M.scale * basePixels;
+    const tx = offX + (M.tx - REFERENCE_VIEWBOX.x) * basePixels;
+    const ty = offY + (M.ty - REFERENCE_VIEWBOX.y) * basePixels;
+    // Clip space: x in [-1,1], y in [1,-1]
+    const clipScaleX = 2 / viewport.width;
+    const clipScaleY = -2 / viewport.height;
+    const clipTx = -1;
+    const clipTy = 1;
+    return {
+      refX: REFERENCE_VIEWBOX.x, refY: REFERENCE_VIEWBOX.y, refW: REFERENCE_VIEWBOX.w, refH: REFERENCE_VIEWBOX.h,
+      vpW: viewport.width, vpH: viewport.height, dpr,
+      scale, tx, ty,
+      clipScaleX, clipScaleY, clipTx, clipTy
+    };
+  }
+
+  function mapLocalToCss(m: GraphCameraMapping, x: number, y: number): { x: number; y: number } {
+    return { x: m.tx + x * m.scale, y: m.ty + y * m.scale };
+  }
+  function mapWorldToCss(m: GraphCameraMapping, x: number, y: number): { x: number; y: number } {
+    return mapLocalToCss(m, rawRenderX(x), rawRenderY(y));
+  }
+
+  // --- Minimal WebGL 2D renderer for graph canvas ---
+  type GlProg = { prog: WebGLProgram; aPos: number; aColor: number; aUv: number; uClip: WebGLUniformLocation | null; uUseTex: WebGLUniformLocation | null; uTex: WebGLUniformLocation | null; };
+
+  function glCreateShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader {
+    const sh = gl.createShader(type);
+    if (!sh) throw new Error('shader');
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const msg = gl.getShaderInfoLog(sh) || 'shader compile failed';
+      gl.deleteShader(sh);
+      throw new Error(msg);
+    }
+    return sh;
+  }
+  function glCreateProgram(gl: WebGLRenderingContext, vs: string, fs: string): WebGLProgram {
+    const p = gl.createProgram();
+    if (!p) throw new Error('program');
+    const v = glCreateShader(gl, gl.VERTEX_SHADER, vs);
+    const f = glCreateShader(gl, gl.FRAGMENT_SHADER, fs);
+    gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
+    gl.deleteShader(v); gl.deleteShader(f);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const msg = gl.getProgramInfoLog(p) || 'program link failed';
+      gl.deleteProgram(p);
+      throw new Error(msg);
+    }
+    return p;
+  }
+
+  function makeGraphGlProgram(gl: WebGLRenderingContext): GlProg {
+    const vs = `
+      attribute vec2 aPos;
+      attribute vec4 aColor;
+      attribute vec2 aUv;
+      uniform vec4 uClip; // sx, sy, tx, ty
+      varying vec4 vColor;
+      varying vec2 vUv;
+      void main(){
+        vec2 c = vec2(aPos.x * uClip.x + uClip.z, aPos.y * uClip.y + uClip.w);
+        gl_Position = vec4(c, 0.0, 1.0);
+        vColor = aColor;
+        vUv = aUv;
+      }`;
+    const fs = `
+      precision mediump float;
+      varying vec4 vColor;
+      varying vec2 vUv;
+      uniform float uUseTex;
+      uniform sampler2D uTex;
+      void main(){
+        if(uUseTex > 0.5){
+          vec4 t = texture2D(uTex, vUv);
+          gl_FragColor = vec4(vColor.rgb, vColor.a * t.a);
+        } else {
+          gl_FragColor = vColor;
+        }
+      }`;
+    const prog = glCreateProgram(gl, vs, fs);
+    return {
+      prog,
+      aPos: gl.getAttribLocation(prog, 'aPos'),
+      aColor: gl.getAttribLocation(prog, 'aColor'),
+      aUv: gl.getAttribLocation(prog, 'aUv'),
+      uClip: gl.getUniformLocation(prog, 'uClip'),
+      uUseTex: gl.getUniformLocation(prog, 'uUseTex'),
+      uTex: gl.getUniformLocation(prog, 'uTex'),
+    };
+  }
+
+  function parseCssColorToRgba(input: string, fallback = '#94a3b8'): [number,number,number,number] {
+    let s = String(input || '').trim();
+    if (!s) s = fallback;
+    // var(...) not resolved here; resolve from computed style when possible
+    if (s.startsWith('var(')) {
+      const m = s.match(/var\((--[^,)]+)(?:,\s*([^)]+))?\)/);
+      if (m) {
+        try {
+          const v = getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim();
+          if (v) s = v;
+          else if (m[2]) s = m[2].trim();
+        } catch { if (m[2]) s = m[2].trim(); }
+      }
+    }
+    const ctx = (parseCssColorToRgba as any)._ctx || ((parseCssColorToRgba as any)._ctx = (() => {
+      try { const c = document.createElement('canvas'); c.width = c.height = 1; return c.getContext('2d'); } catch { return null; }
+    })());
+    if (ctx) {
+      ctx.fillStyle = '#000000';
+      ctx.fillStyle = s;
+      const v = String(ctx.fillStyle || '');
+      // ctx.fillStyle returns #rrggbb or rgba(...)
+      if (v.startsWith('#')) {
+        const hex = v.slice(1);
+        if (hex.length === 6) {
+          const r = parseInt(hex.slice(0,2),16)/255, g = parseInt(hex.slice(2,4),16)/255, b = parseInt(hex.slice(4,6),16)/255;
+          return [r,g,b,1];
+        }
+        if (hex.length === 8) {
+          const r = parseInt(hex.slice(0,2),16)/255, g = parseInt(hex.slice(2,4),16)/255, b = parseInt(hex.slice(4,6),16)/255, a = parseInt(hex.slice(6,8),16)/255;
+          return [r,g,b,a];
+        }
+      }
+      const m = v.match(/rgba?\(([^)]+)\)/);
+      if (m) {
+        const parts = m[1].split(',').map(x => parseFloat(x.trim()));
+        if (parts.length >= 3) return [parts[0]/255, parts[1]/255, parts[2]/255, (parts[3] ?? 1)];
+      }
+    }
+    // hex fallback
+    const hex = s.startsWith('#') ? s.slice(1) : '';
+    if (hex.length === 6) return [parseInt(hex.slice(0,2),16)/255, parseInt(hex.slice(2,4),16)/255, parseInt(hex.slice(4,6),16)/255, 1];
+    return [0.58,0.64,0.72,1];
+  }
+  (parseCssColorToRgba as any)._ctx = null as CanvasRenderingContext2D | null;
+
+  function colorWithAlpha(c: [number,number,number,number], a: number): [number,number,number,number] {
+    return [c[0], c[1], c[2], c[3] * a];
+  }
+
+  class GlMeshBuilder {
+    data: number[] = [];
+    constructor() { this.data = []; }
+    clear() { this.data.length = 0; }
+    pushVert(x: number, y: number, c: [number,number,number,number], u = 0, v = 0) {
+      this.data.push(x, y, c[0], c[1], c[2], c[3], u, v);
+    }
+    pushTri(x1:number,y1:number,x2:number,y2:number,x3:number,y3:number,c:[number,number,number,number]) {
+      this.pushVert(x1,y1,c); this.pushVert(x2,y2,c); this.pushVert(x3,y3,c);
+    }
+    pushQuad(x1:number,y1:number,x2:number,y2:number,x3:number,y3:number,x4:number,y4:number,c:[number,number,number,number]) {
+      this.pushTri(x1,y1,x2,y2,x3,y3,c); this.pushTri(x1,y1,x3,y3,x4,y4,c);
+    }
+    pushLine(x1:number,y1:number,x2:number,y2:number,thickness:number,c:[number,number,number,number]) {
+      const dx = x2-x1, dy = y2-y1;
+      const len = Math.hypot(dx,dy) || 1;
+      const nx = -dy / len * (thickness/2);
+      const ny = dx / len * (thickness/2);
+      this.pushQuad(x1-nx,y1-ny, x2-nx,y2-ny, x2+nx,y2+ny, x1+nx,y1+ny, c);
+    }
+    pushPolyline(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number], closed=false) {
+      const n = points.length;
+      if (n < 2) return;
+      for (let i = 0; i < n - 1; i++) {
+        const a = points[i], b = points[i+1];
+        this.pushLine(a.x,a.y,b.x,b.y,thickness,c);
+      }
+      if (closed && n > 2) {
+        const a = points[n-1], b = points[0];
+        this.pushLine(a.x,a.y,b.x,b.y,thickness,c);
+      }
+      // round joins (simple circles) to avoid gaps
+      for (let i = (closed?0:1); i < (closed?n:n-1); i++) {
+        const p = points[i];
+        this.pushCircle(p.x,p.y,thickness/2,c,8);
+      }
+    }
+    pushCircle(cx:number,cy:number,r:number,c:[number,number,number,number],segments=24) {
+      for (let i=0;i<segments;i++){
+        const a1 = (i/segments)*Math.PI*2;
+        const a2 = ((i+1)/segments)*Math.PI*2;
+        this.pushTri(cx,cy, cx+Math.cos(a1)*r, cy+Math.sin(a1)*r, cx+Math.cos(a2)*r, cy+Math.sin(a2)*r, c);
+      }
+    }
+    pushEllipse(cx:number,cy:number,rx:number,ry:number,c:[number,number,number,number],segments=28) {
+      for (let i=0;i<segments;i++){
+        const a1 = (i/segments)*Math.PI*2;
+        const a2 = ((i+1)/segments)*Math.PI*2;
+        this.pushTri(cx,cy, cx+Math.cos(a1)*rx, cy+Math.sin(a1)*ry, cx+Math.cos(a2)*rx, cy+Math.sin(a2)*ry, c);
+      }
+    }
+    pushEllipseStroke(cx:number,cy:number,rx:number,ry:number,thickness:number,c:[number,number,number,number],segments=40) {
+      const pts: Array<{x:number;y:number}> = [];
+      for (let i=0;i<=segments;i++){
+        const a = (i/segments)*Math.PI*2;
+        pts.push({x: cx+Math.cos(a)*rx, y: cy+Math.sin(a)*ry});
+      }
+      for (let i=0;i<segments;i++) this.pushLine(pts[i].x,pts[i].y,pts[i+1].x,pts[i+1].y,thickness,c);
+    }
+    pushRect(cx:number,cy:number,w:number,h:number,c:[number,number,number,number]) {
+      const x0=cx-w/2, y0=cy-h/2, x1=cx+w/2, y1=cy+h/2;
+      this.pushQuad(x0,y0,x1,y0,x1,y1,x0,y1,c);
+    }
+    pushRectStroke(cx:number,cy:number,w:number,h:number,thickness:number,c:[number,number,number,number]) {
+      const x0=cx-w/2, y0=cy-h/2, x1=cx+w/2, y1=cy+h/2;
+      const pts=[{x:x0,y:y0},{x:x1,y:y0},{x:x1,y:y1},{x:x0,y:y1}];
+      this.pushPolyline(pts, thickness, c, true);
+    }
+    pushPolygon(points: Array<{x:number;y:number}>, c:[number,number,number,number]) {
+      if (points.length < 3) return;
+      // simple fan (works for convex shapes we use: diamond/triangle/hexagon)
+      for (let i=1;i<points.length-1;i++) this.pushTri(points[0].x,points[0].y,points[i].x,points[i].y,points[i+1].x,points[i+1].y,c);
+    }
+    pushPolygonStroke(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number]) {
+      this.pushPolyline(points, thickness, c, true);
+    }
+    pushDashedPolyline(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number], pattern: number[]) {
+      // walk the polyline and draw dash segments
+      if (points.length < 2) return;
+      // flatten segments with lengths
+      const segs: Array<{x1:number;y1:number;x2:number;y2:number;len:number}> = [];
+      for (let i=0;i<points.length-1;i++){
+        const a=points[i], b=points[i+1]; const len=Math.hypot(b.x-a.x,b.y-a.y);
+        if (len > 0) segs.push({x1:a.x,y1:a.y,x2:b.x,y2:b.y,len});
+      }
+      if (!segs.length) return;
+      let patIdx = 0;
+      let patRemaining = Math.max(0.1, pattern[0] || 4);
+      let draw = true; // patterns start with dash
+      for (const s of segs) {
+        let t = 0;
+        while (t < s.len - 1e-6) {
+          const step = Math.min(patRemaining, s.len - t);
+          const t0 = t / s.len;
+          const t1 = (t + step) / s.len;
+          if (draw) {
+            this.pushLine(s.x1 + (s.x2-s.x1)*t0, s.y1 + (s.y2-s.y1)*t0, s.x1 + (s.x2-s.x1)*t1, s.y1 + (s.y2-s.y1)*t1, thickness, c);
+          }
+          t += step;
+          patRemaining -= step;
+          if (patRemaining <= 1e-6) {
+            draw = !draw;
+            patIdx = (patIdx + 1) % pattern.length;
+            patRemaining = Math.max(0.1, pattern[patIdx] || 2);
+          }
+        }
+      }
+    }
+  }
+
+  function tessellateQuad(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, steps=18): Array<{x:number;y:number}> {
+    const out: Array<{x:number;y:number}> = [];
+    for (let i=0;i<=steps;i++){
+      const t=i/steps, mt=1-t;
+      out.push({x: mt*mt*p0.x + 2*mt*t*p1.x + t*t*p2.x, y: mt*mt*p0.y + 2*mt*t*p1.y + t*t*p2.y});
+    }
+    return out;
+  }
+  function tessellateCubic(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, p3:{x:number;y:number}, steps=24): Array<{x:number;y:number}> {
+    const out: Array<{x:number;y:number}> = [];
+    for (let i=0;i<=steps;i++){
+      const t=i/steps, mt=1-t;
+      out.push({x: mt*mt*mt*p0.x + 3*mt*mt*t*p1.x + 3*mt*t*t*p2.x + t*t*t*p3.x, y: mt*mt*mt*p0.y + 3*mt*mt*t*p1.y + 3*mt*t*t*p2.y + t*t*t*p3.y});
+    }
+    return out;
+  }
+
+  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; key: string; lastUse: number; };
+  class GlTextCache {
+    gl: WebGLRenderingContext;
+    canvas: HTMLCanvasElement | null;
+    ctx: CanvasRenderingContext2D | null;
+    map: Map<string, TextTex> = new Map();
+    tick = 0;
+    disabled = false;
+    constructor(gl: WebGLRenderingContext) {
+      this.gl = gl;
+      this.canvas = document.createElement('canvas');
+      this.canvas.width = 256; this.canvas.height = 64;
+      const ctx = this.canvas.getContext('2d');
+      if (!ctx) {
+        // 2D canvas not available (e.g. jsdom without canvas package). Disable text
+        // rendering but keep the WebGL backend alive for shapes/edges/nodes.
+        this.ctx = null;
+        this.canvas = null;
+        this.disabled = true;
+        return;
+      }
+      this.ctx = ctx;
+    }
+    clear() {
+      for (const v of this.map.values()) { try { this.gl.deleteTexture(v.tex); } catch {} }
+      this.map.clear();
+    }
+    get(key: string): TextTex | null { return this.map.get(key) || null; }
+    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number): TextTex | null {
+      if (this.disabled || !this.ctx || !this.canvas) return null;
+      this.tick++;
+      const existing = this.map.get(key);
+      if (existing) { existing.lastUse = this.tick; return existing; }
+      const ctx = this.ctx;
+      const font = `${fontPx}px ${fontFamily || 'Inter, sans-serif'}`;
+      ctx.font = font;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      const metrics = ctx.measureText(text);
+      const textW = Math.ceil(Math.max(1, (metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6));
+      const pad = Math.ceil(Math.max(2, outlineWidthPx * 1.5 + fontPx * 0.2));
+      const w = Math.max(2, textW + pad * 2);
+      const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
+      this.canvas.width = w;
+      this.canvas.height = h;
+      const c2 = this.ctx;
+      c2.clearRect(0,0,w,h);
+      c2.font = font;
+      c2.textBaseline = 'middle';
+      c2.textAlign = 'left';
+      const x = pad;
+      const y = h/2;
+      if (outlineMode === 'plate') {
+        // plate drawn as geometry behind text
+      } else if (outlineMode === 'outline' && outlineWidthPx > 0) {
+        c2.lineJoin = 'round';
+        c2.miterLimit = 2;
+        c2.strokeStyle = outlineColor || '#020617';
+        c2.lineWidth = outlineWidthPx;
+        c2.strokeText(text, x, y);
+      }
+      c2.fillStyle = color || '#f8fafc';
+      c2.fillText(text, x, y);
+      const tex = this.gl.createTexture();
+      if (!tex) return null;
+      const gl = this.gl;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.canvas);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      const entry: TextTex = { tex, w, h, textW, pad, fontPx, key, lastUse: this.tick };
+      this.map.set(key, entry);
+      if (this.map.size > 800) {
+        const entries = [...this.map.values()].sort((a,b) => a.lastUse - b.lastUse);
+        for (let i=0; i<200 && i<entries.length; i++) { try { gl.deleteTexture(entries[i].tex); } catch {} this.map.delete(entries[i].key); }
+      }
+      return entry;
+    }
+  }
+
+  type ShapeAtlasEntry = { tex: WebGLTexture; page: number; u0:number; v0:number; u1:number; v1:number; w:number; h:number; lastUse:number; key:string; };
+  class GlShapeAtlas {
+    gl: WebGLRenderingContext;
+    pageSize = 1024;
+    pages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture; x: number; y: number; rowH: number; dirty: boolean; }> = [];
+    map: Map<string, ShapeAtlasEntry> = new Map();
+    tick = 0;
+    disabled = false;
+    constructor(gl: WebGLRenderingContext) {
+      this.gl = gl;
+      this.addPage();
+    }
+    clear() {
+      for (const p of this.pages) { try { this.gl.deleteTexture(p.tex); } catch {} }
+      this.pages = [];
+      this.map.clear();
+      this.addPage();
+    }
+    private addPage() {
+      const canvas = document.createElement('canvas');
+      canvas.width = this.pageSize; canvas.height = this.pageSize;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) { this.disabled = true; return null; }
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      const tex = this.gl.createTexture();
+      if (!tex) { this.disabled = true; return null; }
+      const gl = this.gl;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.pageSize, this.pageSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      const page = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false };
+      this.pages.push(page);
+      return page;
+    }
+    private alloc(w: number, h: number) {
+      const pad = 2;
+      const W = Math.ceil(w) + pad * 2;
+      const H = Math.ceil(h) + pad * 2;
+      for (let i = 0; i < this.pages.length; i++) {
+        const p = this.pages[i];
+        if (p.x + W > this.pageSize) { p.x = 0; p.y += p.rowH; p.rowH = 0; }
+        if (p.y + H > this.pageSize) continue;
+        const x = p.x + pad, y = p.y + pad;
+        p.x += W; p.rowH = Math.max(p.rowH, H);
+        return { pageIndex: i, x, y, W, H };
+      }
+      const p = this.addPage();
+      if (!p) return null;
+      const i = this.pages.length - 1;
+      if (W > this.pageSize || H > this.pageSize) return null;
+      const x = p.x + pad, y = p.y + pad;
+      p.x += W; p.rowH = Math.max(p.rowH, H);
+      return { pageIndex: i, x, y, W, H };
+    }
+    flush() {
+      const gl = this.gl;
+      for (const p of this.pages) {
+        if (!p.dirty) continue;
+        gl.bindTexture(gl.TEXTURE_2D, p.tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        p.dirty = false;
+      }
+    }
+    getOrCreate(key: string, w: number, h: number, draw: (ctx: CanvasRenderingContext2D, pad: number) => void): ShapeAtlasEntry | null {
+      if (this.disabled) return null;
+      this.tick++;
+      const existing = this.map.get(key);
+      if (existing) { existing.lastUse = this.tick; return existing; }
+      const slot = this.alloc(w, h);
+      if (!slot) return null;
+      const p = this.pages[slot.pageIndex];
+      const pad = 2;
+      draw(p.ctx, pad + 0); // draw at slot.x, slot.y
+      p.dirty = true;
+      const entry: ShapeAtlasEntry = {
+        tex: p.tex, page: slot.pageIndex,
+        u0: slot.x / this.pageSize, v0: slot.y / this.pageSize,
+        u1: (slot.x + Math.ceil(w)) / this.pageSize, v1: (slot.y + Math.ceil(h)) / this.pageSize,
+        w: Math.ceil(w), h: Math.ceil(h), lastUse: this.tick, key
+      };
+      this.map.set(key, entry);
+      if (this.map.size > 1200) {
+        // simple eviction: drop old entries (textures stay; atlas fragmentation is acceptable for session)
+        const entries = [...this.map.values()].sort((a,b)=>a.lastUse-b.lastUse);
+        for (let i=0; i<300 && i<entries.length; i++) this.map.delete(entries[i].key);
+      }
+      return entry;
+    }
+  }
+
+  let shapeAtlas: GlShapeAtlas | null = null;
+  function getShapeAtlas(): GlShapeAtlas | null {
+    if (shapeAtlas && shapeAtlas.gl === graphGl.gl && !shapeAtlas.disabled) return shapeAtlas;
+    if (!graphGl.gl) return null;
+    try { shapeAtlas = new GlShapeAtlas(graphGl.gl); } catch { shapeAtlas = null; }
+    return shapeAtlas;
+  }
+
+  function drawNodeShapePath(ctx: CanvasRenderingContext2D, shape: string, cx: number, cy: number, w: number, h: number) {
+    const hw = w/2, hh = h/2;
+    ctx.beginPath();
+    if (shape === 'circle' || shape === 'ellipse') {
+      if (typeof (ctx as any).ellipse === 'function') {
+        ctx.ellipse(cx, cy, Math.max(0.5,hw), Math.max(0.5,hh), 0, 0, Math.PI*2);
+      } else {
+        // Fallback for environments without ellipse()
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(Math.max(0.5,hw), Math.max(0.5,hh));
+        ctx.arc(0, 0, 1, 0, Math.PI*2);
+        ctx.restore();
+      }
+    } else if (shape === 'diamond') {
+      ctx.moveTo(cx, cy-hh); ctx.lineTo(cx+hw, cy); ctx.lineTo(cx, cy+hh); ctx.lineTo(cx-hw, cy); ctx.closePath();
+    } else if (shape === 'triangleUp') {
+      ctx.moveTo(cx, cy-hh); ctx.lineTo(cx+hw, cy+hh); ctx.lineTo(cx-hw, cy+hh); ctx.closePath();
+    } else if (shape === 'triangleDown') {
+      ctx.moveTo(cx, cy+hh); ctx.lineTo(cx+hw, cy-hh); ctx.lineTo(cx-hw, cy-hh); ctx.closePath();
+    } else if (shape === 'hexagon') {
+      const q=w/4;
+      ctx.moveTo(cx-hw+q, cy-hh); ctx.lineTo(cx+hw-q, cy-hh); ctx.lineTo(cx+hw, cy);
+      ctx.lineTo(cx+hw-q, cy+hh); ctx.lineTo(cx-hw+q, cy+hh); ctx.lineTo(cx-hw, cy); ctx.closePath();
+    } else {
+      // rect / rounded / default
+      const r = Math.min(10, hw, hh);
+      if (shape === 'roundrect' || shape === 'rounded' || shape === 'rect' || shape === 'square') {
+        if (typeof (ctx as any).roundRect === 'function') {
+          (ctx as any).roundRect(cx-hw, cy-hh, w, h, r);
+        } else {
+          ctx.moveTo(cx-hw+r, cy-hh);
+          ctx.arcTo(cx+hw, cy-hh, cx+hw, cy+hh, r);
+          ctx.arcTo(cx+hw, cy+hh, cx-hw, cy+hh, r);
+          ctx.arcTo(cx-hw, cy+hh, cx-hw, cy-hh, r);
+          ctx.arcTo(cx-hw, cy-hh, cx+hw, cy-hh, r);
+          ctx.closePath();
+        }
+      } else {
+        ctx.rect(cx-hw, cy-hh, w, h);
+      }
+    }
+  }
+
+  function getShapeAtlasEntry(shape: string, w: number, h: number, fillCss: string, strokeCss: string, strokeW: number, strokeStyle: string, selected: boolean): ShapeAtlasEntry | null {
+    const atlas = getShapeAtlas();
+    if (!atlas || atlas.disabled) return null;
+    // Quantize size to reduce atlas explosion (nodes often share sizes)
+    const qw = Math.max(4, Math.round(w));
+    const qh = Math.max(4, Math.round(h));
+    const qsw = Math.round(strokeW * 10) / 10;
+    const key = `s:${shape}|${qw}x${qh}|f:${fillCss}|st:${strokeCss}|sw:${qsw}|ss:${strokeStyle||'solid'}|sel:${selected?1:0}`;
+    const existing = atlas.map.get(key);
+    if (existing) { existing.lastUse = ++atlas.tick; return existing; }
+    const pad = Math.ceil(Math.max(2, qsw * 1.5 + (selected ? 6 : 0) + 2));
+    const W = Math.ceil(qw + pad*2);
+    const H = Math.ceil(qh + pad*2);
+    const slot = (atlas as any).alloc(W, H);
+    if (!slot) return null;
+    const p = atlas.pages[slot.pageIndex];
+    const ox = slot.x, oy = slot.y;
+    p.ctx.save();
+    p.ctx.clearRect(ox - 2, oy - 2, W + 4, H + 4);
+    p.ctx.translate(ox + pad + qw/2, oy + pad + qh/2);
+    // selection ring
+    if (selected) {
+      p.ctx.save();
+      p.ctx.shadowColor = 'rgba(34,211,238,0.0)';
+      drawNodeShapePath(p.ctx, shape, 0, 0, qw + 6, qh + 6);
+      p.ctx.strokeStyle = 'rgba(34,211,238,0.95)';
+      p.ctx.lineWidth = 4;
+      p.ctx.stroke();
+      p.ctx.restore();
+    }
+    // fill
+    drawNodeShapePath(p.ctx, shape, 0, 0, qw, qh);
+    p.ctx.fillStyle = fillCss || '#334155';
+    p.ctx.fill();
+    // stroke
+    if (qsw > 0 && strokeStyle !== 'none') {
+      p.ctx.strokeStyle = strokeCss || '#94a3b8';
+      p.ctx.lineWidth = qsw;
+      if (strokeStyle && strokeStyle !== 'solid') {
+        const dash = edgeDashPatternFor(strokeStyle, qsw) || [4,2];
+        try { p.ctx.setLineDash(dash.map((v:number)=>Math.max(0.5, v*qsw))); } catch {}
+      } else {
+        try { p.ctx.setLineDash([]); } catch {}
+      }
+      p.ctx.stroke();
+      try { p.ctx.setLineDash([]); } catch {}
+    }
+    p.ctx.restore();
+    p.dirty = true;
+    const entry: ShapeAtlasEntry = {
+      tex: p.tex, page: slot.pageIndex,
+      u0: ox / atlas.pageSize, v0: oy / atlas.pageSize,
+      u1: (ox + W) / atlas.pageSize, v1: (oy + H) / atlas.pageSize,
+      w: W, h: H, lastUse: atlas.tick, key
+    };
+    atlas.map.set(key, entry);
+    return entry;
+  }
+
+  function drawAtlasQuad(builder: GlMeshBuilder, cx: number, cy: number, w: number, h: number, entry: ShapeAtlasEntry, alpha=1) {
+    const hw = w/2, hh = h/2;
+    const x0=cx-hw, y0=cy-hh, x1=cx+hw, y1=cy+hh;
+    const c:[number,number,number,number] = [alpha,alpha,alpha,alpha]; // premultiplied tint (white * alpha)
+    // use uvs from atlas
+    builder.data.push(
+      x0,y0, c[0],c[1],c[2],c[3], entry.u0, entry.v0,
+      x1,y0, c[0],c[1],c[2],c[3], entry.u1, entry.v0,
+      x1,y1, c[0],c[1],c[2],c[3], entry.u1, entry.v1,
+      x0,y0, c[0],c[1],c[2],c[3], entry.u0, entry.v0,
+      x1,y1, c[0],c[1],c[2],c[3], entry.u1, entry.v1,
+      x0,y1, c[0],c[1],c[2],c[3], entry.u0, entry.v1,
+    );
+  }
+
+  function mapRenderPointToCss(m: GraphCameraMapping, x: number, y: number): { x: number; y: number } {
+    const rs = renderScale || 1;
+    return { x: m.tx + (x / rs) * m.scale, y: m.ty + (y / rs) * m.scale };
+  }
+  function mapRenderLenToCss(m: GraphCameraMapping, v: number): number {
+    return (v / (renderScale || 1)) * m.scale;
+  }
+
+  function cssLineWidth(m: GraphCameraMapping, worldUnits: number): number {
+    return Math.max(0, worldUnits * m.scale);
+  }
+
+  type GraphGlRenderer = {
+    canvas: HTMLCanvasElement | null;
+    gl: WebGLRenderingContext | null;
+    prog: GlProg | null;
+    vbo: WebGLBuffer | null;
+    textCache: GlTextCache | null;
+    textBuilder: GlMeshBuilder;
+    shapeBuilder: GlMeshBuilder;
+    ready: boolean;
+    contextLost: boolean;
+    lastDpr: number;
+    lastW: number;
+    lastH: number;
+    onLost: ((e: Event) => void) | null;
+    onRestored: ((e: Event) => void) | null;
+  };
+
+  const graphGl: GraphGlRenderer = {
+    canvas: null, gl: null, prog: null, vbo: null, textCache: null,
+    textBuilder: new GlMeshBuilder(), shapeBuilder: new GlMeshBuilder(),
+    ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
+    onLost: null, onRestored: null,
+  };
+
+  function disposeGraphGl() {
+    if (graphGl.gl) {
+      try { if (graphGl.textCache) graphGl.textCache.clear(); } catch {}
+      try { if (shapeAtlas) shapeAtlas.clear(); } catch {}
+      try { if (graphGl.vbo) graphGl.gl.deleteBuffer(graphGl.vbo); } catch {}
+      try { if (graphGl.prog) graphGl.gl.deleteProgram(graphGl.prog.prog); } catch {}
+    }
+    shapeAtlas = null;
+    graphGl.gl = null; graphGl.prog = null; graphGl.vbo = null; graphGl.textCache = null;
+    graphGl.ready = false; graphGl.contextLost = false;
+  }
+
+  function initGraphGl(): boolean {
+    const canvas = getGraphGlCanvas();
+    if (!canvas) return false;
+    if (graphGl.ready && graphGl.canvas === canvas && graphGl.gl && !graphGl.contextLost) return true;
+    disposeGraphGl();
+    graphGl.canvas = canvas;
+    const gl = (canvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true })
+      || canvas.getContext('experimental-webgl', { alpha: true, antialias: true, premultipliedAlpha: true })) as WebGLRenderingContext | null;
+    if (!gl) return false;
+    try {
+      graphGl.prog = makeGraphGlProgram(gl);
+      graphGl.vbo = gl.createBuffer();
+      graphGl.textCache = new GlTextCache(gl);
+    } catch (err) {
+      console.warn('WebGL graph renderer init failed', err);
+      disposeGraphGl();
+      return false;
+    }
+    graphGl.gl = gl;
+    graphGl.ready = true;
+    graphGl.contextLost = false;
+    bindGraphGlContextEvents(canvas);
+    syncGraphGlCanvasSize();
+    return true;
+  }
+
+  function bindGraphGlContextEvents(canvas: HTMLCanvasElement) {
+    if (graphGl.onLost) canvas.removeEventListener('webglcontextlost', graphGl.onLost as any);
+    if (graphGl.onRestored) canvas.removeEventListener('webglcontextrestored', graphGl.onRestored as any);
+    graphGl.onLost = (e: Event) => {
+      e.preventDefault();
+      graphGl.contextLost = true;
+      graphGl.ready = false;
+      if (requestedRenderBackend() === 'webgl') {
+        setRenderBackendStatus(I18N.t('render_backend_context_lost'), 'warn');
+        toast(I18N.t('render_backend_context_lost'));
+        applyRenderBackend('svg', { reason: 'context-lost', silent: true });
+        if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+        if (typeof queueRender === 'function') queueRender(true);
+      }
+    };
+    graphGl.onRestored = (_e: Event) => {
+      // Try to re-init if the user still wants webgl
+      graphGl.contextLost = false;
+      disposeGraphGl();
+      if (requestedRenderBackend() === 'webgl') {
+        const ok = initGraphGl();
+        if (ok) {
+          applyRenderBackend('webgl', { reason: 'restored', silent: false });
+          toast(I18N.t('render_backend_restored'));
+          if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+          if (typeof queueRender === 'function') queueRender(true);
+        } else {
+          applyRenderBackend('svg', { reason: 'restore-failed', silent: false });
+          if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+          if (typeof queueRender === 'function') queueRender(true);
+        }
+      }
+    };
+    canvas.addEventListener('webglcontextlost', graphGl.onLost as any, false);
+    canvas.addEventListener('webglcontextrestored', graphGl.onRestored as any, false);
+  }
+
+  function syncGraphGlCanvasSize(): boolean {
+    const canvas = graphGl.canvas;
+    if (!canvas) return false;
+    const { width, height } = graphViewportSize();
+    const dpr = graphCanvasDpr();
+    const w = Math.max(1, Math.floor(width * dpr));
+    const h = Math.max(1, Math.floor(height * dpr));
+    let changed = false;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+      changed = true;
+    }
+    if (canvas.style.width !== width + 'px') { canvas.style.width = width + 'px'; changed = true; }
+    if (canvas.style.height !== height + 'px') { canvas.style.height = height + 'px'; changed = true; }
+    if (changed || graphGl.lastDpr !== dpr) {
+      graphGl.lastDpr = dpr; graphGl.lastW = w; graphGl.lastH = h;
+      if (graphGl.gl) graphGl.gl.viewport(0, 0, w, h);
+    }
+    return changed;
+  }
+
+  function pushEdgePath(builder: GlMeshBuilder, m: GraphCameraMapping, d: any, thicknessCss: number, color: [number,number,number,number], dashPattern: number[] | null) {
+    if (!d || !d.path) return;
+    let pts: Array<{x:number;y:number}> = [];
+    if (d.kind === 'line') {
+      pts = [mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.ex, d.ey)];
+    } else if (d.kind === 'quad') {
+      pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey), 20);
+    } else if (d.kind === 'cubic') {
+      pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey), 28);
+    } else {
+      // Fallback: parse simple path? shouldn't happen
+      return;
+    }
+    if (pts.length < 2) return;
+    if (dashPattern && dashPattern.length) {
+      // pattern values are in stroke-width units like SVG logic
+      const scaled = dashPattern.map(v => Math.max(0.5, v * thicknessCss));
+      builder.pushDashedPolyline(pts, thicknessCss, color, scaled);
+    } else {
+      // draw as polyline
+      for (let i=0;i<pts.length-1;i++) builder.pushLine(pts[i].x,pts[i].y,pts[i+1].x,pts[i+1].y,thicknessCss,color);
+      // round caps/joins
+      for (let i=1;i<pts.length-1;i++) builder.pushCircle(pts[i].x,pts[i].y,thicknessCss/2,color,6);
+    }
+  }
+
+  function edgeDashPatternFor(style: string, _size: number): number[] | null {
+    if (!style || style === 'solid' || style === 'none') return null;
+    const patterns: any = {
+      dashed: [4, 2],
+      dotted: [1, 2],
+      dashdot: [4, 2, 1, 2],
+      dashdotdot: [4, 2, 1, 2, 1, 2]
+    };
+    return patterns[style] || null;
+  }
+
+  function drawArrowHead(builder: GlMeshBuilder, m: GraphCameraMapping, tipX: number, tipY: number, angle: number, arrowSize: number, color: [number,number,number,number]) {
+    const tip = mapRenderPointToCss(m, tipX, tipY);
+    const len = arrowSize * m.scale; // arrow length in css px (world units -> css px)
+    const hw = len * (ARROW_HW / ARROW_LEN);
+    const baseX = tip.x - Math.cos(angle) * len;
+    const baseY = tip.y - Math.sin(angle) * len;
+    const nx = -Math.sin(angle) * hw;
+    const ny = Math.cos(angle) * hw;
+    builder.pushTri(tip.x, tip.y, baseX + nx, baseY + ny, baseX - nx, baseY - ny, color);
+  }
+
+  function drawSelectionArrowHead(builder: GlMeshBuilder, m: GraphCameraMapping, tipX: number, tipY: number, angle: number, arrowSize: number, color: [number,number,number,number]) {
+    // scale like SEL_TIP_SCALE = 1.75 about centroid
+    const tip = mapRenderPointToCss(m, tipX, tipY);
+    const len = arrowSize * m.scale;
+    const hw = len * (ARROW_HW / ARROW_LEN);
+    const baseX = tip.x - Math.cos(angle) * len;
+    const baseY = tip.y - Math.sin(angle) * len;
+    const nx = -Math.sin(angle) * hw;
+    const ny = Math.cos(angle) * hw;
+    const p1 = {x: tip.x, y: tip.y};
+    const p2 = {x: baseX + nx, y: baseY + ny};
+    const p3 = {x: baseX - nx, y: baseY - ny};
+    const cx = (p1.x + p2.x + p3.x) / 3;
+    const cy = (p1.y + p2.y + p3.y) / 3;
+    const s = SEL_TIP_SCALE;
+    builder.pushTri(cx + (p1.x-cx)*s, cy + (p1.y-cy)*s, cx + (p2.x-cx)*s, cy + (p2.y-cy)*s, cx + (p3.x-cx)*s, cy + (p3.y-cy)*s, color);
+  }
+
+  function drawNodeShape(builder: GlMeshBuilder, _m: GraphCameraMapping, shape: string, cx: number, cy: number, w: number, h: number, fill: [number,number,number,number], stroke: [number,number,number,number] | null, strokeW: number, strokeStyle: string, selected: boolean) {
+    const hw = w/2, hh = h/2;
+    const pushFillStroke = (drawFill: () => void, drawStroke: () => void) => {
+      if (selected) {
+        // selection ring behind shape
+        const ringColor = parseCssColorToRgba('rgba(34,211,238,0.95)', '#22d3ee');
+        const rs = SEL_RING_SCALE;
+        // draw ring scaled
+        const drawRing = () => {
+          if (shape === 'circle' || shape === 'ellipse') {
+            builder.pushEllipse(cx,cy,hw*rs,hh*rs, ringColor, 32);
+          } else if (shape === 'square' || shape === 'rect') {
+            builder.pushRect(cx,cy,w*rs,h*rs, ringColor);
+          } else {
+            // polygon ring
+            const pts = nodeShapePoints(shape, cx, cy, w*rs, h*rs);
+            builder.pushPolygon(pts, ringColor);
+          }
+        };
+        drawRing();
+      }
+      drawFill();
+      if (stroke && strokeW > 0 && strokeStyle !== 'none') drawStroke();
+    };
+
+    if (shape === 'square' || shape === 'rect') {
+      pushFillStroke(
+        () => builder.pushRect(cx,cy,w,h,fill),
+        () => { if (stroke) builder.pushRectStroke(cx,cy,w,h,strokeW,stroke); }
+      );
+    } else if (shape === 'diamond' || shape === 'triangleUp' || shape === 'triangleDown' || shape === 'hexagon') {
+      const pts = nodeShapePoints(shape, cx, cy, w, h);
+      pushFillStroke(
+        () => builder.pushPolygon(pts, fill),
+        () => { if (stroke) { if (strokeStyle && strokeStyle !== 'solid') builder.pushDashedPolyline([...pts, pts[0]], strokeW, stroke, (edgeDashPatternFor(strokeStyle, strokeW) || [4,2]).map(v=>Math.max(0.5,v*strokeW))); else builder.pushPolygonStroke(pts, strokeW, stroke); } }
+      );
+    } else {
+      // circle/ellipse
+      pushFillStroke(
+        () => builder.pushEllipse(cx,cy,hw,hh,fill,32),
+        () => { if (stroke) { if (strokeStyle && strokeStyle !== 'solid') { // approximate dashed ellipse by polyline
+            const pts: Array<{x:number;y:number}> = [];
+            for (let i=0;i<=48;i++){ const a=i/48*Math.PI*2; pts.push({x:cx+Math.cos(a)*hw,y:cy+Math.sin(a)*hh}); }
+            builder.pushDashedPolyline(pts, strokeW, stroke, (edgeDashPatternFor(strokeStyle, strokeW) || [4,2]).map(v=>Math.max(0.5,v*strokeW)));
+          } else builder.pushEllipseStroke(cx,cy,hw,hh,strokeW,stroke,48); } }
+      );
+    }
+  }
+
+  function nodeShapePoints(shape: string, cx:number, cy:number, w:number, h:number): Array<{x:number;y:number}> {
+    const hw=w/2, hh=h/2;
+    if (shape === 'diamond') return [{x:cx, y:cy-hh}, {x:cx+hw, y:cy}, {x:cx, y:cy+hh}, {x:cx-hw, y:cy}];
+    if (shape === 'triangleUp') return [{x:cx, y:cy-hh}, {x:cx+hw, y:cy+hh}, {x:cx-hw, y:cy+hh}];
+    if (shape === 'triangleDown') return [{x:cx, y:cy+hh}, {x:cx+hw, y:cy-hh}, {x:cx-hw, y:cy-hh}];
+    if (shape === 'hexagon') {
+      const q = w/4;
+      return [
+        {x:cx-hw+q, y:cy-hh}, {x:cx+hw-q, y:cy-hh}, {x:cx+hw, y:cy},
+        {x:cx+hw-q, y:cy+hh}, {x:cx-hw+q, y:cy+hh}, {x:cx-hw, y:cy}
+      ];
+    }
+    // fallback rect
+    return [{x:cx-hw,y:cy-hh},{x:cx+hw,y:cy-hh},{x:cx+hw,y:cy+hh},{x:cx-hw,y:cy+hh}];
+  }
+
+  function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null) {
+    if (!builder.data.length) return;
+    gl.useProgram(prog.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(builder.data), gl.STREAM_DRAW);
+    const stride = 8 * 4;
+    gl.enableVertexAttribArray(prog.aPos);
+    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(prog.aColor);
+    gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
+    gl.enableVertexAttribArray(prog.aUv);
+    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
+    gl.uniform4f(prog.uClip, m.clipScaleX, m.clipScaleY, m.clipTx, m.clipTy);
+    gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
+    if (useTex && tex) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(prog.uTex, 0);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, builder.data.length / 8);
+  }
+
+  function graphGlDrawText(builder: GlMeshBuilder, tex: TextTex, cxCss: number, cyCss: number, anchor: string, baseline: string, scale: number, alpha = 1) {
+    const w = tex.w * scale;
+    const h = tex.h * scale;
+    const pad = tex.pad * scale;
+    let x = cxCss - w/2;
+    if (anchor === 'middle') x = cxCss - w/2;
+    else if (anchor === 'start' || anchor === 'left') x = cxCss - pad;
+    else if (anchor === 'end' || anchor === 'right') x = cxCss - w + pad;
+    let y = cyCss - h/2;
+    if (baseline === 'middle') y = cyCss - h/2;
+    else if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cyCss - h/2 - tex.fontPx * 0.15 * scale;
+    else if (baseline === 'hanging' || baseline === 'top') y = cyCss - h/2 + tex.fontPx * 0.15 * scale;
+    const c: [number,number,number,number] = [1,1,1,alpha];
+    builder.pushVert(x, y, c, 0, 0);
+    builder.pushVert(x+w, y, c, 1, 0);
+    builder.pushVert(x+w, y+h, c, 1, 1);
+    builder.pushVert(x, y, c, 0, 0);
+    builder.pushVert(x+w, y+h, c, 1, 1);
+    builder.pushVert(x, y+h, c, 0, 1);
+  }
+
+  function ensureGraphGlReady(): boolean {
+    if (!graphGl.ready || !graphGl.gl || !graphGl.prog || !graphGl.vbo || graphGl.contextLost) {
+      return initGraphGl();
+    }
+    return true;
+  }
+
+  function graphGlClear(bg?: [number,number,number,number]) {
+    const gl = graphGl.gl;
+    if (!gl) return;
+    syncGraphGlCanvasSize();
+    gl.viewport(0, 0, graphGl.canvas!.width, graphGl.canvas!.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied alpha canvas
+    const c = bg || [0,0,0,0];
+    gl.clearColor(c[0], c[1], c[2], c[3]);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  function glRenderAtlasQuads(m: GraphCameraMapping, quads: Array<{tex:WebGLTexture; u0:number;v0:number;u1:number;v1:number; cx:number; cy:number; w:number; h:number; alpha:number}>) {
+    if (!graphGl.gl || !graphGl.prog || !graphGl.vbo || !quads.length) return;
+    const byTex = new Map<WebGLTexture, Array<any>>();
+    for (const q of quads) { let arr = byTex.get(q.tex); if (!arr) { arr=[]; byTex.set(q.tex, arr); } arr.push(q); }
+    for (const [tex, arr] of byTex.entries()) {
+      const b = new GlMeshBuilder();
+      for (const q of arr) {
+        const hw=q.w/2, hh=q.h/2;
+        const x0=q.cx-hw, y0=q.cy-hh, x1=q.cx+hw, y1=q.cy+hh;
+        const a=q.alpha;
+        b.data.push(
+          x0,y0,a,a,a,a,q.u0,q.v0,
+          x1,y0,a,a,a,a,q.u1,q.v0,
+          x1,y1,a,a,a,a,q.u1,q.v1,
+          x0,y0,a,a,a,a,q.u0,q.v0,
+          x1,y1,a,a,a,a,q.u1,q.v1,
+          x0,y1,a,a,a,a,q.u0,q.v1,
+        );
+      }
+      glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
+    }
+  }
+
+  function glRenderTexturedQuads(m: GraphCameraMapping, quads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>) {
+    if (!graphGl.gl || !graphGl.prog || !graphGl.vbo || !quads.length) return;
+    // batch by texture
+    const byTex = new Map<WebGLTexture, Array<any>>();
+    for (const q of quads) {
+      let arr = byTex.get(q.tex.tex);
+      if (!arr) { arr = []; byTex.set(q.tex.tex, arr); }
+      arr.push(q);
+    }
+    for (const [tex, arr] of byTex.entries()) {
+      const b = new GlMeshBuilder();
+      for (const q of arr) graphGlDrawText(b, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
+      glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
+    }
+  }
+
+  function graphGlRender(camera: any = currentCamera()) {
+    if (requestedRenderBackend() !== 'webgl') return;
+    if (!ensureGraphGlReady()) return;
+    const gl = graphGl.gl!, prog = graphGl.prog!, vbo = graphGl.vbo!;
+    try {
+      const bg = parseCssColorToRgba((state.settings && state.settings.canvasBgColor) || '#020617', '#020617');
+      graphGlClear(bg);
+      const m = graphCameraMapping(camera);
+      const shapes = new GlMeshBuilder();
+      // Grid in WebGL mode (SVG grid paths are cleared by updateGridBackground).
+      const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+      if (grid) {
+        const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+        const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+        const rs = (typeof renderScale === 'number' && renderScale) ? renderScale : 1;
+        const toCssX = (x: number) => m.tx + (x / rs) * m.scale;
+        const toCssY = (y: number) => m.ty + (y / rs) * m.scale;
+        const y0 = toCssY(grid.y0), y1 = toCssY(grid.y1);
+        const x0 = toCssX(grid.x0), x1 = toCssX(grid.x1);
+        const lineW = Math.max(0.5, 1);
+        const lineWMajor = Math.max(0.5, 1.25);
+        for (const x of (grid.vMinor || [])) { const cx = toCssX(x); shapes.pushLine(cx, y0, cx, y1, lineW, minor); }
+        for (const y of (grid.hMinor || [])) { const cy = toCssY(y); shapes.pushLine(x0, cy, x1, cy, lineW, minor); }
+        for (const x of (grid.vMajor || [])) { const cx = toCssX(x); shapes.pushLine(cx, y0, cx, y1, lineWMajor, major); }
+        for (const y of (grid.hMajor || [])) { const cy = toCssY(y); shapes.pushLine(x0, cy, x1, cy, lineWMajor, major); }
+      }
+      const textQuads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}> = [];
+      const shapeQuads: Array<{tex:WebGLTexture; u0:number;v0:number;u1:number;v1:number; cx:number; cy:number; w:number; h:number; alpha:number}> = [];
+      const showLabels = shouldShowLabels();
+      const vr = state.settings.visibleRange || {start:-1, end:-1};
+      const rangeActive = vr.start >= 0 || vr.end >= 0;
+      const visIds = rangeActive ? visibleNodeIds() : null;
+      const selectedNodes = selectedNodeIds();
+      const selectedEdges = selectedEdgeIds();
+      const bulk = accentBudgetExceeded(selectedNodes.size, selectedEdges.size);
+
+      // --- Edges ---
+      // Precompute edge paths in the same way as SVG render
+      // We use edgePath() to get geometry. It uses passVisuals caching if set.
+      const edgeData: Array<{e:any; d:any; v:any; selected:boolean}> = [];
+      // Build a local cache for visuals (mirrors render pass)
+      const localVC = newVisualCache();
+      // Temporarily install passVisuals-like cache? edgePath/nodeRadiusC consult passVisuals.
+      // We are called from renderCanvas() which already sets passVisuals and has done the SVG render.
+      // So passVisuals is null here (endRenderPass() clears it). But edgePath also works without it.
+      // We'll just compute directly.
+      for (const e of state.edges) {
+        const a = nodeById(e.from), b = nodeById(e.to);
+        if (!a || !b) continue;
+        if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
+        const d = edgePath(a,b,e, localVC);
+        if (!d || !d.path) continue;
+        const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+        edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });
+      }
+
+      // Draw selection accents first (behind edges)
+      const selEdgeColor = parseCssColorToRgba(SEL_EDGE_COLOR, '#22d3ee');
+      for (const ed of edgeData) {
+        if (!ed.selected) continue;
+        if (bulk) continue;
+        const selW = Math.max(SEL_EDGE_MIN, (ed.v.strokeSize || 2) + SEL_EDGE_HALO) * m.scale;
+        pushEdgePath(shapes, m, ed.d, selW, selEdgeColor, null);
+        // arrow accent
+        if (hasEdgeTip(ed.e, ed.d) && ed.d.tipX != null) {
+          drawSelectionArrowHead(shapes, m, ed.d.tipX, ed.d.tipY, ed.d.arrowAngle, ed.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
+        }
+        if (hasEdgeStartTip(ed.e, ed.d) && ed.d.startTipX != null) {
+          drawSelectionArrowHead(shapes, m, ed.d.startTipX, ed.d.startTipY, ed.d.startArrowAngle, ed.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
+        }
+      }
+
+      // Draw edge lines and arrows
+      for (const ed of edgeData) {
+        const v = ed.v;
+        const strokeSize = (v.strokeSize ?? 2.4);
+        const color = parseCssColorToRgba(ed.selected && bulk ? SEL_EDGE_COLOR : v.color, '#94a3b8');
+        if (v.strokeStyle === 'none') {
+          // no line
+        } else {
+          const dash = edgeDashPatternFor(v.strokeStyle, strokeSize);
+          pushEdgePath(shapes, m, ed.d, cssLineWidth(m, strokeSize), color, dash);
+        }
+        // arrows
+        if (hasEdgeTip(ed.e, ed.d) && ed.d.tipX != null) {
+          drawArrowHead(shapes, m, ed.d.tipX, ed.d.tipY, ed.d.arrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
+        }
+        if (hasEdgeStartTip(ed.e, ed.d) && ed.d.startTipX != null) {
+          drawArrowHead(shapes, m, ed.d.startTipX, ed.d.startTipY, ed.d.startArrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
+        }
+      }
+
+      // Draw edge labels/weights
+      if (showLabels) {
+        for (const ed of edgeData) {
+          const texts = edgeLabelWeightText(ed.e, showLabels);
+          if (!texts.labelText && !texts.weightText) continue;
+          const a = nodeById(ed.e.from), b = nodeById(ed.e.to);
+          if (!a || !b) continue;
+          if (!edgeLabelVisible(a, b, edgeLabelViewport().bounds)) continue;
+          const lp = mapRenderPointToCss(m, ed.d.labelX, ed.d.labelY);
+          const v = ed.v;
+          const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
+          const fontFamily = v.labelFont || 'Inter, sans-serif';
+          const labelColor = v.labelColor || '#dbeafe';
+          const outlineConf = labelOutlineConf();
+          const outlineW = labelOutlineThickness(outlineConf, v.labelSize || 12) * m.scale;
+          const hasBoth = Boolean(texts.labelText && texts.weightText);
+          const labelOffsetY = hasBoth ? -((v.labelSize || 12) * 0.75 + 2) * m.scale : 0;
+
+          if (texts.labelText) {
+            if (outlineConf.mode === 'plate') {
+              // plate behind
+              const key = `t:${texts.labelText}|${fontSizeCss}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+              const tex = graphGl.textCache?.make(key, texts.labelText, fontSizeCss, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              if (tex) {
+                // plate rect
+                const platePad = Math.max(2 * m.scale, outlineW * 0.8);
+                const plateW = tex.textW * (fontSizeCss / tex.fontPx) + platePad * 2;
+                const plateH = fontSizeCss * 1.12 + platePad;
+                shapes.pushRect(lp.x, lp.y + labelOffsetY, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+                // roundness approximated by normal rect
+                textQuads.push({ tex, x: lp.x, y: lp.y + labelOffsetY, anchor: 'middle', baseline: 'middle', scale: fontSizeCss / tex.fontPx, alpha: 1 });
+              }
+            } else {
+              const mode = (outlineConf.mode === 'outline' && outlineW > 0) ? 'outline' : 'none';
+              const key = `t:${texts.labelText}|${fontSizeCss}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineW}`;
+              const tex = graphGl.textCache?.make(key, texts.labelText, fontSizeCss, fontFamily, labelColor, mode, outlineConf.color, outlineW);
+              if (tex) textQuads.push({ tex, x: lp.x, y: lp.y + labelOffsetY, anchor: 'middle', baseline: 'middle', scale: fontSizeCss / tex.fontPx, alpha: 1 });
+            }
+          }
+          if (texts.weightText) {
+            if (outlineConf.mode === 'plate') {
+              const key = `t:${texts.weightText}|${fontSizeCss}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+              const tex = graphGl.textCache?.make(key, texts.weightText, fontSizeCss, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              if (tex) {
+                const platePad = Math.max(2 * m.scale, outlineW * 0.8);
+                const plateW = tex.textW * (fontSizeCss / tex.fontPx) + platePad * 2;
+                const plateH = fontSizeCss * 1.12 + platePad;
+                shapes.pushRect(lp.x, lp.y, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+                textQuads.push({ tex, x: lp.x, y: lp.y, anchor: 'middle', baseline: 'middle', scale: fontSizeCss / tex.fontPx, alpha: 1 });
+              }
+            } else {
+              const mode = (outlineConf.mode === 'outline' && outlineW > 0) ? 'outline' : 'none';
+              const key = `t:${texts.weightText}|${fontSizeCss}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineW}`;
+              const tex = graphGl.textCache?.make(key, texts.weightText, fontSizeCss, fontFamily, labelColor, mode, outlineConf.color, outlineW);
+              if (tex) textQuads.push({ tex, x: lp.x, y: lp.y, anchor: 'middle', baseline: 'middle', scale: fontSizeCss / tex.fontPx, alpha: 1 });
+            }
+          }
+        }
+      }
+
+      // --- Nodes ---
+      for (const n of state.nodes) {
+        if (!isRenderablePoint(n.x, n.y)) continue;
+        if (rangeActive && visIds && !visIds.has(n.id)) continue;
+        const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+        const p = mapWorldToCss(m, n.x, n.y);
+        const w = (v.width || 50) * m.scale;
+        const h = (v.height || 50) * m.scale;
+        const selected = selectedNodes.has(n.id);
+        const shape = v.shape || 'circle';
+        // Atlas-textured quad (analytical rasterization into texture atlas): 1 quad per node.
+        let drewAtlas = false;
+        const atlas = getShapeAtlas();
+        if (atlas && !atlas.disabled) {
+          const fillCss = v.color || '#0ea5e9';
+          const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
+          const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
+          const selRing = selected && !bulk;
+          const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing);
+          if (entry) {
+            shapeQuads.push({ tex: entry.tex, u0: entry.u0, v0: entry.v0, u1: entry.u1, v1: entry.v1, cx: p.x, cy: p.y, w: entry.w * m.scale, h: entry.h * m.scale, alpha: 1 });
+            drewAtlas = true;
+          }
+        }
+        if (!drewAtlas) {
+          // Fallback: tessellated mesh
+          const fill = parseCssColorToRgba(v.color || '#0ea5e9', '#0ea5e9');
+          const strokeColor = v.strokeStyle === 'none' ? null : parseCssColorToRgba(v.strokeColor || '#e2e8f0', '#e2e8f0');
+          const strokeW = (v.strokeSize ?? 2.2) * m.scale;
+          drawNodeShape(shapes, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', selected && !bulk);
+        }
+
+        // Label
+        if (showLabels && n.label) {
+          const fontSizeCss = Math.max(6, (v.labelSize || 13) * m.scale);
+          const fontFamily = v.labelFont || 'Inter, sans-serif';
+          const labelColor = v.labelColor || '#f8fafc';
+          const outlineConf = labelOutlineConf();
+          const outlineW = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale;
+          let anchor = 'middle', baseline = 'middle';
+          let lx = 0, ly = 0;
+          const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * m.scale;
+          if (v.labelPosition === 'top') { ly = -offset; baseline = 'auto'; }
+          else if (v.labelPosition === 'bottom') { ly = offset; baseline = 'hanging'; }
+          else if (v.labelPosition === 'left') { lx = -offset; anchor = 'end'; }
+          else if (v.labelPosition === 'right') { lx = offset; anchor = 'start'; }
+          const tx = p.x + lx;
+          const ty = p.y + ly;
+          if (outlineConf.mode === 'plate') {
+            const key = `t:${n.label}|${fontSizeCss}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+            const tex = graphGl.textCache?.make(key, n.label, fontSizeCss, fontFamily, labelColor, 'none', outlineConf.color, 0);
+            if (tex) {
+              const platePad = Math.max(2 * m.scale, outlineW * 0.8);
+              const plateW = tex.textW * (fontSizeCss / tex.fontPx) + platePad * 2;
+              const plateH = fontSizeCss * 1.12 + platePad;
+              // plate position follows anchor
+              let px = tx - plateW/2, py = ty - plateH/2;
+              if (anchor === 'start') px = tx - platePad;
+              else if (anchor === 'end') px = tx - plateW + platePad;
+              if (baseline === 'auto') py = ty - plateH + fontSizeCss * 0.2;
+              else if (baseline === 'hanging') py = ty - fontSizeCss * 0.2;
+              shapes.pushRect(px + plateW/2, py + plateH/2, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+              textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeCss / tex.fontPx, alpha: 1 });
+            }
+          } else {
+            const mode = (outlineConf.mode === 'outline' && outlineW > 0) ? 'outline' : 'none';
+            const key = `t:${n.label}|${fontSizeCss}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineW}`;
+            const tex = graphGl.textCache?.make(key, n.label, fontSizeCss, fontFamily, labelColor, mode, outlineConf.color, outlineW);
+            if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeCss / tex.fontPx, alpha: 1 });
+          }
+        }
+      }
+
+      // --- Drag line ---
+      if (edgeDraft && typeof edgeDraft.x === 'number') {
+        const from = nodeById(edgeDraft.from);
+        if (from) {
+          const a = mapWorldToCss(m, from.x, from.y);
+          const b = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
+          shapes.pushLine(a.x,a.y,b.x,b.y, Math.max(1.5, 2*m.scale), parseCssColorToRgba('#22d3ee','#22d3ee'));
+          // arrow head
+          const ang = Math.atan2(b.y-a.y, b.x-a.x);
+          const ah = 10 * m.scale;
+          const baseX = b.x - Math.cos(ang)*ah;
+          const baseY = b.y - Math.sin(ang)*ah;
+          const nx = -Math.sin(ang)*ah*0.45;
+          const ny = Math.cos(ang)*ah*0.45;
+          shapes.pushTri(b.x,b.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, parseCssColorToRgba('#22d3ee','#22d3ee'));
+        }
+      }
+
+      // --- Selection draft ---
+      if (selectDraft) {
+        const color = parseCssColorToRgba('rgba(34,211,238,0.85)', '#22d3ee');
+        const fill = parseCssColorToRgba('rgba(34,211,238,0.10)', '#22d3ee');
+        const strokeW = Math.max(1, 1.5 * m.scale);
+        if (selectDraft.tool === 'rect') {
+          const x0 = Math.min(selectDraft.start.x, selectDraft.end.x);
+          const y0 = Math.min(selectDraft.start.y, selectDraft.end.y);
+          const x1 = Math.max(selectDraft.start.x, selectDraft.end.x);
+          const y1 = Math.max(selectDraft.start.y, selectDraft.end.y);
+          const p0 = mapWorldToCss(m, x0, y0), p1 = mapWorldToCss(m, x1, y1);
+          const cx = (p0.x+p1.x)/2, cy = (p0.y+p1.y)/2, w = Math.abs(p1.x-p0.x), h = Math.abs(p1.y-p0.y);
+          shapes.pushRect(cx,cy,w,h,fill);
+          shapes.pushRectStroke(cx,cy,w,h,strokeW,color);
+        } else if (selectDraft.tool === 'line') {
+          const a = mapWorldToCss(m, selectDraft.start.x, selectDraft.start.y);
+          const b = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+          shapes.pushLine(a.x,a.y,b.x,b.y,strokeW,color);
+        } else if (selectDraft.tool === 'brush') {
+          const c = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+          const r = ((state.settings.brushDiameter || 80) / 2) * m.scale;
+          shapes.pushCircle(c.x,c.y,r,fill,32);
+          shapes.pushEllipseStroke(c.x,c.y,r,r,strokeW,color,32);
+        } else if (selectDraft.tool === 'polygon') {
+          const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+          if (pts.length >= 2) {
+            shapes.pushPolyline(pts, strokeW, color, false);
+            if (selectDraft.end && selectDraft.points && selectDraft.points.length) {
+              const last = mapWorldToCss(m, selectDraft.points[selectDraft.points.length-1].x, selectDraft.points[selectDraft.points.length-1].y);
+              const cur = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+              shapes.pushLine(last.x,last.y,cur.x,cur.y,strokeW,color);
+            }
+          }
+        } else {
+          // lasso
+          const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+          if (pts.length >= 3) {
+            shapes.pushPolygon(pts, fill);
+            shapes.pushPolyline(pts, strokeW, color, true);
+          } else if (pts.length === 2) {
+            shapes.pushLine(pts[0].x,pts[0].y,pts[1].x,pts[1].y,strokeW,color);
+          }
+        }
+      }
+
+      // --- Gizmo (draw simplified) ---
+      graphGlDrawGizmo(shapes, textQuads, m);
+
+      // Flush
+      if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
+      glDrawArrays(gl, prog, vbo, shapes, m, false);
+      glRenderAtlasQuads(m, shapeQuads);
+      glRenderTexturedQuads(m, textQuads);
+    } catch (err) {
+      console.warn('WebGL graph render failed', err);
+      handleGraphGlRuntimeError(err);
+    }
+  }
+
+  let graphGlRaf = 0;
+  function scheduleGraphGlRender() {
+    if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
+    if (graphGlRaf) return;
+    graphGlRaf = requestAnimationFrame(() => {
+      graphGlRaf = 0;
+      try { graphGlRender(); } catch (err) { console.warn('graphGlRender failed', err); }
+    });
+  }
+
+  function graphGlDrawGizmo(_shapes: GlMeshBuilder, _textQuads: any[], _m: GraphCameraMapping) {
+    // Gizmo is kept as SVG overlay (interactive, small) even in WebGL mode.
+    // This preserves exact interaction behavior and avoids double-rendering.
+  }
+
+  function handleGraphGlRuntimeError(_err: unknown) {
+    // Fall back to SVG on runtime errors.
+    if (requestedRenderBackend() === 'webgl') {
+      setRenderBackendStatus(I18N.t('render_backend_error'), 'warn');
+      toast(I18N.t('render_backend_error'));
+      applyRenderBackend('svg', { reason: 'runtime-error', silent: true });
+    } else {
+      disposeGraphGl();
+    }
+  }
+
+  let effectiveRenderBackend: RenderBackendName = 'svg';
+
+  function isWebglBackendActive(): boolean {
+    return effectiveRenderBackend === 'webgl';
+  }
+  function getEffectiveRenderBackend(): RenderBackendName {
+    return effectiveRenderBackend;
+  }
+
+  function updateRenderBackendUi() {
+    const sel = document.getElementById('renderBackendSelect') as HTMLSelectElement | null;
+    if (sel) sel.value = requestedRenderBackend();
+    if (effectiveRenderBackend === 'webgl') {
+      setRenderBackendStatus(I18N.t('render_backend_active_webgl'), 'ok');
+    } else if (requestedRenderBackend() === 'webgl') {
+      // status already set by failure path
+    } else {
+      setRenderBackendStatus(I18N.t('render_backend_active_svg'), 'muted');
+    }
+  }
+
+  function applyRenderBackend(requested: RenderBackendName, opts: { reason?: string; silent?: boolean } = {}) {
+    const want = requested === 'webgl' ? 'webgl' : 'svg';
+    if (want === 'webgl') {
+      if (!webglSupported()) {
+        effectiveRenderBackend = 'svg';
+        const msg = I18N.t('render_backend_unavailable');
+        setRenderBackendStatus(msg, 'warn');
+        if (!opts.silent) toast(msg);
+        syncRenderBackendDom();
+        return;
+      }
+      const ok = initGraphGl();
+      if (!ok) {
+        effectiveRenderBackend = 'svg';
+        const msg = I18N.t('render_backend_error');
+        setRenderBackendStatus(msg, 'warn');
+        if (!opts.silent) toast(msg);
+        syncRenderBackendDom();
+        return;
+      }
+      effectiveRenderBackend = 'webgl';
+      if (!opts.silent) toast(I18N.t('render_backend_active_webgl'));
+      setRenderBackendStatus(I18N.t('render_backend_active_webgl'), 'ok');
+      syncRenderBackendDom();
+      // draw graph
+      try { graphGlRender(); } catch (e) { console.warn(e); handleGraphGlRuntimeError(e); }
+      return;
+    }
+    // SVG
+    effectiveRenderBackend = 'svg';
+    syncRenderBackendDom();
+    if (!opts.silent) {
+      // only show toast for explicit user switch, not silent fallbacks
+    }
+    if (!opts.silent && opts.reason === 'user') toast(I18N.t('render_backend_active_svg'));
+    setRenderBackendStatus(I18N.t('render_backend_active_svg'), 'muted');
+  }
+
+  function syncRenderBackendDom() {
+    const wrap = document.getElementById('canvasWrap');
+    if (wrap) {
+      wrap.classList.toggle('webgl-active', effectiveRenderBackend === 'webgl');
+      wrap.classList.toggle('svg-active', effectiveRenderBackend !== 'webgl');
+    }
+    const canvas = getGraphGlCanvas();
+    if (canvas) {
+      if (effectiveRenderBackend !== 'webgl') {
+        // hide and clear
+        const gl = graphGl.gl;
+        if (gl) {
+          try { syncGraphGlCanvasSize(); gl.viewport(0,0,canvas.width,canvas.height); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); } catch {}
+        }
+      }
+    }
+    // Matrix/edge list follow the same backend selection.
+    syncMatrixEdgeListBackendDom();
+    updateRenderBackendUi();
+  }
+
+  function syncMatrixEdgeListBackendDom() {
+    const hostM = document.getElementById('matrixHost');
+    const hostE = document.getElementById('edgeListHost');
+    for (const host of [hostM, hostE]) {
+      if (!host) continue;
+      host.classList.toggle('canvas-renderer-active', effectiveRenderBackend === 'webgl');
+    }
+  }
+
+  function onRenderBackendSettingChanged(value: string) {
+    const next: RenderBackendName = value === 'webgl' ? 'webgl' : 'svg';
+    state.settings.renderBackend = next;
+    pushHistory('render backend');
+    saveSoon();
+    applyRenderBackend(next, { reason: 'user', silent: false });
+    queueRender(true, true);
+    renderMatrixAndList();
+  }
+
+  function initRenderBackendFromSettings() {
+    const requested = requestedRenderBackend();
+    applyRenderBackend(requested, { reason: 'init', silent: true });
+  }
+
+  let graphGlResizeBound = false;
+  function setupGraphGlResizeWatcher() {
+    if (graphGlResizeBound) return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    graphGlResizeBound = true;
+    let raf = 0;
+    const handler = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
+        try { syncGraphGlCanvasSize(); graphGlRender(); } catch (err) { console.warn('graph GL resize render failed', err); }
+      });
+    };
+    window.addEventListener('resize', handler);
+    // Observe container size changes too (split panes)
+    try {
+      if (typeof ResizeObserver !== 'undefined') {
+        const wrap = document.getElementById('canvasWrap');
+        if (wrap) new ResizeObserver(handler).observe(wrap);
+      }
+    } catch {}
+  }
+
+  // === Matrix canvas renderer =========================================
+  type MatrixCellHit =
+    | { kind: 'cell'; from: string; to: string; row: number; col: number }
+    | { kind: 'label'; id: string; rowHeader: boolean; index: number }
+    | { kind: 'move'; id: string; rowHeader: boolean; dir: -1 | 1; index: number }
+    | { kind: 'corner' }
+    | null;
+
+  type MatrixCanvasState = {
+    canvas: HTMLCanvasElement | null;
+    ctx: CanvasRenderingContext2D | null;
+    overlay: HTMLInputElement | null;
+    proxy: HTMLDivElement | null; // focusable a11y proxy
+    live: HTMLDivElement | null;
+    dpr: number;
+    layout: null | {
+      nodes: any[]; n: number;
+      cellW: number; cellH: number; headerW: number; headerH: number;
+      totalW: number; totalH: number;
+      // precomputed
+      rowLabels: string[]; colLabels: string[]; ids: string[];
+      values: any[][]; edgeIds: any[][]; selectedNodes: boolean[]; selectedEdges: Set<string>;
+      orderPos: Map<string, number>; allSortedLen: number;
+    };
+    active: { row: number; col: number; mode: 'cell' | 'rowLabel' | 'colLabel' } | null;
+    editing: { kind: 'cell' | 'label'; row: number; col: number; id?: string; rowHeader?: boolean } | null;
+  };
+
+  const matrixCanvas: MatrixCanvasState = {
+    canvas: null, ctx: null, overlay: null, proxy: null, live: null, dpr: 1,
+    layout: null, active: null, editing: null,
+  };
+
+  function ensureMatrixCanvasHost() {
+    const host = document.getElementById('matrixHost');
+    if (!host) return null;
+    if (host.dataset.canvasRenderer === '1' && matrixCanvas.canvas && matrixCanvas.canvas.isConnected) return host;
+    host.innerHTML = '';
+    host.dataset.canvasRenderer = '1';
+    const wrap = document.createElement('div');
+    wrap.className = 'canvas-table-wrap';
+    wrap.style.position = 'relative';
+    wrap.style.minWidth = '100%';
+    wrap.style.minHeight = '100%';
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'matrix-canvas';
+    canvas.style.display = 'block';
+    canvas.tabIndex = 0;
+    canvas.setAttribute('role', 'grid');
+    canvas.setAttribute('aria-label', I18N.t('adjacency_matrix') || 'Adjacency matrix');
+
+    const overlay = document.createElement('input');
+    overlay.className = 'matrix-canvas-editor';
+    overlay.type = 'text';
+    overlay.style.position = 'absolute';
+    overlay.style.display = 'none';
+    overlay.style.zIndex = '5';
+    overlay.style.boxSizing = 'border-box';
+    overlay.style.border = '2px solid #22d3ee';
+    overlay.style.background = '#0f172a';
+    overlay.style.color = '#e2e8f0';
+    overlay.style.padding = '2px 4px';
+    overlay.style.font = '12px Inter, sans-serif';
+    overlay.style.borderRadius = '4px';
+
+    const live = document.createElement('div');
+    live.className = 'visually-hidden';
+    live.setAttribute('aria-live', 'polite');
+    live.setAttribute('aria-atomic', 'true');
+
+    wrap.appendChild(canvas);
+    wrap.appendChild(overlay);
+    wrap.appendChild(live);
+    host.appendChild(wrap);
+
+    matrixCanvas.canvas = canvas;
+    matrixCanvas.ctx = canvas.getContext('2d');
+    matrixCanvas.overlay = overlay;
+    matrixCanvas.proxy = null;
+    matrixCanvas.live = live;
+    matrixCanvas.layout = null;
+    matrixCanvas.dpr = graphCanvasDpr();
+
+    bindMatrixCanvasEvents(wrap, canvas, overlay);
+    return host;
+  }
+
+  function teardownMatrixCanvasHost() {
+    const host = document.getElementById('matrixHost');
+    if (host && host.dataset.canvasRenderer === '1') {
+      host.innerHTML = '';
+      delete host.dataset.canvasRenderer;
+    }
+    matrixCanvas.canvas = null; matrixCanvas.ctx = null; matrixCanvas.overlay = null;
+    matrixCanvas.proxy = null; matrixCanvas.live = null; matrixCanvas.layout = null; matrixCanvas.editing = null;
+  }
+
+  function matrixCellSize() { return { cellW: 64, cellH: 34, headerW: 140, headerH: 58 }; }
+
+  function renderMatrixCanvas() {
+    const host = document.getElementById('matrixHost');
+    if (!host) return;
+    // Rebuild message cases as DOM (small)
+    const visNodes = matrixNodes();
+    const n = visNodes.length, total = state.nodes.length, limit = state.settings.matrixLimit;
+    const note = $('#matrixNote');
+    const vr = state.settings.visibleRange || {start:-1, end:-1};
+    const rangeActive = vr.start >= 0 || vr.end >= 0;
+
+    // Canvas redraw does not destroy the overlay editor.
+
+    if (total === 0) {
+      teardownMatrixCanvasHost();
+      host.innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_yet') + '</div>';
+      if (note) note.textContent = '';
+      return;
+    }
+    if (n === 0) {
+      teardownMatrixCanvasHost();
+      host.innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_range') + '</div>';
+      if (note) note.textContent = `0 / ${total}`;
+      return;
+    }
+    if (n > limit) {
+      teardownMatrixCanvasHost();
+      host.innerHTML = '<div class="tiny muted">' + esc(I18N.t('matrix_hidden_limit', {total, limit, cap: MATRIX_MAX_NODES})) + '</div>';
+      if (note) note.textContent = I18N.t('matrix_note_hidden', {n, total});
+      return;
+    }
+
+    const wrapHost = ensureMatrixCanvasHost();
+    if (!wrapHost || !matrixCanvas.canvas || !matrixCanvas.ctx) return;
+
+    const { cellW, cellH, headerW, headerH } = matrixCellSize();
+    const {values, edgeIds} = adjacencyMatrixData(visNodes);
+    const edgeSel = selectedEdgeIds();
+    const allSorted = sortedNodesByOrder();
+    const orderPos = new Map(allSorted.map((node:any,i:number)=>[node.id,i]));
+    const layout = {
+      nodes: visNodes,
+      n,
+      cellW, cellH, headerW, headerH,
+      totalW: headerW + n * cellW,
+      totalH: headerH + n * cellH,
+      rowLabels: visNodes.map((nd:any) => nd.label || nd.id),
+      colLabels: visNodes.map((nd:any) => nd.label || nd.id),
+      ids: visNodes.map((nd:any) => nd.id),
+      values,
+      edgeIds,
+      selectedNodes: visNodes.map((nd:any) => isNodeSelected(nd.id)),
+      selectedEdges: edgeSel,
+      orderPos,
+      allSortedLen: allSorted.length,
+    };
+    matrixCanvas.layout = layout;
+    matrixCanvas.dpr = graphCanvasDpr();
+
+    const canvas = matrixCanvas.canvas;
+    const dpr = matrixCanvas.dpr;
+    const w = Math.max(1, Math.floor(layout.totalW * dpr));
+    const h = Math.max(1, Math.floor(layout.totalH * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    canvas.style.width = layout.totalW + 'px';
+    canvas.style.height = layout.totalH + 'px';
+
+    const ctx = matrixCanvas.ctx;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, layout.totalW, layout.totalH);
+
+    // background
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(0, 0, layout.totalW, layout.totalH);
+
+    // header backgrounds
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(0, 0, layout.totalW, headerH);
+    ctx.fillRect(0, 0, headerW, layout.totalH);
+
+    // grid lines
+    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= n; i++) {
+      const x = headerW + i * cellW + 0.5;
+      ctx.moveTo(x, 0); ctx.lineTo(x, layout.totalH);
+    }
+    for (let i = 0; i <= n; i++) {
+      const y = headerH + i * cellH + 0.5;
+      ctx.moveTo(0, y); ctx.lineTo(layout.totalW, y);
+    }
+    ctx.stroke();
+
+    // corner
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0,0,headerW,headerH);
+    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+    ctx.strokeRect(0.5,0.5,headerW-1,headerH-1);
+
+    // selected row/col highlighting
+    for (let i=0;i<n;i++) {
+      if (layout.selectedNodes[i]) {
+        ctx.fillStyle = 'rgba(34,211,238,0.10)';
+        ctx.fillRect(headerW + i*cellW, 0, cellW, headerH); // col header
+        ctx.fillRect(0, headerH + i*cellH, headerW, cellH); // row header
+      }
+    }
+
+    // headers text + move controls
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#dbe4f0';
+    for (let i=0;i<n;i++) {
+      const id = layout.ids[i];
+      const label = layout.rowLabels[i] || id;
+      const pos = layout.orderPos.get(id) ?? i;
+      // Column header
+      const cx = headerW + i*cellW;
+      drawMatrixHeader(ctx, label, cx, 0, cellW, headerH, false, pos, layout.allSortedLen);
+      // Row header
+      const ry = headerH + i*cellH;
+      drawMatrixHeader(ctx, label, 0, ry, headerW, cellH, true, pos, layout.allSortedLen);
+    }
+
+    // Cells
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i=0;i<n;i++) {
+      const rowVals = values[i] || [];
+      const rowIds = edgeIds[i] || [];
+      for (let j=0;j<n;j++) {
+        const cell = rowVals[j] || [];
+        const ids = rowIds[j] || [];
+        const selected = ids.length > 0 && ids.some((eid:string) => edgeSel.has(eid));
+        const x = headerW + j*cellW;
+        const y = headerH + i*cellH;
+        if (selected) {
+          ctx.fillStyle = 'rgba(34,211,238,0.18)';
+          ctx.fillRect(x+1, y+1, cellW-2, cellH-2);
+        }
+        if (cell.length > 0) {
+          ctx.fillStyle = selected ? '#67e8f9' : '#e2e8f0';
+          const text = String(cell.join(';'));
+          ctx.fillText(text.length > 9 ? text.slice(0,8) + '…' : text, x + cellW/2, y + cellH/2);
+        } else {
+          // empty cell: faint 0-like indicator? current table uses placeholder via CSS, no text.
+        }
+      }
+    }
+
+    // Active cell highlight
+    if (matrixCanvas.active) {
+      const a = matrixCanvas.active;
+      if (a.mode === 'cell') {
+        const x = headerW + a.col*cellW;
+        const y = headerH + a.row*cellH;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x+1, y+1, cellW-2, cellH-2);
+      } else if (a.mode === 'rowLabel') {
+        const y = headerH + a.row*cellH;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, y+1, headerW-2, cellH-2);
+      } else if (a.mode === 'colLabel') {
+        const x = headerW + a.col*cellW;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x+1, 1, cellW-2, headerH-2);
+      }
+    }
+
+    ctx.restore();
+
+    if (note) {
+      note.textContent = rangeActive
+        ? I18N.t('matrix_note_range', {n, start: vr.start >= 0 ? vr.start : 0, end: vr.end >= 0 ? vr.end : I18N.t('matrix_note_end'), total})
+        : n === total ? `${n}×${n}` : I18N.t('matrix_note_view', {n, total});
+    }
+  }
+
+  function drawMatrixHeader(ctx: CanvasRenderingContext2D, label: string, x: number, y: number, w: number, h: number, rowHeader: boolean, pos: number, total: number) {
+    ctx.save();
+    ctx.fillStyle = '#dbe4f0';
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = rowHeader ? 'left' : 'center';
+    const textX = rowHeader ? x + 8 : x + w/2;
+    const textY = y + 16;
+    const maxW = rowHeader ? w - 16 : w - 10;
+    let t = String(label);
+    while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0, -1);
+    if (t !== label && t.length > 1) t = t.slice(0,-1) + '…';
+    ctx.fillText(t, textX, textY);
+
+    // Move buttons (small)
+    const btnY = y + h - 16;
+    if (rowHeader) {
+      // up/down
+      drawMiniButton(ctx, x + 12, btnY, 18, 16, '▲', pos === 0);
+      drawMiniButton(ctx, x + 34, btnY, 18, 16, '▼', pos === total - 1);
+    } else {
+      drawMiniButton(ctx, x + w/2 - 20, btnY, 18, 16, '◀', pos === 0);
+      drawMiniButton(ctx, x + w/2 + 2, btnY, 18, 16, '▶', pos === total - 1);
+    }
+    // order badge
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px Inter, sans-serif';
+    ctx.textAlign = rowHeader ? 'left' : 'center';
+    ctx.fillText(String(pos), rowHeader ? x + 58 : x + w/2 + 24, btnY + 8);
+    ctx.restore();
+  }
+
+  function drawMiniButton(ctx: CanvasRenderingContext2D, x:number, y:number, w:number, h:number, label:string, disabled:boolean) {
+    ctx.save();
+    ctx.fillStyle = disabled ? '#1e293b' : '#334155';
+    ctx.strokeStyle = disabled ? '#334155' : '#475569';
+    ctx.lineWidth = 1;
+    roundRectPath(ctx, x, y, w, h, 3);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = disabled ? '#64748b' : '#e2e8f0';
+    ctx.font = '9px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + w/2, y + h/2 + 0.5);
+    ctx.restore();
+  }
+
+  function roundRectPath(ctx: CanvasRenderingContext2D, x:number,y:number,w:number,h:number,r:number) {
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr,y);
+    ctx.arcTo(x+w,y,x+w,y+h,rr);
+    ctx.arcTo(x+w,y+h,x,y+h,rr);
+    ctx.arcTo(x,y+h,x,y,rr);
+    ctx.arcTo(x,y,x+w,y,rr);
+    ctx.closePath();
+  }
+
+  function matrixHitTest(localX: number, localY: number): MatrixCellHit {
+    const l = matrixCanvas.layout;
+    if (!l) return null;
+    const { headerW, headerH, cellW, cellH, n } = l;
+    if (localX < 0 || localY < 0 || localX > l.totalW || localY > l.totalH) return null;
+    if (localX < headerW && localY < headerH) return { kind: 'corner' };
+
+    // Column header
+    if (localY < headerH && localX >= headerW) {
+      const col = Math.floor((localX - headerW) / cellW);
+      if (col < 0 || col >= n) return null;
+      const id = l.ids[col];
+      // move buttons
+      const cx = headerW + col * cellW;
+      const btnY = headerH - 16;
+      if (localY >= btnY && localY <= btnY + 16) {
+        const leftBtnX = cx + cellW/2 - 20;
+        const rightBtnX = cx + cellW/2 + 2;
+        if (localX >= leftBtnX && localX <= leftBtnX + 18) return { kind: 'move', id, rowHeader: false, dir: -1, index: col };
+        if (localX >= rightBtnX && localX <= rightBtnX + 18) return { kind: 'move', id, rowHeader: false, dir: 1, index: col };
+      }
+      return { kind: 'label', id, rowHeader: false, index: col };
+    }
+
+    // Row header
+    if (localX < headerW && localY >= headerH) {
+      const row = Math.floor((localY - headerH) / cellH);
+      if (row < 0 || row >= n) return null;
+      const id = l.ids[row];
+      const ry = headerH + row * cellH;
+      const btnY = ry + cellH - 16;
+      if (localY >= btnY && localY <= btnY + 16) {
+        if (localX >= 12 && localX <= 30) return { kind: 'move', id, rowHeader: true, dir: -1, index: row };
+        if (localX >= 34 && localX <= 52) return { kind: 'move', id, rowHeader: true, dir: 1, index: row };
+      }
+      return { kind: 'label', id, rowHeader: true, index: row };
+    }
+
+    // Cell
+    if (localX >= headerW && localY >= headerH) {
+      const col = Math.floor((localX - headerW) / cellW);
+      const row = Math.floor((localY - headerH) / cellH);
+      if (row < 0 || row >= n || col < 0 || col >= n) return null;
+      return { kind: 'cell', row, col, from: l.ids[row], to: l.ids[col] };
+    }
+    return null;
+  }
+
+  function matrixLocalPoint(ev: PointerEvent | MouseEvent, canvas: HTMLCanvasElement) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+
+  function hideMatrixCanvasEditor(commit = false) {
+    const ed = matrixCanvas.overlay;
+    if (!ed) return;
+    if (ed.style.display === 'none') { matrixCanvas.editing = null; return; }
+    if (commit) commitMatrixCanvasEditor();
+    ed.style.display = 'none';
+    ed.value = '';
+    matrixCanvas.editing = null;
+  }
+
+  function showMatrixCellEditor(row: number, col: number) {
+    const l = matrixCanvas.layout; const ed = matrixCanvas.overlay; const canvas = matrixCanvas.canvas;
+    if (!l || !ed || !canvas) return;
+    const from = l.ids[row], to = l.ids[col];
+    const value = currentMatrixCellText(from, to);
+    const x = l.headerW + col * l.cellW;
+    const y = l.headerH + row * l.cellH;
+    ed.style.left = x + 'px';
+    ed.style.top = y + 'px';
+    ed.style.width = l.cellW + 'px';
+    ed.style.height = l.cellH + 'px';
+    ed.value = value;
+    ed.style.display = 'block';
+    matrixCanvas.editing = { kind: 'cell', row, col };
+    matrixCanvas.active = { row, col, mode: 'cell' };
+    ed.focus({ preventScroll: true } as any);
+    try { ed.select(); } catch {}
+  }
+
+  function showMatrixLabelEditor(index: number, rowHeader: boolean) {
+    const l = matrixCanvas.layout; const ed = matrixCanvas.overlay; const canvas = matrixCanvas.canvas;
+    if (!l || !ed || !canvas) return;
+    const id = l.ids[index];
+    const node = nodeById(id);
+    const value = node ? (node.label || node.id) : id;
+    let x = 0, y = 0, w = 0, h = 0;
+    if (rowHeader) {
+      x = 0; y = l.headerH + index * l.cellH; w = l.headerW; h = l.cellH;
+    } else {
+      x = l.headerW + index * l.cellW; y = 0; w = l.cellW; h = l.headerH - 20;
+    }
+    ed.style.left = x + 'px';
+    ed.style.top = y + 'px';
+    ed.style.width = w + 'px';
+    ed.style.height = Math.max(24, h) + 'px';
+    ed.value = value;
+    ed.style.display = 'block';
+    matrixCanvas.editing = { kind: 'label', row: rowHeader ? index : -1, col: rowHeader ? -1 : index, id, rowHeader };
+    matrixCanvas.active = rowHeader ? { row: index, col: -1, mode: 'rowLabel' } : { row: -1, col: index, mode: 'colLabel' };
+    ed.focus({ preventScroll: true } as any);
+    try { ed.select(); } catch {}
+  }
+
+  function commitMatrixCanvasEditor() {
+    const l = matrixCanvas.layout; const ed = matrixCanvas.overlay; const e = matrixCanvas.editing;
+    if (!l || !ed || !e) return;
+    if (e.kind === 'cell') {
+      const from = l.ids[e.row]; const to = l.ids[e.col];
+      if (from && to) setMatrixCell(from, to, ed.value, true);
+    } else if (e.kind === 'label' && e.id) {
+      setNodeLabelFromMatrix(e.id, ed.value);
+    }
+  }
+
+  function captureMatrixCanvasEdit() {
+    // Commit active edit before rerender if it's a live DOM input.
+    const ed = matrixCanvas.overlay;
+    if (ed && ed.style.display !== 'none' && matrixCanvas.editing) {
+      // Store into session-like state so we can restore
+      (matrixCanvas as any)._pendingRestore = {
+        editing: { ...matrixCanvas.editing },
+        value: ed.value,
+        selectionStart: (ed as any).selectionStart ?? ed.value.length,
+        selectionEnd: (ed as any).selectionEnd ?? ed.value.length,
+      };
+      // Do not commit here automatically; we commit on blur/enter.
+      // But rerender will hide it, so we need to keep focus state.
+    } else {
+      (matrixCanvas as any)._pendingRestore = null;
+    }
+  }
+
+  function restoreMatrixCanvasEdit() {
+    const pending = (matrixCanvas as any)._pendingRestore;
+    (matrixCanvas as any)._pendingRestore = null;
+    if (!pending || !matrixCanvas.layout) return;
+    const e = pending.editing;
+    // Only restore if target still exists
+    if (e.kind === 'cell') {
+      if (e.row >= 0 && e.row < matrixCanvas.layout.n && e.col >= 0 && e.col < matrixCanvas.layout.n) {
+        showMatrixCellEditor(e.row, e.col);
+        if (matrixCanvas.overlay) {
+          matrixCanvas.overlay.value = pending.value;
+          try { matrixCanvas.overlay.setSelectionRange(pending.selectionStart, pending.selectionEnd); } catch {}
+        }
+      }
+    } else if (e.kind === 'label' && e.id) {
+      const idx = matrixCanvas.layout.ids.indexOf(e.id);
+      if (idx >= 0) {
+        showMatrixLabelEditor(idx, Boolean(e.rowHeader));
+        if (matrixCanvas.overlay) {
+          matrixCanvas.overlay.value = pending.value;
+          try { matrixCanvas.overlay.setSelectionRange(pending.selectionStart, pending.selectionEnd); } catch {}
+        }
+      }
+    }
+  }
+
+  function bindMatrixCanvasEvents(_wrap: HTMLElement, canvas: HTMLCanvasElement, overlay: HTMLInputElement) {
+
+    canvas.addEventListener('pointerdown', (ev: PointerEvent) => {
+      const pt = matrixLocalPoint(ev, canvas);
+      const hit = matrixHitTest(pt.x, pt.y);
+      if (!hit) return;
+      if (hit.kind === 'move') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(true);
+        if (typeof moveNode === 'function') moveNode(hit.id, hit.dir);
+        return;
+      }
+      if (hit.kind === 'corner') return;
+      if (hit.kind === 'cell') {
+        ev.preventDefault();
+        const same = matrixCanvas.active && matrixCanvas.active.mode === 'cell' && matrixCanvas.active.row === hit.row && matrixCanvas.active.col === hit.col;
+        // commit previous edit if different
+        if (!same) hideMatrixCanvasEditor(true);
+        selectMatrixCell(hit.from, hit.to, ev.shiftKey);
+        matrixCanvas.active = { row: hit.row, col: hit.col, mode: 'cell' };
+        if (same && matrixCanvas.editing && matrixCanvas.editing.kind === 'cell') {
+          // already editing
+        } else if (same) {
+          // second click on same selected cell opens editor
+          showMatrixCellEditor(hit.row, hit.col);
+        } else {
+          // first click selects only
+          hideMatrixCanvasEditor(false);
+        }
+        renderMatrixCanvas();
+        return;
+      }
+      if (hit.kind === 'label') {
+        ev.preventDefault();
+        const same = matrixCanvas.active && ((hit.rowHeader && matrixCanvas.active.mode === 'rowLabel' && matrixCanvas.active.row === hit.index) || (!hit.rowHeader && matrixCanvas.active.mode === 'colLabel' && matrixCanvas.active.col === hit.index));
+        if (!same) hideMatrixCanvasEditor(true);
+        selectMatrixNode(hit.id, ev.shiftKey);
+        matrixCanvas.active = hit.rowHeader ? { row: hit.index, col: -1, mode: 'rowLabel' } : { row: -1, col: hit.index, mode: 'colLabel' };
+        if (same) {
+          showMatrixLabelEditor(hit.index, hit.rowHeader);
+        } else {
+          hideMatrixCanvasEditor(false);
+        }
+        renderMatrixCanvas();
+        return;
+      }
+    });
+
+    canvas.addEventListener('dblclick', (ev: MouseEvent) => {
+      const pt = matrixLocalPoint(ev, canvas);
+      const hit = matrixHitTest(pt.x, pt.y);
+      if (!hit) return;
+      if (hit.kind === 'cell') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(true);
+        matrixCanvas.active = { row: hit.row, col: hit.col, mode: 'cell' };
+        showMatrixCellEditor(hit.row, hit.col);
+        renderMatrixCanvas();
+      } else if (hit.kind === 'label') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(true);
+        matrixCanvas.active = hit.rowHeader ? { row: hit.index, col: -1, mode: 'rowLabel' } : { row: -1, col: hit.index, mode: 'colLabel' };
+        showMatrixLabelEditor(hit.index, hit.rowHeader);
+        renderMatrixCanvas();
+      }
+    });
+
+    canvas.addEventListener('keydown', (ev: KeyboardEvent) => {
+      const l = matrixCanvas.layout;
+      if (!l) return;
+      if (!matrixCanvas.active) {
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown' || ev.key === 'Enter') {
+          matrixCanvas.active = { row: 0, col: 0, mode: 'cell' };
+          renderMatrixCanvas();
+          ev.preventDefault();
+        }
+        return;
+      }
+      const a = matrixCanvas.active;
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (a.mode === 'cell' && a.row >= 0 && a.col >= 0) showMatrixCellEditor(a.row, a.col);
+        else if (a.mode === 'rowLabel' && a.row >= 0) showMatrixLabelEditor(a.row, true);
+        else if (a.mode === 'colLabel' && a.col >= 0) showMatrixLabelEditor(a.col, false);
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(false);
+        canvas.focus();
+        return;
+      }
+      let dr = 0, dc = 0;
+      if (ev.key === 'ArrowUp') dr = -1;
+      else if (ev.key === 'ArrowDown') dr = 1;
+      else if (ev.key === 'ArrowLeft') dc = -1;
+      else if (ev.key === 'ArrowRight') dc = 1;
+      else return;
+      ev.preventDefault();
+      hideMatrixCanvasEditor(true);
+      if (a.mode === 'cell') {
+        const nr = clamp(a.row + dr, 0, l.n - 1);
+        const nc = clamp(a.col + dc, 0, l.n - 1);
+        matrixCanvas.active = { row: nr, col: nc, mode: 'cell' };
+        selectMatrixCell(l.ids[nr], l.ids[nc], ev.shiftKey);
+      } else if (a.mode === 'rowLabel') {
+        const nr = clamp(a.row + dr, 0, l.n - 1);
+        matrixCanvas.active = { row: nr, col: -1, mode: 'rowLabel' };
+        selectMatrixNode(l.ids[nr], ev.shiftKey);
+      } else if (a.mode === 'colLabel') {
+        const nc = clamp(a.col + dc, 0, l.n - 1);
+        matrixCanvas.active = { row: -1, col: nc, mode: 'colLabel' };
+        selectMatrixNode(l.ids[nc], ev.shiftKey);
+      }
+      renderMatrixCanvas();
+      // keep active cell visible
+      scrollMatrixActiveIntoView();
+    });
+
+    overlay.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(true);
+        canvas.focus({ preventScroll: true } as any);
+        renderMatrixCanvas();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        hideMatrixCanvasEditor(false);
+        canvas.focus({ preventScroll: true } as any);
+        renderMatrixCanvas();
+      } else if (ev.key === 'Tab') {
+        // Commit and move to next cell
+        ev.preventDefault();
+        const l = matrixCanvas.layout; const a = matrixCanvas.active;
+        hideMatrixCanvasEditor(true);
+        if (l && a && a.mode === 'cell') {
+          let nc = a.col + (ev.shiftKey ? -1 : 1);
+          let nr = a.row;
+          if (nc >= l.n) { nc = 0; nr = Math.min(l.n - 1, nr + 1); }
+          if (nc < 0) { nc = l.n - 1; nr = Math.max(0, nr - 1); }
+          matrixCanvas.active = { row: nr, col: nc, mode: 'cell' };
+          selectMatrixCell(l.ids[nr], l.ids[nc], false);
+          renderMatrixCanvas();
+          showMatrixCellEditor(nr, nc);
+        } else {
+          canvas.focus({ preventScroll: true } as any);
+        }
+      }
+    });
+    overlay.addEventListener('blur', () => {
+      // Commit on blur only when focus moved to a real outside target.
+      // (Skip when focus moved to the canvas, or fell to body during internal re-render/focus churn.)
+      if (overlay.style.display !== 'none') {
+        setTimeout(() => {
+          if (overlay.style.display === 'none') return;
+          const ae = document.activeElement as any;
+          if (ae === overlay || ae === canvas) return;
+          if (!ae || ae === document.body || ae === document.documentElement) return;
+          hideMatrixCanvasEditor(true);
+          renderMatrixCanvas();
+        }, 0);
+      }
+    });
+  }
+
+  function scrollMatrixActiveIntoView() {
+    const host = document.getElementById('matrixHost');
+    const l = matrixCanvas.layout; const a = matrixCanvas.active;
+    if (!host || !l || !a) return;
+    let x=0,y=0,w=0,h=0;
+    if (a.mode === 'cell') { x = l.headerW + a.col*l.cellW; y = l.headerH + a.row*l.cellH; w = l.cellW; h = l.cellH; }
+    else if (a.mode === 'rowLabel') { x = 0; y = l.headerH + a.row*l.cellH; w = l.headerW; h = l.cellH; }
+    else if (a.mode === 'colLabel') { x = l.headerW + a.col*l.cellW; y = 0; w = l.cellW; h = l.headerH; }
+    const left = host.scrollLeft, top = host.scrollTop, vw = host.clientWidth, vh = host.clientHeight;
+    if (x < left + l.headerW) host.scrollLeft = Math.max(0, x - l.headerW);
+    if (x + w > left + vw) host.scrollLeft = x + w - vw;
+    if (y < top + l.headerH) host.scrollTop = Math.max(0, y - l.headerH);
+    if (y + h > top + vh) host.scrollTop = y + h - vh;
+  }
+
+  // === Edge list canvas renderer ======================================
+  type EdgeListCanvasState = {
+    canvas: HTMLCanvasElement | null;
+    ctx: CanvasRenderingContext2D | null;
+    overlay: HTMLElement | null; // input or select
+    live: HTMLDivElement | null;
+    layout: null | {
+      rows: any[]; // edges
+      rowH: number; headerH: number; totalW: number; totalH: number;
+      cols: Array<{key:string; label:string; w:number; x:number}>;
+      note: string;
+      moreCount: number;
+    };
+    activeRow: number;
+    activeCol: number;
+    editing: { row: number; col: number } | null;
+  };
+
+  const edgeListCanvas: EdgeListCanvasState = {
+    canvas: null, ctx: null, overlay: null, live: null,
+    layout: null, activeRow: -1, activeCol: -1, editing: null,
+  };
+
+  function edgeListColumns(): Array<{key:string; label:string; w:number}> {
+    return [
+      { key: 'move',   label: '', w: 56 },
+      { key: 'num',    label: '#', w: 40 },
+      { key: 'id',     label: I18N.t('col_id') || 'ID', w: 84 },
+      { key: 'from',   label: I18N.t('col_from') || 'From', w: 120 },
+      { key: 'to',     label: I18N.t('col_to') || 'To', w: 120 },
+      { key: 'weight', label: I18N.t('weight') || 'Weight', w: 84 },
+      { key: 'label',  label: I18N.t('label') || 'Label', w: 120 },
+      { key: 'type',   label: I18N.t('type') || 'Type', w: 100 },
+      { key: 'dir',    label: I18N.t('col_dir') || 'Dir', w: 72 },
+      { key: 'color',  label: I18N.t('color') || 'Color', w: 72 },
+      { key: 'stroke', label: I18N.t('col_stroke') || 'Stroke', w: 110 },
+    ];
+  }
+
+  function ensureEdgeListCanvasHost() {
+    const host = document.getElementById('edgeListHost');
+    if (!host) return null;
+    if (host.dataset.canvasRenderer === '1' && edgeListCanvas.canvas && edgeListCanvas.canvas.isConnected) return host;
+    host.innerHTML = '';
+    host.dataset.canvasRenderer = '1';
+    const wrap = document.createElement('div');
+    wrap.className = 'canvas-table-wrap';
+    wrap.style.position = 'relative';
+    wrap.style.minWidth = '100%';
+    wrap.style.minHeight = '100%';
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'edge-list-canvas';
+    canvas.style.display = 'block';
+    canvas.tabIndex = 0;
+    canvas.setAttribute('role', 'grid');
+    canvas.setAttribute('aria-label', I18N.t('edge_list') || 'Edge list');
+
+    const overlay = document.createElement('input');
+    overlay.className = 'edge-list-canvas-editor';
+    overlay.style.position = 'absolute';
+    overlay.style.display = 'none';
+    overlay.style.zIndex = '5';
+    overlay.style.boxSizing = 'border-box';
+    overlay.style.border = '2px solid #22d3ee';
+    overlay.style.background = '#0f172a';
+    overlay.style.color = '#e2e8f0';
+    overlay.style.padding = '2px 4px';
+    overlay.style.font = '12px Inter, sans-serif';
+    overlay.style.borderRadius = '4px';
+
+    const live = document.createElement('div');
+    live.className = 'visually-hidden';
+    live.setAttribute('aria-live', 'polite');
+
+    wrap.appendChild(canvas);
+    wrap.appendChild(overlay);
+    wrap.appendChild(live);
+    host.appendChild(wrap);
+    edgeListCanvas.canvas = canvas;
+    edgeListCanvas.ctx = canvas.getContext('2d');
+    edgeListCanvas.overlay = overlay;
+    edgeListCanvas.live = live;
+    edgeListCanvas.layout = null;
+    bindEdgeListCanvasEvents(canvas, overlay);
+    return host;
+  }
+
+  function teardownEdgeListCanvasHost() {
+    const host = document.getElementById('edgeListHost');
+    if (host && host.dataset.canvasRenderer === '1') {
+      host.innerHTML = '';
+      delete host.dataset.canvasRenderer;
+    }
+    edgeListCanvas.canvas = null; edgeListCanvas.ctx = null; edgeListCanvas.overlay = null; edgeListCanvas.live = null; edgeListCanvas.layout = null; edgeListCanvas.editing = null;
+  }
+
+  function renderEdgeListCanvas() {
+    const host = document.getElementById('edgeListHost');
+    if (!host) return;
+    const noteEl = $('#edgeListNote');
+    if (!state.edges.length) {
+      teardownEdgeListCanvasHost();
+      host.innerHTML = '<div class="tiny muted">' + I18N.t('no_edges_yet') + '</div>';
+      if (noteEl) noteEl.textContent = '';
+      return;
+    }
+    const vr = state.settings.visibleRange || {start:-1, end:-1};
+    const rangeActive = vr.start >= 0 || vr.end >= 0;
+    const visIds = rangeActive ? visibleNodeIds() : null;
+    const filteredEdges = rangeActive
+      ? state.edges.filter((e:any) => visIds.has(e.from) && visIds.has(e.to))
+      : state.edges;
+    if (!filteredEdges.length) {
+      teardownEdgeListCanvasHost();
+      host.innerHTML = '<div class="tiny muted">' + I18N.t('no_edges_range') + '</div>';
+      if (noteEl) noteEl.textContent = '';
+      return;
+    }
+
+    const wrapHost = ensureEdgeListCanvasHost();
+    if (!wrapHost || !edgeListCanvas.canvas || !edgeListCanvas.ctx) return;
+
+    const renderedEdges = filteredEdges.slice(0, edgeListRenderLimit);
+    const moreCount = Math.max(0, filteredEdges.length - renderedEdges.length);
+    const colsDef = edgeListColumns();
+    let x = 0;
+    const cols = colsDef.map(c => { const col = { ...c, x }; x += c.w; return col; });
+    const totalW = x;
+    const headerH = 30;
+    const rowH = 30;
+    const moreH = moreCount > 0 ? 34 : 0;
+    const totalH = headerH + renderedEdges.length * rowH + moreH;
+
+    edgeListCanvas.layout = {
+      rows: renderedEdges,
+      rowH, headerH, totalW, totalH, cols,
+      note: '',
+      moreCount,
+    };
+
+    const canvas = edgeListCanvas.canvas;
+    const ctx = edgeListCanvas.ctx;
+    const dpr = graphCanvasDpr();
+    const w = Math.max(1, Math.floor(totalW * dpr));
+    const h = Math.max(1, Math.floor(totalH * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    canvas.style.width = totalW + 'px';
+    canvas.style.height = totalH + 'px';
+
+    ctx.save();
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.clearRect(0,0,totalW,totalH);
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(0,0,totalW,totalH);
+
+    // Header
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(0,0,totalW,headerH);
+    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, headerH+0.5); ctx.lineTo(totalW, headerH+0.5);
+    for (const col of cols) { ctx.moveTo(col.x+0.5, 0); ctx.lineTo(col.x+0.5, totalH); }
+    ctx.stroke();
+
+    ctx.fillStyle = '#dbe4f0';
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    for (const col of cols) {
+      ctx.fillText(col.label, col.x + 6, headerH/2);
+    }
+
+    const selectedEdges = selectedEdgeIds();
+    for (let i=0;i<renderedEdges.length;i++) {
+      const e = renderedEdges[i];
+      const y = headerH + i*rowH;
+      const selected = selectedEdges.has(e.id);
+      if (selected) {
+        ctx.fillStyle = 'rgba(34,211,238,0.12)';
+        ctx.fillRect(0,y,totalW,rowH);
+      }
+      // row line
+      ctx.strokeStyle = 'rgba(148,163,184,0.15)';
+      ctx.beginPath();
+      ctx.moveTo(0, y+rowH+0.5); ctx.lineTo(totalW, y+rowH+0.5); ctx.stroke();
+
+      const fromNode = nodeById(e.from);
+      const toNode = nodeById(e.to);
+      const values: Record<string,string> = {
+        move: '',
+        num: String(i+1),
+        id: String(e.id ?? ''),
+        from: String((fromNode && fromNode.label) || e.from || ''),
+        to: String((toNode && toNode.label) || e.to || ''),
+        weight: e.weight == null ? '' : String(e.weight),
+        label: String(e.label ?? ''),
+        type: String(e.type ?? ''),
+        dir: edgeDirection(e),
+        color: String(e.color || edgeVisual(e).color || ''),
+        stroke: String(e.strokeStyle ?? ''),
+      };
+      ctx.fillStyle = selected ? '#a5f3fc' : '#e2e8f0';
+      ctx.font = '12px Inter, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      for (const col of cols) {
+        if (col.key === 'move') {
+          drawMiniButton(ctx, col.x + 4, y + 7, 18, 16, '▲', false);
+          drawMiniButton(ctx, col.x + 26, y + 7, 18, 16, '▼', false);
+          continue;
+        }
+        if (col.key === 'color') {
+          const colorVal = values.color || '#94a3b8';
+          ctx.fillStyle = colorVal;
+          roundRectPath(ctx, col.x + 8, y + 7, 20, 16, 3);
+          ctx.fill();
+          ctx.strokeStyle = '#475569';
+          ctx.stroke();
+          ctx.fillStyle = selected ? '#a5f3fc' : '#e2e8f0';
+          continue;
+        }
+        let text = values[col.key] ?? '';
+        if (col.key === 'dir') text = text === 'mutual' ? '↔' : text === 'undirected' ? '—' : '→';
+        const maxW = col.w - 12;
+        let t = text;
+        while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0,-1);
+        if (t !== text && t.length > 1) t = t.slice(0,-1) + '…';
+        ctx.fillText(t, col.x + 6, y + rowH/2);
+      }
+    }
+
+    // active row/col
+    if (edgeListCanvas.activeRow >= 0 && edgeListCanvas.activeRow < renderedEdges.length) {
+      const row = edgeListCanvas.activeRow;
+      const y = headerH + row*rowH;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, y+1, totalW-2, rowH-2);
+      if (edgeListCanvas.activeCol >= 0 && edgeListCanvas.activeCol < cols.length) {
+        const col = cols[edgeListCanvas.activeCol];
+        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeRect(col.x+1, y+1, col.w-2, rowH-2);
+      }
+    }
+
+    // "Show more"
+    if (moreCount > 0) {
+      const y = headerH + renderedEdges.length * rowH;
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(0,y,totalW,moreH);
+      ctx.strokeStyle = '#475569';
+      roundRectPath(ctx, totalW/2 - 70, y + 6, 140, 22, 6);
+      ctx.stroke();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'center';
+      ctx.font = '12px Inter, sans-serif';
+      ctx.fillText(I18N.t('edge_list_more', {n: Math.min(configuredEdgeListPageSize(), moreCount)}), totalW/2, y + 17);
+      ctx.textAlign = 'left';
+    }
+
+    ctx.restore();
+
+    if (noteEl) {
+      const totalCount = state.edges.length;
+      const shown = filteredEdges.length;
+      const rendered = renderedEdges.length;
+      const filterNote = rangeActive
+        ? I18N.t('n_edges_filtered', {n: shown, m: totalCount})
+        : I18N.t('n_edges', {n: totalCount});
+      const pageNote = rendered < shown
+        ? I18N.t('edge_list_showing', {n: rendered})
+        : '';
+      noteEl.textContent = filterNote + pageNote;
+    }
+  }
+
+  function edgeListHitTest(x:number, y:number) {
+    const l = edgeListCanvas.layout;
+    if (!l) return null;
+    if (x < 0 || y < 0 || x > l.totalW || y > l.totalH) return null;
+    if (y < l.headerH) return { kind: 'header' as const };
+    const row = Math.floor((y - l.headerH) / l.rowH);
+    if (row >= l.rows.length) {
+      // maybe "more"
+      if (l.moreCount > 0) return { kind: 'more' as const };
+      return null;
+    }
+    const col = l.cols.findIndex(c => x >= c.x && x < c.x + c.w);
+    if (col < 0) return null;
+    return { kind: 'cell' as const, row, col, key: l.cols[col].key };
+  }
+
+  function edgeListLocalPoint(ev: MouseEvent | PointerEvent, canvas: HTMLCanvasElement) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+
+  function hideEdgeListEditor(commit = false) {
+    const host = document.getElementById('edgeListHost');
+    if (!host) { edgeListCanvas.editing = null; return; }
+    const ed = edgeListCanvas.overlay as any;
+    if (!ed || ed.style.display === 'none') { edgeListCanvas.editing = null; return; }
+    if (commit) commitEdgeListEditor();
+    ed.style.display = 'none';
+    edgeListCanvas.editing = null;
+  }
+
+  function showEdgeListEditor(row:number, col:number) {
+    const l = edgeListCanvas.layout;
+    const host = document.getElementById('edgeListHost');
+    if (!l || !host) return;
+    const edge = l.rows[row];
+    if (!edge) return;
+    const colDef = l.cols[col];
+    if (!colDef) return;
+    const key = colDef.key;
+    if (key === 'move' || key === 'num') return;
+
+    // Remove existing overlay element
+    if (edgeListCanvas.overlay && edgeListCanvas.overlay.parentNode) {
+      edgeListCanvas.overlay.parentNode.removeChild(edgeListCanvas.overlay);
+    }
+
+    let editor: HTMLElement;
+    const common = (el: HTMLElement) => {
+      el.style.position = 'absolute';
+      el.style.left = colDef.x + 'px';
+      el.style.top = (l.headerH + row * l.rowH) + 'px';
+      el.style.width = colDef.w + 'px';
+      el.style.height = l.rowH + 'px';
+      el.style.zIndex = '5';
+      el.style.boxSizing = 'border-box';
+      el.style.border = '2px solid #22d3ee';
+      el.style.background = '#0f172a';
+      el.style.color = '#e2e8f0';
+      el.style.font = '12px Inter, sans-serif';
+      el.style.borderRadius = '4px';
+      el.style.padding = '2px 4px';
+    };
+
+    const fromNode = nodeById(edge.from);
+    const toNode = nodeById(edge.to);
+    if (key === 'dir') {
+      const sel = document.createElement('select');
+      common(sel);
+      sel.innerHTML = '<option value="directed">→</option><option value="mutual">↔</option><option value="undirected">—</option>';
+      sel.value = edgeDirection(edge);
+      editor = sel;
+    } else if (key === 'stroke') {
+      const sel = document.createElement('select');
+      common(sel);
+      const cur = edge.strokeStyle || '';
+      sel.innerHTML = '<option value=""></option>' + STROKE_STYLES.map(s => `<option value="${s}" ${s===cur?'selected':''}>${I18N.t('stroke_'+s)}</option>`).join('');
+      sel.value = cur;
+      editor = sel;
+    } else if (key === 'color') {
+      const inp = document.createElement('input');
+      inp.type = 'color';
+      common(inp);
+      inp.value = (typeof edge.color === 'string' && /^#[0-9a-f]{6}$/i.test(edge.color)) ? edge.color : edgeVisual(edge).color;
+      inp.style.padding = '0';
+      editor = inp;
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      common(inp);
+      const valMap: Record<string,string> = {
+        id: String(edge.id ?? ''),
+        from: String((fromNode && fromNode.label) || edge.from || ''),
+        to: String((toNode && toNode.label) || edge.to || ''),
+        weight: edge.weight == null ? '' : String(edge.weight),
+        label: String(edge.label ?? ''),
+        type: String(edge.type ?? ''),
+      };
+      inp.value = valMap[key] ?? '';
+      editor = inp;
+    }
+
+    const wrap = host.querySelector('.canvas-table-wrap') as HTMLElement | null;
+    (wrap || host).appendChild(editor);
+    edgeListCanvas.overlay = editor;
+    edgeListCanvas.editing = { row, col };
+    edgeListCanvas.activeRow = row;
+    edgeListCanvas.activeCol = col;
+
+    editor.focus?.({ preventScroll: true } as any);
+    if ((editor as HTMLInputElement).select) try { (editor as HTMLInputElement).select(); } catch {}
+
+    const commitAndClose = (commit:boolean) => {
+      if (!edgeListCanvas.editing) return;
+      if (commit) commitEdgeListEditor();
+      if (edgeListCanvas.overlay && edgeListCanvas.overlay.parentNode) edgeListCanvas.overlay.parentNode.removeChild(edgeListCanvas.overlay);
+      // recreate default input overlay placeholder
+      const placeholder = document.createElement('input');
+      placeholder.className = 'edge-list-canvas-editor';
+      placeholder.style.position = 'absolute';
+      placeholder.style.display = 'none';
+      placeholder.style.zIndex = '5';
+      (wrap || host).appendChild(placeholder);
+      edgeListCanvas.overlay = placeholder;
+      edgeListCanvas.editing = null;
+      bindEdgeListOverlayEvents(placeholder);
+      renderEdgeListCanvas();
+    };
+
+    editor.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); commitAndClose(true); edgeListCanvas.canvas?.focus({preventScroll:true} as any); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); commitAndClose(false); edgeListCanvas.canvas?.focus({preventScroll:true} as any); }
+      else if (ev.key === 'Tab') {
+        ev.preventDefault();
+        commitAndClose(true);
+        const dir = (ev as any).shiftKey ? -1 : 1;
+        const nextCol = col + dir;
+        const rowCount = edgeListCanvas.layout?.rows.length ?? 0;
+        if (nextCol >= 0 && nextCol < (edgeListCanvas.layout?.cols.length ?? 0)) {
+          edgeListCanvas.activeCol = nextCol; edgeListCanvas.activeRow = row;
+          showEdgeListEditor(row, nextCol);
+        } else if (nextCol >= (edgeListCanvas.layout?.cols.length ?? 0) && row + 1 < rowCount) {
+          edgeListCanvas.activeRow = row + 1; edgeListCanvas.activeCol = 2;
+          showEdgeListEditor(row + 1, 2);
+        } else if (nextCol < 0 && row - 1 >= 0) {
+          edgeListCanvas.activeRow = row - 1; edgeListCanvas.activeCol = (edgeListCanvas.layout?.cols.length ?? 1) - 1;
+          showEdgeListEditor(row - 1, edgeListCanvas.activeCol);
+        } else {
+          edgeListCanvas.canvas?.focus({preventScroll:true} as any);
+        }
+      }
+    });
+    editor.addEventListener('change', () => {
+      // for select/color commit immediately
+      if ((editor as any).tagName === 'SELECT' || (editor as HTMLInputElement).type === 'color') {
+        commitAndClose(true);
+        edgeListCanvas.canvas?.focus({preventScroll:true} as any);
+      }
+    });
+    editor.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (!edgeListCanvas.editing || edgeListCanvas.overlay !== editor) return;
+        const ae = document.activeElement as any;
+        if (ae === editor || ae === edgeListCanvas.canvas) return;
+        if (!ae || ae === document.body || ae === document.documentElement) return;
+        commitAndClose(true);
+      }, 0);
+    });
+  }
+
+  function commitEdgeListEditor() {
+    const l = edgeListCanvas.layout;
+    const ed = edgeListCanvas.overlay as any;
+    const e = edgeListCanvas.editing;
+    if (!l || !ed || !e) return;
+    const edge = l.rows[e.row];
+    const colDef = l.cols[e.col];
+    if (!edge || !colDef) return;
+    const key = colDef.key;
+    const value = ed.value;
+    if (key === 'id') {
+      const newId = safeId(value, 'e');
+      if (newId !== edge.id && !state.edges.some((x:any) => x.id === newId)) {
+        edge.id = newId; invalidateGraphIndex(); pushHistory('edit edge id'); queueRender(false); saveSoon();
+      }
+    } else if (key === 'from' || key === 'to') {
+      const label = String(value || '').trim();
+      const target = state.nodes.find((n:any) => n.label === label || n.id === label);
+      if (target) {
+        if (key === 'from') edge.from = target.id; else edge.to = target.id;
+        invalidateGraphIndex(); pushHistory('edit edge endpoint'); queueRender(false); saveSoon();
+      }
+    } else if (key === 'weight') {
+      const v = String(value || '').slice(0,50);
+      if (v === '') delete edge.weight; else edge.weight = v;
+      pushHistory('edit edge weight'); queueRender(false); saveSoon();
+    } else if (key === 'label') {
+      edge.label = String(value || '').slice(0,80);
+      pushHistory('edit edge label'); queueRender(false); saveSoon();
+    } else if (key === 'type') {
+      edge.type = String(value || '').slice(0,40);
+      if (typeof applyTypeStyleToEdge === 'function') applyTypeStyleToEdge(edge);
+      invalidateGraphIndex(); if (typeof syncEditTypeLists === 'function') syncEditTypeLists();
+      pushHistory('edit edge type'); queueRender(false, true); saveSoon();
+    } else if (key === 'dir') {
+      const dir = normalizeDirection(value);
+      edge.direction = dir; edge.directed = dir !== 'undirected';
+      pushHistory('edit edge directed'); queueRender(true); saveSoon();
+    } else if (key === 'color') {
+      edge.color = String(value || '');
+      pushHistory('edit edge color'); queueRender(false); saveSoon();
+    } else if (key === 'stroke') {
+      edge.strokeStyle = value || undefined;
+      pushHistory('edit edge stroke style'); queueRender(false); saveSoon();
+    }
+  }
+
+  function bindEdgeListOverlayEvents(_overlay: HTMLInputElement) {
+    // placeholder; real overlay gets events when created
+  }
+
+  function bindEdgeListCanvasEvents(canvas: HTMLCanvasElement, _overlay: HTMLInputElement) {
+    canvas.addEventListener('pointerdown', (ev: PointerEvent) => {
+      const pt = edgeListLocalPoint(ev, canvas);
+      const hit = edgeListHitTest(pt.x, pt.y);
+      if (!hit) return;
+      if (hit.kind === 'more') {
+        ev.preventDefault();
+        if (typeof showMoreEdgeRows === 'function') showMoreEdgeRows();
+        return;
+      }
+      if (hit.kind === 'cell') {
+        const l = edgeListCanvas.layout;
+        if (!l) return;
+        const edge = l.rows[hit.row];
+        if (!edge) return;
+        const key = l.cols[hit.col].key;
+        if (key === 'move') {
+          ev.preventDefault();
+          hideEdgeListEditor(true);
+          const up = pt.x < l.cols[hit.col].x + 24;
+          if (typeof moveEdge === 'function') moveEdge(edge.id, up ? -1 : 1);
+          return;
+        }
+        ev.preventDefault();
+        const same = edgeListCanvas.activeRow === hit.row && edgeListCanvas.activeCol === hit.col;
+        hideEdgeListEditor(true);
+        edgeListCanvas.activeRow = hit.row;
+        edgeListCanvas.activeCol = hit.col;
+        if (typeof selectItem === 'function') selectItem('edge', edge.id);
+        if (same) {
+          showEdgeListEditor(hit.row, hit.col);
+        } else {
+          renderEdgeListCanvas();
+        }
+      }
+    });
+
+    canvas.addEventListener('dblclick', (ev: MouseEvent) => {
+      const pt = edgeListLocalPoint(ev, canvas);
+      const hit = edgeListHitTest(pt.x, pt.y);
+      if (!hit || hit.kind !== 'cell') return;
+      if (hit.key === 'move' || hit.key === 'num') return;
+      ev.preventDefault();
+      edgeListCanvas.activeRow = hit.row;
+      edgeListCanvas.activeCol = hit.col;
+      showEdgeListEditor(hit.row, hit.col);
+    });
+
+    canvas.addEventListener('keydown', (ev: KeyboardEvent) => {
+      const l = edgeListCanvas.layout;
+      if (!l || !l.rows.length) return;
+      if (edgeListCanvas.activeRow < 0) edgeListCanvas.activeRow = 0;
+      if (edgeListCanvas.activeCol < 0) edgeListCanvas.activeCol = 2;
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.min(l.rows.length-1, edgeListCanvas.activeRow+1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.max(0, edgeListCanvas.activeRow-1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.min(l.cols.length-1, edgeListCanvas.activeCol+1); renderEdgeListCanvas(); }
+      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.max(0, edgeListCanvas.activeCol-1); renderEdgeListCanvas(); }
+      else if (ev.key === 'Enter') { ev.preventDefault(); showEdgeListEditor(edgeListCanvas.activeRow, edgeListCanvas.activeCol); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); hideEdgeListEditor(false); renderEdgeListCanvas(); }
+    });
+  }
+
+  function syncRenderBackendToSetting() {
+    const requested = requestedRenderBackend();
+    if (requested === 'webgl' && effectiveRenderBackend !== 'webgl') {
+      applyRenderBackend('webgl', { reason: 'settings', silent: true });
+      if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+      if (typeof queueRender === 'function') queueRender(false);
+    } else if (requested === 'svg' && effectiveRenderBackend !== 'svg') {
+      applyRenderBackend('svg', { reason: 'settings', silent: true });
+      if (typeof renderMatrixAndList === 'function') { try { renderMatrixAndList(); } catch {} }
+      if (typeof queueRender === 'function') queueRender(false);
+    } else {
+      syncRenderBackendDom();
+    }
+  }
