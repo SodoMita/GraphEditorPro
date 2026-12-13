@@ -216,12 +216,39 @@
   }
 
   class GlMeshBuilder {
-    data: number[] = [];
-    constructor() { this.data = []; }
-    clear() { this.data.length = 0; }
-    pushVert(x: number, y: number, c: [number,number,number,number], u = 0, v = 0) {
-      this.data.push(x, y, c[0], c[1], c[2], c[3], u, v);
+    buf: Float32Array;
+    len = 0; // float count
+    constructor(initialFloats = 1024) { this.buf = new Float32Array(initialFloats); }
+    clear() { this.len = 0; }
+    ensure(extraFloats: number) {
+      const need = this.len + extraFloats;
+      if (need <= this.buf.length) return;
+      let cap = this.buf.length || 1024;
+      while (cap < need) cap *= 2;
+      const next = new Float32Array(cap);
+      next.set(this.buf);
+      this.buf = next;
     }
+    pushVert(x: number, y: number, c: [number,number,number,number], u = 0, v = 0) {
+      const i = this.len;
+      this.ensure(8);
+      const b = this.buf;
+      b[i]=x; b[i+1]=y; b[i+2]=c[0]; b[i+3]=c[1]; b[i+4]=c[2]; b[i+5]=c[3]; b[i+6]=u; b[i+7]=v;
+      this.len = i + 8;
+    }
+    pushRaw(vals: ArrayLike<number>) {
+      const n = vals.length;
+      this.ensure(n);
+      this.buf.set(vals as any, this.len);
+      this.len += n;
+    }
+    toFloat32Array(): Float32Array {
+      return this.buf.slice(0, this.len);
+    }
+    view(): Float32Array {
+      return this.buf.subarray(0, this.len);
+    }
+    get vertexCount() { return (this.len / 8) | 0; }
     pushTri(x1:number,y1:number,x2:number,y2:number,x3:number,y3:number,c:[number,number,number,number]) {
       this.pushVert(x1,y1,c); this.pushVert(x2,y2,c); this.pushVert(x3,y3,c);
     }
@@ -677,14 +704,14 @@
     const x0=cx-hw, y0=cy-hh, x1=cx+hw, y1=cy+hh;
     const c:[number,number,number,number] = [alpha,alpha,alpha,alpha]; // premultiplied tint (white * alpha)
     // use uvs from atlas
-    builder.data.push(
+    builder.pushRaw([
       x0,y0, c[0],c[1],c[2],c[3], entry.u0, entry.v0,
       x1,y0, c[0],c[1],c[2],c[3], entry.u1, entry.v0,
       x1,y1, c[0],c[1],c[2],c[3], entry.u1, entry.v1,
       x0,y0, c[0],c[1],c[2],c[3], entry.u0, entry.v0,
       x1,y1, c[0],c[1],c[2],c[3], entry.u1, entry.v1,
       x0,y1, c[0],c[1],c[2],c[3], entry.u0, entry.v1,
-    );
+    ]);
   }
 
   function mapRenderPointToCss(_m: GraphCameraMapping, x: number, y: number): { x: number; y: number } {
@@ -1038,8 +1065,8 @@
   }
 
   function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null) {
-    if (!builder.data.length) return;
-    const data = new Float32Array(builder.data);
+    if (!builder.len) return;
+    const data = builder.toFloat32Array();
     gl.useProgram(prog.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     // Retained VBO object; data is uploaded per draw (segment buffers below use range updates).
@@ -1136,14 +1163,14 @@
         const x0=q.cx-hw, y0=q.cy-hh, x1=q.cx+hw, y1=q.cy+hh;
         const a=q.alpha;
         // tint = white * alpha (straight RGBA)
-        b.data.push(
+        b.pushRaw([
           x0,y0,1,1,1,a,q.u0,q.v0,
           x1,y0,1,1,1,a,q.u1,q.v0,
           x1,y1,1,1,1,a,q.u1,q.v1,
           x0,y0,1,1,1,a,q.u0,q.v0,
           x1,y1,1,1,1,a,q.u1,q.v1,
           x0,y1,1,1,1,a,q.u0,q.v1,
-        );
+        ]);
       }
       glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
     }
@@ -1171,9 +1198,9 @@
     const batches: Array<{tex: WebGLTexture; startVert: number; vertCount: number}> = [];
     for (const tex of order) {
       const arr = byTex.get(tex)!;
-      const startVert = b.data.length / 8;
+      const startVert = b.len / 8;
       for (const q of arr) graphGlDrawText(b, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
-      const vertCount = (b.data.length / 8) - startVert;
+      const vertCount = (b.len / 8) - startVert;
       if (vertCount > 0) batches.push({ tex, startVert, vertCount });
     }
     glUploadSeg(graphGl.textSeg, graphGl.gl, b, 'text');
@@ -1185,7 +1212,7 @@
   }
 
   function glUploadSeg(seg: GlBufSeg, gl: WebGLRenderingContext, builder: GlMeshBuilder, key: string): boolean {
-    const data = new Float32Array(builder.data);
+    const data = builder.toFloat32Array();
     if (!seg.vbo) seg.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
     if (seg.data && seg.gpuBytes >= data.byteLength && seg.data.length === data.length) {
@@ -1415,7 +1442,7 @@
         const a = nodeById(e.from), b = nodeById(e.to);
         if (!a || !b) continue;
         if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
-        const d = edgePath(a,b,e, localVC);
+        const d = edgePath(a,b,e, localVC, true);
         if (!d || !d.path) continue;
         const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
         edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });

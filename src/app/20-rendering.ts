@@ -1740,7 +1740,7 @@
     if(!isRenderablePoint(mx, my)) return false;
     return Boolean(bounds) && mx >= bounds.x0 && mx <= bounds.x1 && my >= bounds.y0 && my <= bounds.y1;
   }
-  function edgePath(a,b,e,vc=null){
+  function edgePath(a,b,e,vc=null,skipPath=false){
     const ra = nodeRadiusC(a, vc), rb = nodeRadiusC(b, vc);
     const rc = clampRenderCoord;
     const rawAx = rawRenderX(a.x), rawAy = rawRenderY(a.y);
@@ -1788,7 +1788,7 @@
         startTipY = rc(syRaw + sas * arrowGapStart);
         startArrowAngle = startAngle;
       }
-      return { path:`M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'cubic', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x, c1y, c2x, c2y };
+      return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'cubic', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x, c1y, c2x, c2y };
     }
     const clip = clipEdgeSegment(rawAx, rawAy, rawBx, rawBy);
     if(!clip) return empty();
@@ -1815,7 +1815,7 @@
       const tipY = clip.endClipped || !hasEnd ? null : rc(tyRaw + as * arrowGapEnd);
       const startTipX = clip.startClipped || !hasStart ? null : rc(sxRaw + sac * arrowGapStart);
       const startTipY = clip.startClipped || !hasStart ? null : rc(syRaw + sas * arrowGapStart);
-      return { path:`M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX:mx, labelY:my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'quad', sx, sy, ex:tx, ey:ty, cx:mx, cy:my, c1x:null, c1y:null, c2x:null, c2y:null };
+      return { path: skipPath ? '' : `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX:mx, labelY:my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'quad', sx, sy, ex:tx, ey:ty, cx:mx, cy:my, c1x:null, c1y:null, c2x:null, c2y:null };
     }
     const arrowAngle = Math.atan2(uy, ux);
     const startArrowAngle = Math.atan2(-uy, -ux);
@@ -1823,7 +1823,7 @@
     const tipY = clip.endClipped || !hasEnd ? null : rc(clip.y1 - uy * rb);
     const startTipX = clip.startClipped || !hasStart ? null : rc(clip.x0 + ux * ra);
     const startTipY = clip.startClipped || !hasStart ? null : rc(clip.y0 + uy * ra);
-    return { path:`M ${sx} ${sy} L ${tx} ${ty}`, labelX:rc(midRawX), labelY:rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'line', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x:null, c1y:null, c2x:null, c2y:null };
+    return { path: skipPath ? '' : `M ${sx} ${sy} L ${tx} ${ty}`, labelX:rc(midRawX), labelY:rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'line', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x:null, c1y:null, c2x:null, c2y:null };
   }
   // A 50-unit node becomes sub-pixel when Fit spans millions of units, so
   // Chromium cannot hit-test the visible shape. Keep a transparent circular

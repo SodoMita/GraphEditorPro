@@ -8091,7 +8091,7 @@ function edgeLabelVisible(a, b, bounds = edgeLabelViewport().bounds) {
         return false;
     return Boolean(bounds) && mx >= bounds.x0 && mx <= bounds.x1 && my >= bounds.y0 && my <= bounds.y1;
 }
-function edgePath(a, b, e, vc = null) {
+function edgePath(a, b, e, vc = null, skipPath = false) {
     const ra = nodeRadiusC(a, vc), rb = nodeRadiusC(b, vc);
     const rc = clampRenderCoord;
     const rawAx = rawRenderX(a.x), rawAy = rawRenderY(a.y);
@@ -8140,7 +8140,7 @@ function edgePath(a, b, e, vc = null) {
             startTipY = rc(syRaw + sas * arrowGapStart);
             startArrowAngle = startAngle;
         }
-        return { path: `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'cubic', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x, c1y, c2x, c2y };
+        return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'cubic', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x, c1y, c2x, c2y };
     }
     const clip = clipEdgeSegment(rawAx, rawAy, rawBx, rawBy);
     if (!clip)
@@ -8168,7 +8168,7 @@ function edgePath(a, b, e, vc = null) {
         const tipY = clip.endClipped || !hasEnd ? null : rc(tyRaw + as * arrowGapEnd);
         const startTipX = clip.startClipped || !hasStart ? null : rc(sxRaw + sac * arrowGapStart);
         const startTipY = clip.startClipped || !hasStart ? null : rc(syRaw + sas * arrowGapStart);
-        return { path: `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX: mx, labelY: my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'quad', sx, sy, ex: tx, ey: ty, cx: mx, cy: my, c1x: null, c1y: null, c2x: null, c2y: null };
+        return { path: skipPath ? '' : `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX: mx, labelY: my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'quad', sx, sy, ex: tx, ey: ty, cx: mx, cy: my, c1x: null, c1y: null, c2x: null, c2y: null };
     }
     const arrowAngle = Math.atan2(uy, ux);
     const startArrowAngle = Math.atan2(-uy, -ux);
@@ -8176,7 +8176,7 @@ function edgePath(a, b, e, vc = null) {
     const tipY = clip.endClipped || !hasEnd ? null : rc(clip.y1 - uy * rb);
     const startTipX = clip.startClipped || !hasStart ? null : rc(clip.x0 + ux * ra);
     const startTipY = clip.startClipped || !hasStart ? null : rc(clip.y0 + uy * ra);
-    return { path: `M ${sx} ${sy} L ${tx} ${ty}`, labelX: rc(midRawX), labelY: rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'line', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x: null, c1y: null, c2x: null, c2y: null };
+    return { path: skipPath ? '' : `M ${sx} ${sy} L ${tx} ${ty}`, labelX: rc(midRawX), labelY: rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'line', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x: null, c1y: null, c2x: null, c2y: null };
 }
 // A 50-unit node becomes sub-pixel when Fit spans millions of units, so
 // Chromium cannot hit-test the visible shape. Keep a transparent circular
@@ -9641,14 +9641,49 @@ function colorWithAlpha(c, a) {
     return [c[0], c[1], c[2], c[3] * a];
 }
 class GlMeshBuilder {
-    constructor() {
-        this.data = [];
-        this.data = [];
+    constructor(initialFloats = 1024) {
+        this.len = 0; // float count
+        this.buf = new Float32Array(initialFloats);
     }
-    clear() { this.data.length = 0; }
+    clear() { this.len = 0; }
+    ensure(extraFloats) {
+        const need = this.len + extraFloats;
+        if (need <= this.buf.length)
+            return;
+        let cap = this.buf.length || 1024;
+        while (cap < need)
+            cap *= 2;
+        const next = new Float32Array(cap);
+        next.set(this.buf);
+        this.buf = next;
+    }
     pushVert(x, y, c, u = 0, v = 0) {
-        this.data.push(x, y, c[0], c[1], c[2], c[3], u, v);
+        const i = this.len;
+        this.ensure(8);
+        const b = this.buf;
+        b[i] = x;
+        b[i + 1] = y;
+        b[i + 2] = c[0];
+        b[i + 3] = c[1];
+        b[i + 4] = c[2];
+        b[i + 5] = c[3];
+        b[i + 6] = u;
+        b[i + 7] = v;
+        this.len = i + 8;
     }
+    pushRaw(vals) {
+        const n = vals.length;
+        this.ensure(n);
+        this.buf.set(vals, this.len);
+        this.len += n;
+    }
+    toFloat32Array() {
+        return this.buf.slice(0, this.len);
+    }
+    view() {
+        return this.buf.subarray(0, this.len);
+    }
+    get vertexCount() { return (this.len / 8) | 0; }
     pushTri(x1, y1, x2, y2, x3, y3, c) {
         this.pushVert(x1, y1, c);
         this.pushVert(x2, y2, c);
@@ -10199,7 +10234,14 @@ function drawAtlasQuad(builder, cx, cy, w, h, entry, alpha = 1) {
     const x0 = cx - hw, y0 = cy - hh, x1 = cx + hw, y1 = cy + hh;
     const c = [alpha, alpha, alpha, alpha]; // premultiplied tint (white * alpha)
     // use uvs from atlas
-    builder.data.push(x0, y0, c[0], c[1], c[2], c[3], entry.u0, entry.v0, x1, y0, c[0], c[1], c[2], c[3], entry.u1, entry.v0, x1, y1, c[0], c[1], c[2], c[3], entry.u1, entry.v1, x0, y0, c[0], c[1], c[2], c[3], entry.u0, entry.v0, x1, y1, c[0], c[1], c[2], c[3], entry.u1, entry.v1, x0, y1, c[0], c[1], c[2], c[3], entry.u0, entry.v1);
+    builder.pushRaw([
+        x0, y0, c[0], c[1], c[2], c[3], entry.u0, entry.v0,
+        x1, y0, c[0], c[1], c[2], c[3], entry.u1, entry.v0,
+        x1, y1, c[0], c[1], c[2], c[3], entry.u1, entry.v1,
+        x0, y0, c[0], c[1], c[2], c[3], entry.u0, entry.v0,
+        x1, y1, c[0], c[1], c[2], c[3], entry.u1, entry.v1,
+        x0, y1, c[0], c[1], c[2], c[3], entry.u0, entry.v1,
+    ]);
 }
 function mapRenderPointToCss(_m, x, y) {
     // VBO coords are render-space; the GL uniform maps render-space -> clip.
@@ -10599,9 +10641,9 @@ function glUploadRange(buf, gl, data, floatOffset) {
     gl.bufferSubData(gl.ARRAY_BUFFER, floatOffset * 4, data);
 }
 function glDrawArrays(gl, prog, vbo, builder, m, useTex, tex) {
-    if (!builder.data.length)
+    if (!builder.len)
         return;
-    const data = new Float32Array(builder.data);
+    const data = builder.toFloat32Array();
     gl.useProgram(prog.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     // Retained VBO object; data is uploaded per draw (segment buffers below use range updates).
@@ -10709,7 +10751,14 @@ function glRenderAtlasQuads(m, quads) {
             const x0 = q.cx - hw, y0 = q.cy - hh, x1 = q.cx + hw, y1 = q.cy + hh;
             const a = q.alpha;
             // tint = white * alpha (straight RGBA)
-            b.data.push(x0, y0, 1, 1, 1, a, q.u0, q.v0, x1, y0, 1, 1, 1, a, q.u1, q.v0, x1, y1, 1, 1, 1, a, q.u1, q.v1, x0, y0, 1, 1, 1, a, q.u0, q.v0, x1, y1, 1, 1, 1, a, q.u1, q.v1, x0, y1, 1, 1, 1, a, q.u0, q.v1);
+            b.pushRaw([
+                x0, y0, 1, 1, 1, a, q.u0, q.v0,
+                x1, y0, 1, 1, 1, a, q.u1, q.v0,
+                x1, y1, 1, 1, 1, a, q.u1, q.v1,
+                x0, y0, 1, 1, 1, a, q.u0, q.v0,
+                x1, y1, 1, 1, 1, a, q.u1, q.v1,
+                x0, y1, 1, 1, 1, a, q.u0, q.v1,
+            ]);
         }
         glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
     }
@@ -10740,10 +10789,10 @@ function glRenderTexturedQuads(m, quads) {
     const batches = [];
     for (const tex of order) {
         const arr = byTex.get(tex);
-        const startVert = b.data.length / 8;
+        const startVert = b.len / 8;
         for (const q of arr)
             graphGlDrawText(b, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
-        const vertCount = (b.data.length / 8) - startVert;
+        const vertCount = (b.len / 8) - startVert;
         if (vertCount > 0)
             batches.push({ tex, startVert, vertCount });
     }
@@ -10756,7 +10805,7 @@ function glRenderTexturedQuads(m, quads) {
     }
 }
 function glUploadSeg(seg, gl, builder, key) {
-    const data = new Float32Array(builder.data);
+    const data = builder.toFloat32Array();
     if (!seg.vbo)
         seg.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
@@ -11035,7 +11084,7 @@ function graphGlRender(camera = currentCamera()) {
                 continue;
             if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to)))
                 continue;
-            const d = edgePath(a, b, e, localVC);
+            const d = edgePath(a, b, e, localVC, true);
             if (!d || !d.path)
                 continue;
             const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
