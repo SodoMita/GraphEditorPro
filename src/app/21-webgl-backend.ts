@@ -1283,21 +1283,7 @@
       mixStr(e.label); mix((Number(e.weight) || 0) * 1000);
       mixStr(e.arrowSize);
     }
-    // zoom/pan camera affects atlas crispness bucket.
-    // During active wheel zoom preview, keep the key stable so we stay on the camera-only
-    // fast path (uniform + grid redraw). On zoom settle (zoomPreview cleared) the key changes,
-    // triggering one full rebuild to re-rasterize atlas/text at the final resolution.
-    try {
-      const isZooming = typeof zoomPreview !== 'undefined' && !!zoomPreview;
-      if (!isZooming) {
-        const cam = currentCamera();
-        const mm = graphCameraMapping(cam);
-        const psBucket = Math.max(0.5, Math.min(4, Math.round(mm.scale * (graphGl.lastDpr || 1) * 4) / 4));
-        mix((psBucket * 100) | 0);
-      } else {
-        mix(-1);
-      }
-    } catch {}
+    // Zoom/pan: camera-only fast path handles uniform+grid; do NOT rebuild scene geometry on zoom.
     // overlay state
     mix(edgeDraft ? 1 : 0);
     if (edgeDraft) {
@@ -1390,7 +1376,6 @@
       const cameraOnly = sceneKey === graphGl.lastSceneKey && cameraKey !== graphGl.lastCameraKey;
       const noChange = sceneKey === graphGl.lastSceneKey && cameraKey === graphGl.lastCameraKey;
       if (noChange) {
-        // Nothing changed (e.g. redundant render). Redraw retained buffers to be safe after clear.
         graphGlDrawRetained(m);
         return;
       }
@@ -1756,7 +1741,7 @@
           if (!texts.labelText && !texts.weightText) continue;
           const a = nodeById(ed.e.from), b = nodeById(ed.e.to);
           if (!a || !b) continue;
-          if (!edgeLabelVisible(a, b, edgeLabelViewport().bounds)) continue;
+          // Culling disabled for WebGL: render all labels (performance is handled by retained buffers / camera-only fast path).
           const lp = mapRenderPointToCss(m, ed.d.labelX, ed.d.labelY);
           const v = ed.v;
           const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
