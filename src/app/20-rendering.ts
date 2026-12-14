@@ -1249,6 +1249,15 @@
       const vc = src.vc || (src.vc = newVisualCache());
       const labelBounds = (src.affectedEdges || []).length ? edgeLabelViewport().bounds : null;
       for(const edge of (src.affectedEdges || [])) updateEdgeFast(edge, vc, labelBounds);
+      // Every in-place geometry writer funnels through here: plain node drags,
+      // gizmo translate/rotate/scale/rect gestures and arrow-key nudges. The
+      // SVG backend sees the transform writes directly, but the GL canvas keeps
+      // a retained mesh, so without this the WebGL view froze at the gesture's
+      // first frame while the document (and the SVG) moved on. Scheduling is
+      // idempotent per animation frame, so the per-frame drag path can keep
+      // calling graphGlRender() as well.
+      if(typeof isWebglBackendActive === 'function' && isWebglBackendActive() &&
+         typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
     } catch(e) { /* fail-safe */ }
   }
   function updateEdgeFast(edgeOrId, vc=null, bounds=null){
