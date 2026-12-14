@@ -1386,13 +1386,14 @@
     }
     // edges
     const edges = state.edges;
+    const fpVC: any = (typeof newVisualCache === 'function') ? newVisualCache() : null;
     for (let i = 0; i < edges.length; i++) {
       const e: any = edges[i];
       // Everything edgeRenderStyle()/edgePath() read for the drawn geometry.
       // Missing fields here meant a style edit matched the previous fingerprint,
       // so the retained buffers were reused and the change never reached the
       // canvas until some unrelated edit forced a rebuild.
-      const v: any = edgeRenderStyleC ? edgeRenderStyleC(e, newVisualCache()) : edgeRenderStyle(e);
+      const v: any = edgeRenderStyleC ? edgeRenderStyleC(e, fpVC) : edgeRenderStyle(e);
       mixStr(e.id); mixStr(e.from); mixStr(e.to);
       mixStr(e.direction); mixStr(e.directed ? 1 : 0);
       mixStr(v.color); mixStr(v.strokeStyle); mix((Number(v.strokeSize) || 0) * 10);
@@ -1765,7 +1766,21 @@
       // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
       const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
       const textNeedsReraster = !nodePointMode && textZoomBucket > (((graphGl as any).lastTextZoomBucket ?? -999) as number);
-      const sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+      // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
+      // frames (zoom/pan) when no graph/style/origin/draft change happened.
+      const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
+      const vrS = (state.settings as any)?.visibleRange;
+      const _settingsRev = (globalThis as any).settingsRev ?? 0;
+      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}`;
+      const gAny: any = graphGl as any;
+      let sceneKey: string;
+      if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
+        sceneKey = gAny.lastSceneKeyFull;
+      } else {
+        sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+        if (!draftActive) { gAny.lastCheapSceneKey = cheapSceneKey; gAny.lastSceneKeyFull = sceneKey; }
+        else { gAny.lastCheapSceneKey = ''; gAny.lastSceneKeyFull = ''; }
+      }
       const selNodeChanged = selNodeKey !== (graphGl as any).lastSelNodeKey;
       const selEdgeChanged = selEdgeKey !== (graphGl as any).lastSelEdgeKey;
       const selChanged = selNodeChanged || selEdgeChanged;
@@ -1781,7 +1796,8 @@
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
         const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        {
+        const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
+        if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
           const b = new GlMeshBuilder();
           if (grid) {
             const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
@@ -1794,9 +1810,9 @@
             for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
             for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
           }
-          glUploadSeg(graphGl.gridSeg, gl, b, 'grid');
+          glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+          (graphGl as any).lastGridBuildKey = gridBuildKey;
         }
-        const gAny: any = graphGl as any;
         const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
         if (purePan && graphGlCanBlitSceneFbo(m)) {
           // Grid is drawn live (correct for current camera); scene comes from cached FBO.
@@ -1868,7 +1884,8 @@
       // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
       if (!selOnly) {
         const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        {
+        const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
+        if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
           const b = new GlMeshBuilder();
           if (grid) {
             const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
@@ -1881,8 +1898,8 @@
             for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
             for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
           }
-          const gridKey = grid ? `g:${grid.x0}:${grid.x1}:${grid.y0}:${grid.y1}:${(grid.vMinor||[]).length}:${(grid.vMajor||[]).length}:${(grid.hMinor||[]).length}:${(grid.hMajor||[]).length}` : 'g:none';
-          glUploadSeg(graphGl.gridSeg, gl, b, gridKey);
+          glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+          (graphGl as any).lastGridBuildKey = gridBuildKey;
         }
       }
 

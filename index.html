@@ -6864,6 +6864,16 @@ function syncRenderOriginRepaint() {
     // number that could have changed.
     if (renderCanvasActive)
         return;
+    const webglActiveNow = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    if (webglActiveNow) {
+        // In WebGL mode the graph is drawn by the GL renderer; SVG node/edge DOM is
+        // intentionally absent. Rebuilding it here would be wasted and can freeze
+        // during zoom/pan when the floating origin is rebased. The GL renderer will
+        // rebuild on the next graphGlRender() (scene fingerprint includes origin).
+        if (typeof scheduleGraphGlRender === 'function')
+            scheduleGraphGlRender();
+        return;
+    }
     beginRenderPass();
     renderGen++;
     renderEdges();
@@ -7155,7 +7165,7 @@ function ensureReferenceViewBox() {
         setAttr(svg, 'preserveAspectRatio', 'xMidYMid meet');
     }
 }
-function applyCameraTransform(camera = state.viewBox, rect = null) {
+function applyCameraTransform(camera = state.viewBox, rect = null, opts = null) {
     // The reference frame does not depend on the viewport, so install it even
     // when the canvas has no size yet (hidden tab, pre-layout render).
     ensureReferenceViewBox();
@@ -7171,7 +7181,8 @@ function applyCameraTransform(camera = state.viewBox, rect = null) {
     syncRenderOriginRepaint();
     setAttr(cameraLayer, 'transform', cameraMatrixText(cameraDeltaMatrix(cam, REFERENCE_VIEWBOX, projViewport)));
     updateGridBackground(cam, projViewport);
-    syncEdgeLabelVisibility();
+    if (!opts || !opts.skipLabelSync)
+        syncEdgeLabelVisibility();
     if (typeof isWebglBackendActive === 'function' && isWebglBackendActive() && !renderCanvasActive) {
         try {
             graphGlRender(camera);
@@ -7188,7 +7199,7 @@ function applyPreviewCamera(preview, rect = null) {
     // a *delta* from the last committed camera here (as PR #33 did) replaced
     // the absolute matrix with a relative one, which flashed the graph in the
     // wrong place for the whole preview.
-    applyCameraTransform(preview, rect);
+    applyCameraTransform(preview, rect, { skipLabelSync: true });
 }
 function hexToRgba(hex, alpha) {
     const h = String(hex || '#94a3b8').replace('#', '');
@@ -7376,40 +7387,43 @@ function updateGridBackground(vb = renderCamera(), cachedRect = null) {
     const drawnY0 = clampRenderCoord(rawY0), drawnY1 = clampRenderCoord(rawY1);
     const majorEveryX = Math.max(1, Math.round(majorX / stepX));
     const majorEveryY = Math.max(1, Math.round(majorY / stepY));
+    const webglActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
     let minorD = '', majorD = '';
     const nX = Math.max(0, lastX - firstX + 1), nY = Math.max(0, lastY - firstY + 1);
     const vMinor = [], vMajor = [], hMinor = [], hMajor = [];
     for (let i = 0; i < nX; i++) {
         const k = firstX + i, x = clampRenderCoord(k * stepX - phaseX);
         if (k % majorEveryX === 0) {
-            majorD += `M ${x} ${drawnY0} V ${drawnY1} `;
+            if (!webglActive)
+                majorD += `M ${x} ${drawnY0} V ${drawnY1} `;
             vMajor.push(x);
         }
         else {
-            minorD += `M ${x} ${drawnY0} V ${drawnY1} `;
+            if (!webglActive)
+                minorD += `M ${x} ${drawnY0} V ${drawnY1} `;
             vMinor.push(x);
         }
     }
     for (let i = 0; i < nY; i++) {
         const k = firstY + i, y = clampRenderCoord(k * stepY - phaseY);
         if (k % majorEveryY === 0) {
-            majorD += `M ${drawnX0} ${y} H ${drawnX1} `;
+            if (!webglActive)
+                majorD += `M ${drawnX0} ${y} H ${drawnX1} `;
             hMajor.push(y);
         }
         else {
-            minorD += `M ${drawnX0} ${y} H ${drawnX1} `;
+            if (!webglActive)
+                minorD += `M ${drawnX0} ${y} H ${drawnX1} `;
             hMinor.push(y);
         }
     }
-    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1 };
-    const webglActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, __key: tileSig + '|' + drawnX0 + '|' + drawnX1 + '|' + drawnY0 + '|' + drawnY1 };
     if (webglActive) {
         // Grid is drawn by the WebGL renderer in webgl mode.
         setAttr(gridMinorLines, 'd', '');
         setAttr(gridMajorLines, 'd', '');
-        // Keep GL canvas in sync when grid settings/camera change outside a full GL render pass.
-        if (typeof scheduleGraphGlRender === 'function')
-            scheduleGraphGlRender();
+        // No extra schedule here: applyCameraTransform() renders directly (or
+        // renderCanvas() renders at the end of a full pass).
     }
     else {
         setAttr(gridMinorLines, 'd', minorD.trim());
@@ -11149,13 +11163,14 @@ function graphGlSceneFingerprint() {
     }
     // edges
     const edges = state.edges;
+    const fpVC = (typeof newVisualCache === 'function') ? newVisualCache() : null;
     for (let i = 0; i < edges.length; i++) {
         const e = edges[i];
         // Everything edgeRenderStyle()/edgePath() read for the drawn geometry.
         // Missing fields here meant a style edit matched the previous fingerprint,
         // so the retained buffers were reused and the change never reached the
         // canvas until some unrelated edit forced a rebuild.
-        const v = edgeRenderStyleC ? edgeRenderStyleC(e, newVisualCache()) : edgeRenderStyle(e);
+        const v = edgeRenderStyleC ? edgeRenderStyleC(e, fpVC) : edgeRenderStyle(e);
         mixStr(e.id);
         mixStr(e.from);
         mixStr(e.to);
@@ -11613,7 +11628,28 @@ function graphGlRender(camera = currentCamera()) {
         // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
         const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
         const textNeedsReraster = !nodePointMode && textZoomBucket > (graphGl.lastTextZoomBucket ?? -999);
-        const sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+        // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
+        // frames (zoom/pan) when no graph/style/origin/draft change happened.
+        const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
+        const vrS = state.settings?.visibleRange;
+        const _settingsRev = globalThis.settingsRev ?? 0;
+        const cheapSceneKey = `${graphRev}|${(typeof styleRev !== 'undefined' ? styleRev : 0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels() ? 1 : 0}|${nodePointMode ? 'P' : 'N'}|${vrS?.start ?? -9999}|${vrS?.end ?? -9999}|${state.nodes.length}|${state.edges.length}`;
+        const gAny = graphGl;
+        let sceneKey;
+        if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
+            sceneKey = gAny.lastSceneKeyFull;
+        }
+        else {
+            sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+            if (!draftActive) {
+                gAny.lastCheapSceneKey = cheapSceneKey;
+                gAny.lastSceneKeyFull = sceneKey;
+            }
+            else {
+                gAny.lastCheapSceneKey = '';
+                gAny.lastSceneKeyFull = '';
+            }
+        }
         const selNodeChanged = selNodeKey !== graphGl.lastSelNodeKey;
         const selEdgeChanged = selEdgeKey !== graphGl.lastSelEdgeKey;
         const selChanged = selNodeChanged || selEdgeChanged;
@@ -11629,7 +11665,8 @@ function graphGlRender(camera = currentCamera()) {
             graphGl.lastCameraKey = cameraKey;
             graphGl.lastZoomKey = zoomKey;
             const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-            {
+            const gridBuildKey = grid ? `${grid.__key || ''}|${inv.toFixed(6)}` : 'none';
+            if (gridBuildKey !== graphGl.lastGridBuildKey) {
                 const b = new GlMeshBuilder();
                 if (grid) {
                     const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
@@ -11650,9 +11687,9 @@ function graphGlRender(camera = currentCamera()) {
                         b.pushLine(x0, y, x1, y, lineWMajor, major);
                     }
                 }
-                glUploadSeg(graphGl.gridSeg, gl, b, 'grid');
+                glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+                graphGl.lastGridBuildKey = gridBuildKey;
             }
-            const gAny = graphGl;
             const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
             if (purePan && graphGlCanBlitSceneFbo(m)) {
                 // Grid is drawn live (correct for current camera); scene comes from cached FBO.
@@ -11723,7 +11760,8 @@ function graphGlRender(camera = currentCamera()) {
         // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
         if (!selOnly) {
             const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-            {
+            const gridBuildKey = grid ? `${grid.__key || ''}|${inv.toFixed(6)}` : 'none';
+            if (gridBuildKey !== graphGl.lastGridBuildKey) {
                 const b = new GlMeshBuilder();
                 if (grid) {
                     const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
@@ -11744,8 +11782,8 @@ function graphGlRender(camera = currentCamera()) {
                         b.pushLine(x0, y, x1, y, lineWMajor, major);
                     }
                 }
-                const gridKey = grid ? `g:${grid.x0}:${grid.x1}:${grid.y0}:${grid.y1}:${(grid.vMinor || []).length}:${(grid.vMajor || []).length}:${(grid.hMinor || []).length}:${(grid.hMajor || []).length}` : 'g:none';
-                glUploadSeg(graphGl.gridSeg, gl, b, gridKey);
+                glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+                graphGl.lastGridBuildKey = gridBuildKey;
             }
         }
         if (nodePointMode) {
