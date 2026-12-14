@@ -141,8 +141,9 @@
     const cell = Math.max(1, (state.settings.brushDiameter || 80) / 2);
     if(!draft.strokeCells) draft.strokeCells = new Map();
     const key = Math.floor(p.x / cell) + ',' + Math.floor(p.y / cell);
+    const entry = {x:p.x, y:p.y, i: draft.points.length - 1};
     const bucket = draft.strokeCells.get(key);
-    if(bucket) bucket.push(p); else draft.strokeCells.set(key, [p]);
+    if(bucket) bucket.push(entry); else draft.strokeCells.set(key, [entry]);
   }
   function beginSelectionDraft(ev){
     ev.preventDefault();
@@ -323,6 +324,14 @@
       for(const q of pts){ if(q.x < pMinX) pMinX = q.x; if(q.x > pMaxX) pMaxX = q.x; if(q.y < pMinY) pMinY = q.y; if(q.y > pMaxY) pMaxY = q.y; }
       polyBounds = { minX: pMinX, maxX: pMaxX, minY: pMinY, maxY: pMaxY };
     }
+    // Brush stroke bounds (expanded by radius) to reject obviously distant candidates.
+    let brushBounds = null;
+    if(tool === 'brush' && pts.length){
+      let bMinX=Infinity,bMaxX=-Infinity,bMinY=Infinity,bMaxY=-Infinity;
+      for(const q of pts){ if(q.x<bMinX)bMinX=q.x; if(q.x>bMaxX)bMaxX=q.x; if(q.y<bMinY)bMinY=q.y; if(q.y>bMaxY)bMaxY=q.y; }
+      const br = brushRadius;
+      brushBounds = { minX:bMinX-br, maxX:bMaxX+br, minY:bMinY-br, maxY:bMaxY+br };
+    }
     // Squared-distance probe against the stroke's spatial hash (brush only);
     // falls back to a plain scan on an empty stroke. Squared comparisons
     // avoid a square root per probe, which was the bulk of a long brush
@@ -348,19 +357,31 @@
       }
       return false;
     };
-    // Exact capsule-vs-stroke test for edges: only stroke points in the
-    // cells the segment's box (plus the radius) covers can qualify.
+    // Exact capsule-vs-stroke test for edges: check stroke polyline segments
+    // (not just sampled points) so a crossing between samples is detected.
+    // Use the spatial hash to limit which stroke segments are tested.
     const segNearStroke = (ax, ay, bx, by) => {
-      if(!strokeCells) return pts.some(q => distToSegment(q, {x: ax, y: ay}, {x: bx, y: by}) <= brushRadius);
+      const R2 = brushRadius * brushRadius;
+      if(pts.length < 2) return pts.some(q => distToSegment(q, {x: ax, y: ay}, {x: bx, y: by}) <= brushRadius);
+      if(!strokeCells){
+        for(let i=1;i<pts.length;i++){ const p1=pts[i-1], p2=pts[i]; if(segmentSegDist2(ax,ay,bx,by,p1.x,p1.y,p2.x,p2.y) <= R2) return true; }
+        return false;
+      }
       const minCX = Math.floor((Math.min(ax, bx) - brushRadius) / strokeCell), maxCX = Math.floor((Math.max(ax, bx) + brushRadius) / strokeCell);
       const minCY = Math.floor((Math.min(ay, by) - brushRadius) / strokeCell), maxCY = Math.floor((Math.max(ay, by) + brushRadius) / strokeCell);
-      if((maxCX - minCX + 1) * (maxCY - minCY + 1) > 512) return pts.some(q => distToSegment(q, {x: ax, y: ay}, {x: bx, y: by}) <= brushRadius);
-      const a = {x: ax, y: ay}, b = {x: bx, y: by};
+      if((maxCX - minCX + 1) * (maxCY - minCY + 1) > 512){
+        for(let i=1;i<pts.length;i++){ const p1=pts[i-1], p2=pts[i]; if(segmentSegDist2(ax,ay,bx,by,p1.x,p1.y,p2.x,p2.y) <= R2) return true; }
+        return false;
+      }
       for(let cy = minCY; cy <= maxCY; cy++){
         for(let cx = minCX; cx <= maxCX; cx++){
           const bucket = strokeCells.get(cx + ',' + cy);
           if(!bucket) continue;
-          for(const q of bucket) if(distToSegment(q, a, b) <= brushRadius) return true;
+          for(const q of bucket){
+            const i = q.i;
+            if(i > 0){ const p1=pts[i-1], p2=pts[i]; if(segmentSegDist2(ax,ay,bx,by,p1.x,p1.y,p2.x,p2.y) <= R2) return true; }
+            if(i < pts.length-1){ const p1=pts[i], p2=pts[i+1]; if(segmentSegDist2(ax,ay,bx,by,p1.x,p1.y,p2.x,p2.y) <= R2) return true; }
+          }
         }
       }
       return false;
@@ -377,24 +398,6 @@
       const nx = clamp(cx, x0, x1), ny = clamp(cy, y0, y1);
       return Math.hypot(cx - nx, cy - ny) <= r;
     };
-    // Sample N points along a segment; true if any falls inside the polygon.
-    const segInPoly = (ax, ay, bx, by, n, poly) => {
-      for(let k = 0; k <= n; k++){
-        const t = k / n;
-        const px = ax + (bx - ax) * t, py = ay + (by - ay) * t;
-        if(pointInPolygon({x: px, y: py}, poly)) return true;
-      }
-      return false;
-    };
-    // Sample points along a segment; true if any is inside the rectangle.
-    const segInRect = (ax, ay, bx, by, n) => {
-      for(let k = 0; k <= n; k++){
-        const t = k / n;
-        const px = ax + (bx - ax) * t, py = ay + (by - ay) * t;
-        if(px >= minX && px <= maxX && py >= minY && py <= maxY) return true;
-      }
-      return false;
-    };
     const lineThresh = Math.max(22, state.viewBox.w / 220);
 
     for(const n of state.nodes){
@@ -406,23 +409,14 @@
       if(tool === 'rect'){
         hit = circleRectIntersect(n.x, n.y, r, minX, minY, maxX, maxY);
       } else if(tool === 'brush'){
-        hit = nearStroke(n, r);
+        if(brushBounds && (n.x + r < brushBounds.minX || n.x - r > brushBounds.maxX || n.y + r < brushBounds.minY || n.y - r > brushBounds.maxY)) hit = false;
+        else hit = nearStroke(n, r);
       } else if(tool === 'line'){
         hit = distToSegment(n, draft.start, draft.end) <= r + lineThresh;
       } else if(polyBounds){
-        // Lasso / polygon: node selected if its body overlaps the polygon
-        // (centre inside, or any boundary point inside). The polygon's box
-        // expanded by the node radius rejects disjoint candidates up front.
-        if(n.x + r < polyBounds.minX || n.x - r > polyBounds.maxX || n.y + r < polyBounds.minY || n.y - r > polyBounds.maxY){ hit = false; }
-        else {
-          hit = pointInPolygon(n, pts);
-          if(!hit){
-            for(let k = 0; k < 8; k++){
-              const ang = k * Math.PI / 4;
-              if(pointInPolygon({x: n.x + r * Math.cos(ang), y: n.y + r * Math.sin(ang)}, pts)){ hit = true; break; }
-            }
-          }
-        }
+        // Exact circle-vs-polygon: center inside, any polygon vertex inside the
+        // node circle, or any polygon edge crossing the node circle.
+        hit = circleIntersectsPoly(n.x, n.y, r, pts, polyBounds);
       }
       if(hit) nodes.push(n.id);
     }
@@ -439,15 +433,18 @@
       let hit = test(mid);
       if(!hit){
         if(tool === 'brush'){
-          hit = segNearStroke(a.x, a.y, b.x, b.y);
+          if(!brushBounds || (Math.min(a.x,b.x) <= brushBounds.maxX && Math.max(a.x,b.x) >= brushBounds.minX && Math.min(a.y,b.y) <= brushBounds.maxY && Math.max(a.y,b.y) >= brushBounds.minY)){
+            hit = segNearStroke(a.x, a.y, b.x, b.y);
+          }
         } else if(tool === 'line'){
+          // Exact segment-segment distance (catches crossing segments).
           hit = segmentNearSegment(draft.start, draft.end, a, b, 20);
         } else if(tool === 'rect'){
-          hit = segInRect(a.x, a.y, b.x, b.y, 8);
+          hit = segmentIntersectsRect(a.x, a.y, b.x, b.y, minX, minY, maxX, maxY);
         } else if(polyBounds){
           const sMinX = Math.min(a.x, b.x), sMaxX = Math.max(a.x, b.x), sMinY = Math.min(a.y, b.y), sMaxY = Math.max(a.y, b.y);
           if(sMaxX >= polyBounds.minX && sMinX <= polyBounds.maxX && sMaxY >= polyBounds.minY && sMinY <= polyBounds.maxY){
-            hit = segInPoly(a.x, a.y, b.x, b.y, 4, pts);
+            hit = segIntersectsPoly(a.x, a.y, b.x, b.y, pts);
           }
         }
       }
@@ -461,8 +458,34 @@
     const x=a.x+t*dx, y=a.y+t*dy;
     return Math.hypot(p.x-x,p.y-y);
   }
+  function segmentSegDist2(ax,ay,bx,by,cx,cy,dx,dy){
+    const ux=bx-ax, uy=by-ay, vx=dx-cx, vy=dy-cy, wx=ax-cx, wy=ay-cy;
+    const a=ux*ux+uy*uy, b=ux*vx+uy*vy, c=vx*vx+vy*vy, d=ux*wx+uy*wy, e=vx*wx+vy*wy;
+    const D=a*c-b*b;
+    let sN, sD=D, tN, tD=D;
+    if(D < 1e-9){ sN=0; sD=1; tN=e; tD=c; }
+    else { sN=(b*e-c*d); tN=(a*e-b*d); if(sN<0){sN=0; tN=e; tD=c;} else if(sN>sD){sN=sD; tN=e+b; tD=c;} }
+    if(tN<0){ tN=0; if(-d<0) sN=0; else if(-d>a) sN=sD; else {sN=-d; sD=a;} }
+    else if(tN>tD){ tN=tD; if((-d+b)<0) sN=0; else if((-d+b)>a) sN=sD; else {sN=(-d+b); sD=a;} }
+    const sc = Math.abs(sN) < 1e-9 ? 0 : sN/sD;
+    const tc = Math.abs(tN) < 1e-9 ? 0 : tN/tD;
+    const dx0 = wx + sc*ux - tc*vx;
+    const dy0 = wy + sc*uy - tc*vy;
+    return dx0*dx0 + dy0*dy0;
+  }
   function segmentNearSegment(a,b,c,d,threshold){
-    return distToSegment(c,a,b) <= threshold || distToSegment(d,a,b) <= threshold || distToSegment(a,c,d) <= threshold || distToSegment(b,c,d) <= threshold;
+    return segmentSegDist2(a.x,a.y,b.x,b.y,c.x,c.y,d.x,d.y) <= threshold*threshold;
+  }
+  function orient(ax,ay,bx,by,cx,cy){ return (bx-ax)*(cy-ay) - (by-ay)*(cx-ax); }
+  function segmentsIntersect(ax,ay,bx,by,cx,cy,dx,dy){
+    const o1=orient(ax,ay,bx,by,cx,cy), o2=orient(ax,ay,bx,by,dx,dy), o3=orient(cx,cy,dx,dy,ax,ay), o4=orient(cx,cy,dx,dy,bx,by);
+    if(((o1>0 && o2<0) || (o1<0 && o2>0)) && ((o3>0 && o4<0) || (o3<0 && o4>0))) return true;
+    const onSeg=(px,py,qx,qy,rx,ry)=> Math.min(px,qx)-1e-9<=rx && rx<=Math.max(px,qx)+1e-9 && Math.min(py,qy)-1e-9<=ry && ry<=Math.max(py,qy)+1e-9;
+    if(Math.abs(o1)<1e-9 && onSeg(ax,ay,bx,by,cx,cy)) return true;
+    if(Math.abs(o2)<1e-9 && onSeg(ax,ay,bx,by,dx,dy)) return true;
+    if(Math.abs(o3)<1e-9 && onSeg(cx,cy,dx,dy,ax,ay)) return true;
+    if(Math.abs(o4)<1e-9 && onSeg(cx,cy,dx,dy,bx,by)) return true;
+    return false;
   }
   function pointInPolygon(p, poly){
     let inside=false;
@@ -472,6 +495,37 @@
       if(intersect) inside=!inside;
     }
     return inside;
+  }
+  function segmentIntersectsRect(ax,ay,bx,by,x0,y0,x1,y1){
+    if((ax>=x0&&ax<=x1&&ay>=y0&&ay<=y1) || (bx>=x0&&bx<=x1&&by>=y0&&by<=y1)) return true;
+    return segmentsIntersect(ax,ay,bx,by,x0,y0,x1,y0) || segmentsIntersect(ax,ay,bx,by,x1,y0,x1,y1)
+        || segmentsIntersect(ax,ay,bx,by,x1,y1,x0,y1) || segmentsIntersect(ax,ay,bx,by,x0,y1,x0,y0);
+  }
+  function segIntersectsPoly(ax,ay,bx,by,pts){
+    if(pointInPolygon({x:ax,y:ay}, pts) || pointInPolygon({x:bx,y:by}, pts)) return true;
+    for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+      if(segmentsIntersect(ax,ay,bx,by, pts[j].x,pts[j].y, pts[i].x,pts[i].y)) return true;
+    }
+    return false;
+  }
+  function circleIntersectsPoly(cx,cy,r,pts,polyBounds){
+    if(polyBounds){
+      if(cx+r < polyBounds.minX || cx-r > polyBounds.maxX || cy+r < polyBounds.minY || cy-r > polyBounds.maxY) return false;
+    }
+    if(pointInPolygon({x:cx,y:cy}, pts)) return true;
+    const r2=r*r;
+    for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+      const vx=pts[i].x-cx, vy=pts[i].y-cy;
+      if(vx*vx+vy*vy <= r2) return true;
+      const ax=pts[j].x, ay=pts[j].y, bx=pts[i].x, by=pts[i].y;
+      const abx=bx-ax, aby=by-ay;
+      const len2=abx*abx+aby*aby;
+      let t = len2 ? ((cx-ax)*abx + (cy-ay)*aby) / len2 : 0;
+      if(t<0) t=0; else if(t>1) t=1;
+      const px=ax+t*abx-cx, py=ay+t*aby-cy;
+      if(px*px+py*py <= r2) return true;
+    }
+    return false;
   }
 
   function pointFromEvent(ev){ return clientToWorld(ev.clientX, ev.clientY, currentCamera()); }
@@ -672,7 +726,7 @@
       const a = nodeById(e.from), b = nodeById(e.to);
       if(!a || !b) continue;
       if (typeof edgePath !== 'function') continue;
-      const d = edgePath(a, b, e);
+      const d = edgePath(a, b, e, null, true);
       if (!d) continue;
       let hit = false;
       if (d.kind === 'quad' && d.cx != null) {
@@ -901,18 +955,22 @@
         const el = typeof document.elementFromPoint === 'function'
           ? document.elementFromPoint(ev.clientX, ev.clientY)
           : null;
-        const nodeT = el?.closest?.('.node') as HTMLElement | null;
-        if(nodeT?.dataset?.id){
+        let nodeId: string | null = (el?.closest?.('.node') as HTMLElement | null)?.dataset?.id || null;
+        let edgeId: string | null = null;
+        if (!nodeId) edgeId = (el?.closest?.('.edge') as HTMLElement | null)?.dataset?.id || null;
+        if (!nodeId && !edgeId && typeof isWebglBackendActive === 'function' && isWebglBackendActive() && typeof graphWebglHitTest === 'function') {
+          const hit = graphWebglHitTest(pointFromEvent(ev));
+          if (hit && hit.type === 'node') nodeId = String(hit.id);
+          else if (hit && hit.type === 'edge') edgeId = String(hit.id);
+        }
+        if(nodeId){
           const combine = effectiveSelectCombine(ev);
-          setSelection([nodeT.dataset.id], [], {type:'node', id:nodeT.dataset.id}, combine);
+          setSelection([nodeId], [], {type:'node', id:nodeId}, combine);
+        } else if(edgeId){
+          const combine = effectiveSelectCombine(ev);
+          setSelection([], [edgeId], {type:'edge', id:edgeId}, combine);
         } else {
-          const edgeT = el?.closest?.('.edge') as HTMLElement | null;
-          if(edgeT?.dataset?.id){
-            const combine = effectiveSelectCombine(ev);
-            setSelection([], [edgeT.dataset.id], {type:'edge', id:edgeT.dataset.id}, combine);
-          } else {
-            deselect();
-          }
+          deselect();
         }
       }
       unregisterPointer(ev);
@@ -933,9 +991,21 @@
       pendingNodeTap = null;
       if(!cancel && !tap.moved && tap.mode === state.mode){
         if(tap.mode === 'node') addNode(tap.x, tap.y);
-        else if(tap.mode === 'edge' && isEmptyCanvasTarget(document.elementFromPoint(ev.clientX, ev.clientY))){
-          const p = pointFromEvent(ev);
-          addConnectedNode(tap.from, p.x, p.y);
+        else if(tap.mode === 'edge'){
+          const elAtPoint = document.elementFromPoint(ev.clientX, ev.clientY);
+          let targetNodeId: string | null = null;
+          if (typeof isWebglBackendActive === 'function' && isWebglBackendActive() && typeof graphWebglHitTest === 'function') {
+            const hit = graphWebglHitTest(pointFromEvent(ev));
+            if (hit && hit.type === 'node') targetNodeId = String(hit.id);
+          } else {
+            targetNodeId = ((elAtPoint as Element | null)?.closest?.('.node') as HTMLElement | null)?.dataset?.id || null;
+          }
+          if (targetNodeId && targetNodeId !== tap.from) {
+            addEdge(tap.from, targetNodeId);
+          } else if (!targetNodeId && isEmptyCanvasTarget(elAtPoint)) {
+            const p = pointFromEvent(ev);
+            addConnectedNode(tap.from, p.x, p.y);
+          }
         }
       }
       unregisterPointer(ev);
@@ -943,8 +1013,16 @@
     }
     if(edgeDraft && ev.pointerId === edgeDraft.pointerId){
       const elAtPoint = cancel ? null : document.elementFromPoint(ev.clientX, ev.clientY);
-      const target = elAtPoint?.closest?.('.node') as HTMLElement | null;
-      const to = target?.dataset.id;
+      let to: string | null | undefined = null;
+      if(!cancel){
+        if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+          const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(pointFromEvent(ev)) : null;
+          if (hit && hit.type === 'node') to = String(hit.id);
+        } else {
+          const target = elAtPoint?.closest?.('.node') as HTMLElement | null;
+          to = target?.dataset.id || null;
+        }
+      }
       const from = edgeDraft.from;
       const wasTap = !edgeDraft.moved && Math.hypot(ev.clientX - edgeDraft.startClientX, ev.clientY - edgeDraft.startClientY) <= 8;
       edgeDraft = null; dragLine.style.display = 'none'; dragLine.setAttribute('d','');
