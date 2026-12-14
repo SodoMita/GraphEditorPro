@@ -1,0 +1,460 @@
+// Real-Chromium regression suite for the opt-in WebGL backend.
+//
+// The jsdom suite (tests/render-backend.test.mjs) drives a *mock* GL context, so
+// it can only prove the code paths run — not that anything is actually
+// rasterised, that camera/hit-test geometry agree with the composited pixels, or
+// that real GL errors, texture limits and context loss behave. These tests run
+// the shipped index.html in Chromium with a real (SwiftShader) WebGL 1 context,
+// decode the composited PNG of the canvas, and assert on real pixels.
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
+import test from 'node:test';
+import { chromium } from 'playwright';
+
+const GRAPH = {
+  version: 2,
+  title: 'webgl-audit',
+  mode: 'select',
+  nodes: [
+    { id: 'n1', label: 'Alpha', x: -220, y: -120, order: 0, shape: 'circle', color: '#0ea5e9', width: 90, height: 60 },
+    { id: 'n2', label: 'Beta', x: 220, y: -120, order: 1, shape: 'square', color: '#22c55e', width: 90, height: 60 },
+    { id: 'n3', label: 'Gamma', x: 0, y: 140, order: 2, shape: 'diamond', color: '#f59e0b', width: 90, height: 60 },
+  ],
+  edges: [
+    { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', weight: '3', label: 'ab', type: '', color: '#94a3b8', strokeStyle: 'solid' },
+    { id: 'e2', from: 'n2', to: 'n3', directed: true, direction: 'directed', weight: '7', label: 'bc', type: '', color: '#f472b6', strokeStyle: 'dashed' },
+    { id: 'e3', from: 'n3', to: 'n1', directed: false, direction: 'undirected', weight: '1', label: '', type: '', color: '#38bdf8' },
+  ],
+  customAttributes: [],
+  graphCustom: {},
+  settings: { renderBackend: 'webgl' },
+};
+
+async function launch(t) {
+  const dir = process.env.BROWSER_DIR;
+  const browser = await chromium.launch(dir ? {
+    executablePath: join(dir, 'chromium'),
+    args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    env: { ...process.env, LD_LIBRARY_PATH: [dir, join(dir, 'lib')].join(':'), FONTCONFIG_FILE: join(dir, 'fonts.conf') },
+  } : { channel: 'chrome', args: ['--enable-unsafe-swiftshader'] });
+  t.after(() => browser.close());
+  return browser;
+}
+
+const settle = (page, frames = 4) => page.evaluate(n => new Promise(res => {
+  let i = 0;
+  const tick = () => (++i >= n ? res() : requestAnimationFrame(tick));
+  requestAnimationFrame(tick);
+}), frames);
+
+/**
+ * Wait for the autosave to reach localStorage. The app debounces writes, so a
+ * fixed number of animation frames is not enough to observe a committed edit.
+ */
+async function savedGraph(page, predicate, timeout = 4000) {
+  const src = predicate.toString();
+  await page.waitForFunction(src => {
+    try {
+      const g = JSON.parse(localStorage.getItem('graph-editor-pro-v2'));
+      return new Function('g', `return (${src})(g)`)(g);
+    } catch { return false; }
+  }, src, { timeout });
+  return page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
+}
+
+async function open(t, { graph = GRAPH, patch = null } = {}) {
+  const browser = await launch(t);
+  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
+  const consoleErrors = [];
+  page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+  page.on('pageerror', e => consoleErrors.push('pageerror: ' + e.message));
+  if (patch) await page.addInitScript(patch);
+  await page.goto(new URL('../../index.html', import.meta.url).href);
+  await page.evaluate(g => localStorage.setItem('graph-editor-pro-v2', JSON.stringify(g)), graph);
+  await page.reload();
+  await page.waitForFunction(() => !!document.querySelector('#graphGlCanvas'));
+  await settle(page);
+  return { page, consoleErrors };
+}
+
+/** Minimal PNG (8-bit RGB/RGBA, non-interlaced) decoder — Playwright screenshots only. */
+function decodePng(buf) {
+  let off = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0;
+  const idat = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0); height = data.readUInt32BE(4);
+      bitDepth = data[8]; colorType = data[9];
+      assert.equal(bitDepth, 8, 'screenshot PNG is 8-bit');
+    } else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  assert.ok(channels, `unsupported PNG color type ${colorType}`);
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const out = Buffer.alloc(height * stride);
+  let prev = Buffer.alloc(stride);
+  let p = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[p++];
+    const line = raw.subarray(p, p + stride); p += stride;
+    const cur = Buffer.from(line);
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? cur[x - channels] : 0;
+      const b = prev[x];
+      const c = x >= channels ? prev[x - channels] : 0;
+      switch (filter) {
+        case 1: cur[x] = (cur[x] + a) & 255; break;
+        case 2: cur[x] = (cur[x] + b) & 255; break;
+        case 3: cur[x] = (cur[x] + ((a + b) >> 1)) & 255; break;
+        case 4: {
+          const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+          const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          cur[x] = (cur[x] + pr) & 255; break;
+        }
+        default: break;
+      }
+    }
+    cur.copy(out, y * stride);
+    prev = cur;
+  }
+  return { width, height, channels, data: out };
+}
+
+const hex = v => [parseInt(v.slice(1, 3), 16), parseInt(v.slice(3, 5), 16), parseInt(v.slice(5, 7), 16)];
+
+/** Screenshot an element and summarise its pixels; optionally locate a colour blob. */
+async function pixels(page, selector, { probeColors = [] } = {}) {
+  const shot = await page.locator(selector).screenshot();
+  const img = decodePng(shot);
+  const { width, height, channels, data } = img;
+  let nonEmpty = 0, total = 0;
+  const hist = new Map();
+  const blobs = new Map(probeColors.map(c => [c, { n: 0, sx: 0, sy: 0 }]));
+  const targets = probeColors.map(c => [c, hex(c)]);
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const i = (y * width + x) * channels;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const a = channels === 4 ? data[i + 3] : 255;
+      total++;
+      // Anything differing from the canvas background is "painted".
+      if (a > 8 && (r > 8 || g > 8 || b > 8)) nonEmpty++;
+      const key = `${r >> 4},${g >> 4},${b >> 4}`;
+      hist.set(key, (hist.get(key) || 0) + 1);
+      for (const [hexKey, [tr, tg, tb]] of targets) {
+        if (Math.abs(r - tr) <= 26 && Math.abs(g - tg) <= 26 && Math.abs(b - tb) <= 26) {
+          const blob = blobs.get(hexKey);
+          blob.n++; blob.sx += x; blob.sy += y;
+        }
+      }
+    }
+  }
+  const found = {};
+  for (const [k, v] of blobs) found[k] = v.n ? { count: v.n, x: Math.round(v.sx / v.n), y: Math.round(v.sy / v.n) } : null;
+  return { width, height, nonEmpty, total, distinct: hist.size, blobs: found, hist };
+}
+
+const backend = page => page.evaluate(() => ({
+  select: document.getElementById('renderBackendSelect')?.value,
+  status: document.getElementById('renderBackendStatus')?.textContent || '',
+  wrapClass: document.getElementById('canvasWrap')?.className || '',
+  canvasDisplay: getComputedStyle(document.getElementById('graphGlCanvas')).display,
+  a11y: document.getElementById('graphA11yLayer')?.textContent || '',
+  svgNodes: document.querySelectorAll('#nodesLayer .node').length,
+  svgEdges: document.querySelectorAll('#edgesLayer .edge').length,
+}));
+
+const glFlags = page => page.evaluate(() => {
+  const c = document.getElementById('graphGlCanvas');
+  const gl = c.getContext('webgl');
+  let err = -1;
+  if (gl) err = gl.getError();
+  return { glError: err, lost: gl ? gl.isContextLost() : true, w: c.width, h: c.height };
+});
+
+test('webgl: backend activates, canvas is visible, real pixels are rasterised', async t => {
+  const { page, consoleErrors } = await open(t);
+  const b = await backend(page);
+  assert.equal(b.select, 'webgl');
+  assert.match(b.wrapClass, /webgl-active/);
+  assert.equal(b.canvasDisplay, 'block', 'GL canvas must be visible in webgl mode');
+  assert.equal(b.svgNodes, 0, 'no per-node SVG DOM in webgl mode');
+  assert.match(b.a11y, /Graph \(WebGL\): 3 nodes, 3 edges/);
+
+  const flags = await glFlags(page);
+  assert.equal(flags.glError, 0, 'no GL error after rendering');
+  assert.equal(flags.lost, false);
+
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9', '#22c55e', '#f59e0b'] });
+  assert.ok(px.nonEmpty > px.total * 0.02, `expected the canvas to be painted, got ${px.nonEmpty}/${px.total}`);
+  assert.ok(px.distinct >= 4, `expected several distinct colours, got ${px.distinct}`);
+  assert.ok(px.blobs['#0ea5e9']?.count > 50, 'circle node fill (Alpha, #0ea5e9) is on screen');
+  assert.ok(px.blobs['#22c55e']?.count > 50, 'square node fill (Beta, #22c55e) is on screen');
+  assert.ok(px.blobs['#f59e0b']?.count > 50, 'diamond node fill (Gamma, #f59e0b) is on screen');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: node hit-testing/selection agrees with the painted pixels', async t => {
+  const { page, consoleErrors } = await open(t);
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#f59e0b'] });
+  const blob = px.blobs['#f59e0b'];
+  assert.ok(blob, 'Gamma is painted');
+  // Click exactly where Gamma was painted. (Screenshot is 1:1 with CSS px here.)
+  await page.mouse.move(box.x + blob.x, box.y + blob.y);
+  await page.mouse.down();
+  await settle(page, 2);
+  await page.mouse.up();
+  await settle(page, 4);
+
+  const sel = await page.evaluate(() => ({
+    panel: document.getElementById('selectionPanel')?.textContent || '',
+    a11y: document.getElementById('graphA11yLayer')?.textContent || '',
+  }));
+  assert.match(sel.a11y, /Selected: 1 nodes/, 'geometry hit-test selected the node under the cursor');
+  assert.match(sel.panel, /Gamma|Label|Type/i, 'selection panel describes the clicked node');
+
+  // Drag it and confirm the pixels move with the drag (retained-buffer path).
+  await page.mouse.move(box.x + blob.x, box.y + blob.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + blob.x + 140, box.y + blob.y + 60, { steps: 10 });
+  await page.mouse.up();
+  await settle(page, 4);
+  const moved = await pixels(page, '#graphGlCanvas', { probeColors: ['#f59e0b'] });
+  assert.ok(moved.blobs['#f59e0b'], 'dragged node still painted');
+  assert.ok(moved.blobs['#f59e0b'].x > blob.x + 60, `node followed the drag (${blob.x} -> ${moved.blobs['#f59e0b'].x})`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
+  const { page, consoleErrors } = await open(t);
+  const box = await page.locator('#canvasWrap').boundingBox();
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 180, cy + 90, { steps: 12 });
+  await page.mouse.up();
+  await settle(page, 4);
+  const afterPan = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(afterPan.nonEmpty > 0, 'graph still painted after pan');
+  assert.ok(afterPan.blobs['#0ea5e9'], 'nodes still painted after pan');
+  assert.equal((await glFlags(page)).glError, 0);
+
+  // "Coverage" must be measured in node-coloured pixels, not in non-empty
+  // pixels: the grid now paints the whole viewport, so a non-empty count is
+  // saturated at 100% and cannot grow with zoom.
+  const blueBefore = afterPan.blobs['#0ea5e9'].count;
+  for (let i = 0; i < 5; i++) await page.mouse.wheel(0, -240);
+  await settle(page, 4);
+  const zoomedIn = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(zoomedIn.blobs['#0ea5e9'], 'nodes still painted after zooming in');
+  assert.ok(zoomedIn.blobs['#0ea5e9'].count > blueBefore, `zoom in enlarges node coverage (${blueBefore} -> ${zoomedIn.blobs['#0ea5e9']?.count})`);
+
+  // Zoom out far enough to cross the LOD threshold (shape radius < 3px). The
+  // wheel step is viewport/camera dependent, so drive until the summary reports
+  // LOD rather than guessing a step count (14 steps stopped just short).
+  for (let i = 0; i < 40; i++) {
+    await page.mouse.wheel(0, 240);
+    await settle(page, 2);
+    const summary = await page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+    if (/zoomed out/i.test(summary)) break;
+  }
+  await settle(page, 4);
+  const zoomedOut = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(zoomedOut.nonEmpty > 0, 'zoomed-out LOD still paints');
+  const b = await backend(page);
+  assert.match(b.a11y, /zoomed out/i, 'LOD mode reported in the a11y summary');
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: matrix and edge list use canvas renderers with working cell editing', async t => {
+  const { page, consoleErrors } = await open(t);
+  await page.click('[data-view-btn="graph"]'); // hide graph, show matrix+edges
+  await settle(page, 6);
+  const hosts = await page.evaluate(() => ({
+    matrixCanvas: !!document.querySelector('#matrixHost canvas.matrix-canvas'),
+    edgeCanvas: !!document.querySelector('#edgeListHost canvas.edge-list-canvas'),
+    matrixRole: document.querySelector('#matrixHost canvas.matrix-canvas')?.getAttribute('role'),
+    edgeRole: document.querySelector('#edgeListHost canvas.edge-list-canvas')?.getAttribute('role'),
+    domTables: document.querySelectorAll('#matrixHost table').length,
+  }));
+  assert.ok(hosts.matrixCanvas, 'matrix canvas renderer active');
+  assert.ok(hosts.edgeCanvas, 'edge list canvas renderer active');
+  assert.equal(hosts.matrixRole, 'grid');
+  assert.equal(hosts.edgeRole, 'grid');
+  assert.equal(hosts.domTables, 0, 'no DOM table in canvas mode');
+
+  const matrixPx = await pixels(page, '#matrixHost canvas.matrix-canvas', { probeColors: [] });
+  assert.ok(matrixPx.nonEmpty > matrixPx.total * 0.2, 'matrix canvas is painted');
+  const edgePx = await pixels(page, '#edgeListHost canvas.edge-list-canvas', { probeColors: [] });
+  assert.ok(edgePx.nonEmpty > edgePx.total * 0.2, 'edge-list canvas is painted');
+
+  // Keyboard edit: create an edge in an empty cell. The canvas is scrolled into
+  // view first: the matrix host sits below the graph, and Chromium parks focus
+  // scroll in a way that can leave the overlay input outside the viewport.
+  await page.evaluate(() => {
+    const c = document.querySelector('#matrixHost canvas.matrix-canvas');
+    c.scrollIntoView({ block: 'center' });
+    c.focus();
+  });
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await settle(page, 3);
+  const editorVisible = await page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return !!ed && getComputedStyle(ed).display !== 'none';
+  });
+  const dbgOpen = await page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return { display: getComputedStyle(ed).display, focused: document.activeElement === ed, rect: ed.getBoundingClientRect().toJSON(), value: ed.value };
+  });
+  assert.ok(editorVisible, 'matrix overlay editor opened');
+  const dbgAfterType = await page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return { value: ed?.value, focused: document.activeElement === ed };
+  });
+  await page.keyboard.type('4');
+  const dbgAfterType2 = await page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return { value: ed?.value, focused: document.activeElement === ed };
+  });
+  await page.keyboard.press('Enter');
+  await settle(page, 6);
+  const editorAfter = await page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return {
+      value: ed?.value,
+      display: ed ? getComputedStyle(ed).display : null,
+      live: document.querySelector('#matrixHost .visually-hidden')?.textContent,
+      activeRect: ed ? ed.getBoundingClientRect().toJSON() : null,
+    };
+  });
+  const saved = await savedGraph(page, g => (g.edges || []).some(e => e.weight === '4'));
+  const edges = saved.edges;
+  assert.ok(edges.length >= 4, 'graph edges preserved and the edited cell created one');
+  assert.ok(edges.some(e => e.weight === '4'), `edited weight persisted ${JSON.stringify({ dbgOpen, dbgAfterType, dbgAfterType2, editorAfter, edges: edges.map(e => [e.id, e.weight]) })} (got ${JSON.stringify(edges.map(e => [e.id, e.weight]))})`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: context loss falls back to SVG and restores without data loss', async t => {
+  const { page } = await open(t);
+  const before = await page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
+  await page.evaluate(() => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const gl = canvas.getContext('webgl');
+    window.__loseExt = gl.getExtension('WEBGL_lose_context');
+    window.__loseExt.loseContext();
+  });
+  await settle(page, 8);
+  const afterLoss = await backend(page);
+  assert.equal(afterLoss.select, 'webgl', 'user preference is preserved');
+  assert.match(afterLoss.wrapClass, /svg-active/, 'fell back to SVG rendering');
+  assert.ok(afterLoss.svgNodes >= 3, 'SVG nodes repainted after fallback');
+  assert.match(afterLoss.status, /lost|SVG/i);
+  const svgPx = await pixels(page, '#canvasWrap', { probeColors: ['#0ea5e9'] });
+  assert.ok(svgPx.blobs['#0ea5e9'], 'SVG fallback shows the nodes');
+
+  await page.evaluate(() => window.__loseExt.restoreContext());
+  await settle(page, 10);
+  const afterRestore = await backend(page);
+  assert.match(afterRestore.wrapClass, /webgl-active/, 'restored the WebGL backend');
+  const restoredPx = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(restoredPx.nonEmpty > 0, 'graph repainted in WebGL after restore');
+  const after = await page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
+  assert.deepEqual(after.nodes, before.nodes);
+  assert.deepEqual(after.edges, before.edges);
+});
+
+test('webgl: degrades gracefully when WebGL is unavailable', async t => {
+  const browser = await launch(t);
+  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 } });
+  await page.addInitScript(() => {
+    const orig = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      if (type === 'webgl' || type === 'experimental-webgl') return null;
+      return orig.call(this, type, ...rest);
+    };
+  });
+  await page.goto(new URL('../../index.html', import.meta.url).href);
+  await page.evaluate(g => localStorage.setItem('graph-editor-pro-v2', JSON.stringify(g)), GRAPH);
+  await page.reload();
+  await settle(page, 6);
+  const b = await backend(page);
+  assert.match(b.wrapClass, /svg-active/);
+  assert.ok(b.svgNodes >= 3, 'SVG backend used when WebGL is missing');
+  assert.match(b.status, /not available|SVG/i);
+  assert.equal(await page.evaluate(() => document.querySelectorAll('#matrixHost table').length), 1, 'matrix stays a DOM table');
+});
+
+test('webgl: large graph paints without GL errors', async t => {
+  const N = 220;
+  const big = { ...GRAPH, nodes: [], edges: [], settings: { ...GRAPH.settings } };
+  for (let i = 0; i < N; i++) {
+    big.nodes.push({ id: `n${i}`, label: `N${i}`, x: (i % 20) * 90 - 900, y: Math.floor(i / 20) * 70 - 350, order: i, shape: 'circle', color: '#0ea5e9', width: 60, height: 44 });
+  }
+  for (let i = 0; i < N; i++) {
+    big.edges.push({ id: `e${i}`, from: `n${i}`, to: `n${(i * 7 + 3) % N}`, directed: true, direction: 'directed', weight: '', label: '' });
+  }
+  const { page, consoleErrors } = await open(t, { graph: big });
+  assert.equal((await glFlags(page)).glError, 0);
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(px.nonEmpty > px.total * 0.03, 'large graph painted');
+  assert.ok(px.blobs['#0ea5e9'].count > 50, 'nodes painted');
+  assert.match((await backend(page)).a11y, new RegExp(`${N} nodes, ${N} edges`));
+  assert.deepEqual(consoleErrors, []);
+});
+
+/**
+ * The render-backend picker lives inside a collapsed <details>, so Playwright
+ * reports it as "not visible" until the settings group is expanded. Opening it
+ * through the DOM avoids depending on the summary's click target.
+ */
+async function openBackendSelect(page) {
+  // The picker lives in the tools sidebar, which is hidden until the Settings
+  // tab is active; the rendering-backend <details> is also collapsed by default.
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.evaluate(() => {
+    const sel = document.getElementById('renderBackendSelect');
+    for (let el = sel; el; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true;
+    }
+  });
+  await page.locator('#renderBackendSelect').waitFor({ state: 'visible', timeout: 5000 });
+}
+
+test('webgl: settings toggle reverts to SVG and back, and persists across reload', async t => {
+  const { page, consoleErrors } = await open(t);
+  await openBackendSelect(page);
+  await page.selectOption('#renderBackendSelect', 'svg');
+  await settle(page, 4);
+  let b = await backend(page);
+  assert.match(b.wrapClass, /svg-active/);
+  assert.ok(b.svgNodes >= 3);
+
+  await page.selectOption('#renderBackendSelect', 'webgl');
+  await settle(page, 4);
+  b = await backend(page);
+  assert.match(b.wrapClass, /webgl-active/);
+  await page.reload();
+  await page.waitForFunction(() => !!document.querySelector('#graphGlCanvas'));
+  await settle(page, 6);
+  b = await backend(page);
+  assert.equal(b.select, 'webgl', 'preference persisted');
+  assert.match(b.wrapClass, /webgl-active/, 'restored directly into WebGL on boot');
+  assert.deepEqual(consoleErrors, []);
+});

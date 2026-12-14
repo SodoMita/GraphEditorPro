@@ -980,3 +980,17 @@
         width:calc(2 * var(--split-half)); height:auto; cursor:col-resize;
       }
     }
+    /* WebGL mode paints the graph on #graphGlCanvas, which sits above the SVG
+       (needed for the SVG hit shapes). The transparent SVG must therefore stay
+       ABOVE the GL canvas so the canvas keeps DOM focus: every canvas keyboard
+       shortcut (undo, delete, arrow nudge, tool hotkeys) is a document/window
+       listener that ignores events from an unfocused body. Without this, the
+       first Tab out of the canvas left nothing focusable in the graph area. */
+    .canvas-wrap.webgl-active #graphCanvas{z-index:2}
+    /* WebGL has no SVG node/edge elements to inherit `cursor:grab` /
+       `cursor:pointer` from, so hovering a painted node looked like empty
+       canvas. The hit layer toggles these classes from graphWebglHitTest (see
+       the pointermove handler); empty canvas keeps `auto`. */
+    .canvas-wrap.webgl-hover-node #graphCanvas{cursor:grab}
+    .canvas-wrap.webgl-hover-edge #graphCanvas{cursor:pointer}
+    .canvas-wrap.webgl-hover-node.dragging-active #graphCanvas{cursor:grabbing}

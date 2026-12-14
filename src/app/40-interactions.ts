@@ -811,8 +811,25 @@
     // Node creation is intentionally handled only by Node-mode pointerdown/tap.
     // This avoids accidental nodes from double-clicks in selection tools or edge mode.
   });
+  // Cursor affordance for the WebGL backend. Node/edge DOM supplies the SVG
+  // backend's `grab`/`pointer` cursors, but WebGL paints into a canvas and the
+  // hit layer is one transparent <svg>, so hovering a node used to look exactly
+  // like hovering empty canvas. The classes are toggled only when the hit
+  // identity changes, so a plain hover costs one hit test per moved cell.
+  let webglHoverKey = '';
+  function updateWebglHoverCursor(ev){
+    if(typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
+    if(drag || gizmoDrag || pan || pinch || edgeDraft || selectDraft) return;
+    const hit = graphWebglHitTest(pointFromEvent(ev));
+    const key = hit ? `${hit.type}:${hit.id}` : '';
+    if(key === webglHoverKey) return;
+    webglHoverKey = key;
+    toggleClass(canvasWrap, 'webgl-hover-node', !!hit && hit.type === 'node');
+    toggleClass(canvasWrap, 'webgl-hover-edge', !!hit && hit.type === 'edge');
+  }
   canvasWrap.addEventListener('pointermove', ev => {
     updatePointer(ev);
+    updateWebglHoverCursor(ev);
     if(!pinch && !pan && !selectDraft && !pendingNodeTap && !singleSweep && !edgeDraft && !gizmoDrag && !drag) return;
     // A pending wheel-zoom distorts clientToWorld (the device camera is the
     // preview, not state.viewBox). Commit it before active gesture math.

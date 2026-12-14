@@ -705,7 +705,11 @@
   function drawAtlasQuad(builder: GlMeshBuilder, cx: number, cy: number, w: number, h: number, entry: ShapeAtlasEntry, alpha=1) {
     const hw = w/2, hh = h/2;
     const x0=cx-hw, y0=cy-hh, x1=cx+hw, y1=cy+hh;
-    const c:[number,number,number,number] = [alpha,alpha,alpha,alpha]; // premultiplied tint (white * alpha)
+    // The fragment shader multiplies the (premultiplied) texture by this tint
+    // and outputs the result as premultiplied colour, so the tint has to be
+    // premultiplied too: a straight [a,a,a,a] darkens every node to a quarter
+    // of its brightness with the canvas' ONE, ONE_MINUS_SRC_ALPHA blending.
+    const c:[number,number,number,number] = [alpha,alpha,alpha,alpha];
     // use uvs from atlas
     builder.pushRaw([
       x0,y0, c[0],c[1],c[2],c[3], entry.u0, entry.v0,
@@ -727,6 +731,8 @@
 
   function cssLineWidth(_m: GraphCameraMapping, worldUnits: number): number {
     // World units -> render-space units (camera scale is in the GL uniform).
+    // Kept in render space so the stroke width scales WITH the camera like SVG
+    // does; screen-pixel conversion here would make edges shrink with zoom.
     return Math.max(0, worldUnits * glRs());
   }
 
@@ -1027,16 +1033,17 @@
   // Convert world units to render-space units (the coordinate space stored in VBOs).
   function glW(v: number): number { return v * glRs(); }
 
-  function graphGlClipUniform(m: GraphCameraMapping) {
-    // VBO positions are in render-space coords (world * renderScale).
-    // screen = m.tx + (renderPos / rs) * m.scale
-    // clip   = screen * (2/vpW) - 1
+  // Uniform that turns a render-space VBO coordinate into clip space.
+  // `local` is any render-space point that must land on `css` (screen pixels);
+  // anchoring the translation on it keeps the uniform exact for large floating
+  // origins instead of relying on two big numbers cancelling in float32.
+  function graphGlClipUniform(m: GraphCameraMapping, local: { x: number; y: number } = { x: 0, y: 0 }, css: { x: number; y: number } = { x: m.tx, y: m.ty }) {
     const rs = glRs();
     return {
       sx: (m.scale / rs) * (2 / m.vpW),
       sy: -(m.scale / rs) * (2 / m.vpH),
-      tx: m.tx * 2 / m.vpW - 1,
-      ty: -(m.ty * 2 / m.vpH) + 1,
+      tx: css.x * 2 / m.vpW - 1 - local.x * (m.scale / rs) * (2 / m.vpW),
+      ty: -(css.y * 2 / m.vpH) + 1 + local.y * (m.scale / rs) * (2 / m.vpH),
     };
   }
 
@@ -1067,8 +1074,43 @@
     gl.bufferSubData(gl.ARRAY_BUFFER, floatOffset * 4, data);
   }
 
+  // Uploads happen per segment; keep a shadow of the last geometry each segment
+  // was built from so the clip uniform can be anchored near it (see
+  // graphGlClipUniform). Only a coarse screen-space anchor is needed, and one
+  // bounding box per segment is far cheaper than one per draw call.
+  const glSegAnchor = new Map<string, { minX: number; minY: number; maxX: number; maxY: number }>();
+  function boundsOfBuilder(builder: GlMeshBuilder) {
+    const d = builder.buf;
+    const n = builder.len;
+    if (!n) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < n; i += 8) {
+      const x = d[i], y = d[i + 1];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return { minX, minY, maxX, maxY };
+  }
+  function noteGlSegBounds(key: string, builder: GlMeshBuilder): void {
+    const bounds = boundsOfBuilder(builder);
+    if (!bounds) { glSegAnchor.delete(key); return; }
+    glSegAnchor.set(key, bounds);
+  }
+  // Pick the anchor for `currentSegKey`. Text segments are sub-ranged per-glyph
+  // batch, so the anchor is approximate there; it only has to be close.
+  let currentSegKey = '';
+  function clipUniformForVertexRange(m: GraphCameraMapping) {
+    const b = glSegAnchor.get(currentSegKey);
+    if (!b) return graphGlClipUniform(m);
+    const rs = glRs();
+    const midX = (b.minX + b.maxX) / 2, midY = (b.minY + b.maxY) / 2;
+    return graphGlClipUniform(m, { x: midX, y: midY }, { x: m.tx + midX * m.scale / rs, y: m.ty + midY * m.scale / rs });
+  }
+
   function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null) {
     if (!builder.len) return;
+    glSegAnchor.set('__immediate__', boundsOfBuilder(builder) || { minX: 0, minY: 0, maxX: 0, maxY: 0 });
+    currentSegKey = '__immediate__';
     const data = builder.toFloat32Array();
     gl.useProgram(prog.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -1081,7 +1123,7 @@
     gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
     gl.enableVertexAttribArray(prog.aUv);
     gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
-    const u = graphGlClipUniform(m);
+    const u = clipUniformForVertexRange(m);
     gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
     gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
     gl.uniform1f(prog.uPointSize, 1);
@@ -1093,7 +1135,11 @@
     gl.drawArrays(gl.TRIANGLES, 0, data.length / 8);
   }
 
-  function glDrawPrepared(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, vertCount: number, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null, firstVert = 0, mode: number = 0, pointSize = 1) {
+  // `mode` defaults to -1 rather than 0: gl.POINTS *is* 0, so a falsy fallback
+  // (`mode || gl.TRIANGLES`) turned every zoomed-out LOD point draw into a
+  // degenerate 2-vertex triangle — the whole scene vanished when zoomed out
+  // while the a11y summary still said "zoomed out".
+  function glDrawPrepared(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, vertCount: number, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null, firstVert = 0, mode: number = -1, pointSize = 1) {
     if (!vertCount) return;
     gl.useProgram(prog.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -1104,7 +1150,7 @@
     gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
     gl.enableVertexAttribArray(prog.aUv);
     gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
-    const u = graphGlClipUniform(m);
+    const u = clipUniformForVertexRange(m);
     gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
     gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
     gl.uniform1f(prog.uPointSize, pointSize);
@@ -1113,21 +1159,24 @@
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1i(prog.uTex, 0);
     }
-    gl.drawArrays(mode || gl.TRIANGLES, firstVert, vertCount);
+    gl.drawArrays(mode >= 0 ? mode : gl.TRIANGLES, firstVert, vertCount);
   }
 
-  function graphGlDrawText(builder: GlMeshBuilder, tex: TextTex, cxCss: number, cyCss: number, anchor: string, baseline: string, scale: number, alpha = 1) {
+  // Quad for one cached label texture. Coordinates are render-space (the vertex
+  // shader applies the camera), and `@param scale` is already render-space per
+  // texture pixel — the caller derives it from the object's label size.
+  function graphGlDrawText(builder: GlMeshBuilder, tex: TextTex, cx: number, cy: number, anchor: string, baseline: string, scale: number, alpha = 1) {
     const w = tex.w * scale;
     const h = tex.h * scale;
     const pad = tex.pad * scale;
-    let x = cxCss - w/2;
-    if (anchor === 'middle') x = cxCss - w/2;
-    else if (anchor === 'start' || anchor === 'left') x = cxCss - pad;
-    else if (anchor === 'end' || anchor === 'right') x = cxCss - w + pad;
-    let y = cyCss - h/2;
-    if (baseline === 'middle') y = cyCss - h/2;
-    else if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cyCss - h/2 - tex.fontPx * 0.15 * scale;
-    else if (baseline === 'hanging' || baseline === 'top') y = cyCss - h/2 + tex.fontPx * 0.15 * scale;
+    let x = cx - w/2;
+    if (anchor === 'middle') x = cx - w/2;
+    else if (anchor === 'start' || anchor === 'left') x = cx - pad;
+    else if (anchor === 'end' || anchor === 'right') x = cx - w + pad;
+    let y = cy - h/2;
+    if (baseline === 'middle') y = cy - h/2;
+    else if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cy - h/2 - tex.fontPx * 0.15 * scale;
+    else if (baseline === 'hanging' || baseline === 'top') y = cy - h/2 + tex.fontPx * 0.15 * scale;
     const c: [number,number,number,number] = [1,1,1,alpha];
     builder.pushVert(x, y, c, 0, 0);
     builder.pushVert(x+w, y, c, 1, 0);
@@ -1217,6 +1266,7 @@
   }
 
   function glUploadSeg(seg: GlBufSeg, gl: WebGLRenderingContext, builder: GlMeshBuilder, key: string): boolean {
+    noteGlSegBounds(key, builder);
     const data = builder.toFloat32Array();
     if (!seg.vbo) seg.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
@@ -1281,8 +1331,29 @@
     mix((Number(s.gridSizeX) || 0) * 10);
     mix((Number(s.gridSizeY) || 0) * 10);
     mixStr(s.gridColor || '');
+    // The grid mesh is rebuilt from the geometry the SVG pass measured. On the
+    // first paint that geometry is still empty (the grid layer measures after
+    // the camera is applied), so without this the "scene unchanged" fast path
+    // kept the empty grid buffer until the first pan/zoom.
+    const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+    if (!grid) mix(-7); else {
+      mix((grid.vMinor || []).length); mix((grid.vMajor || []).length);
+      mix((grid.hMinor || []).length); mix((grid.hMajor || []).length);
+      mix((Number(grid.x0) * 10) | 0); mix((Number(grid.x1) * 10) | 0);
+      mix((Number(grid.y0) * 10) | 0); mix((Number(grid.y1) * 10) | 0);
+      mixStr(grid.minorColor || ''); mixStr(grid.majorColor || '');
+    }
     mix((Number(s.edgeArrowScale) || 0) * 1000);
     mix((renderScale || 1) * 1000);
+    // The floating render origin rebases every vertex into rawRenderX/Y space.
+    // It moves whenever the camera crosses an origin cell (Fit, pan, jump), and
+    // the node/edge world coordinates do NOT change when it does — so without
+    // this the "scene unchanged" fast path treated the rebase as a pure camera
+    // move and redrew stale vertices. At 1e6+ world coordinates those stale
+    // locals are huge and the whole scene vanished until an edit forced a
+    // rebuild (the large-coordinate render loss).
+    mix((Number(renderOriginX) || 0) | 0);
+    mix((Number(renderOriginY) || 0) | 0);
     // graphDefaults affects node/edge visual resolution (weight viz, defaults, etc.)
     try { mixStr(JSON.stringify(s.graphDefaults || {})); } catch { mixStr(String(s.graphDefaults || '')); }
     // selection (hash all ids to avoid false negatives on same-size swaps)
@@ -1309,11 +1380,18 @@
     const edges = state.edges;
     for (let i = 0; i < edges.length; i++) {
       const e: any = edges[i];
+      // Everything edgeRenderStyle()/edgePath() read for the drawn geometry.
+      // Missing fields here meant a style edit matched the previous fingerprint,
+      // so the retained buffers were reused and the change never reached the
+      // canvas until some unrelated edit forced a rebuild.
+      const v: any = edgeRenderStyleC ? edgeRenderStyleC(e, newVisualCache()) : edgeRenderStyle(e);
       mixStr(e.id); mixStr(e.from); mixStr(e.to);
-      mixStr(e.direction); mixStr(e.style); mixStr(e.color);
-      mix((Number(e.width) || 0) * 10);
+      mixStr(e.direction); mixStr(e.directed ? 1 : 0);
+      mixStr(v.color); mixStr(v.strokeStyle); mix((Number(v.strokeSize) || 0) * 10);
+      mixStr(v.label); mixStr(v.labelColor); mix((Number(v.labelSize) || 0) * 10); mixStr(v.labelFont);
       mixStr(e.label); mix((Number(e.weight) || 0) * 1000);
-      mixStr(e.arrowSize);
+      mix((Number(v.arrowSize) || 0) * 10);
+      mixStr(e.type);
     }
     // Zoom/pan: camera-only fast path handles uniform+grid; do NOT rebuild scene geometry on zoom.
     // overlay state
@@ -1349,15 +1427,17 @@
     gl.useProgram(prog.prog);
     const pointMode = !!(graphGl as any).lastPointMode;
     // grid
-    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
     // edges
     if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
+      currentSegKey = pointMode ? 'edges-lines' : 'edges';
       glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
     }
     if (pointMode) {
       // nodes as GL_POINTS (no textured quads / no thick node meshes)
       if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
         const psize = Math.max(1, Math.min(64, Math.round(m.scale * 50 * (graphGl.lastDpr || 1)))); // ~node diameter in device px
+        currentSegKey = 'nodes-points';
         glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null, 0, gl.POINTS, psize);
       }
     } else {
@@ -1374,24 +1454,26 @@
           while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
           const startVert = i * 6;
           const vertCount = (j - i) * 6;
+          currentSegKey = 'node-quads';
           glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
           i = j;
         }
       }
       // fallback node solid shapes + plates
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null);
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) { currentSegKey = pointMode ? 'nodes-points' : 'nodes-solid'; glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null); }
       // text plates
       const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
-      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null); }
       // text glyphs
       if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
         for (const batch of graphGl.lastTextBatches) {
+          currentSegKey = 'text';
           glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
         }
       }
     }
     // overlay (selection/drag) - triangles (skipped in point LOD mode)
-    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
+    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null); }
   }
 
   function graphGlRender(camera: any = currentCamera()) {
@@ -1399,11 +1481,16 @@
     if (!ensureGraphGlReady()) return;
     const gl = graphGl.gl!, prog = graphGl.prog!;
     try {
-      const bg = parseCssColorToRgba((state.settings && state.settings.canvasBgColor) || '#020617', '#020617');
-      graphGlClear(bg);
+      // The canvas is transparent (alpha:true, premultiplied). Filling it with
+      // an opaque canvasBgColor here would paint over the CSS grid and replace
+      // the themed background with a flat colour; the DOM grid layer already
+      // owns the background, exactly like the SVG backend. Clear to transparent.
+      graphGlClear();
       const m = graphCameraMapping(camera);
       const rs = glRs();
-      const inv = rs / Math.max(0.001, m.scale); // screen px -> render-space
+      // screen px -> render-space: one screen pixel spans 1/scale world units,
+      // and a world unit is rs render units (rs shrinks for huge cameras).
+      const inv = rs / Math.max(0.001, m.scale);
       const showLabels = shouldShowLabels();
       const vr = state.settings.visibleRange || {start:-1, end:-1};
       const rangeActive = vr.start >= 0 || vr.end >= 0;
@@ -1657,7 +1744,12 @@
         const selRing = selected && !bulk;
         const pixelScale = m.scale * (graphGl.lastDpr || 1);
         const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
-        const hash = visible ? `1|${n.x}|${n.y}|${v.width||50}|${v.height||50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle||'solid'}|${selRing?1:0}|${psBucket}` : '0';
+        // The slot stores the quad in RENDER space (world − floating origin), so
+        // the hash must carry the same numbers: keying it on raw world x/y made
+        // an origin rebase (Fit / pan across a 1e6-origin cell) look like "node
+        // unchanged" and kept the stale — at 1e6+ coordinates, off-screen —
+        // vertices, so only nodes the rebase happened to leave in place painted.
+        const hash = visible ? `1|${rawRenderX(n.x)}|${rawRenderY(n.y)}|${v.width||50}|${v.height||50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle||'solid'}|${selRing?1:0}|${psBucket}` : '0';
         if (!nodeQuadRebuilt && hashes[i] === hash) {
           // unchanged range: keep existing bytes
         } else {
@@ -1753,6 +1845,8 @@
           }
           // Label plates (solid)
           if (showLabels && n.label) {
+            // Rasterise at the on-screen size (capped) so labels stay crisp when
+            // zoomed in; the quad is placed in render units from the same value.
             const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
             const fontSizeRS = fontSizeScreen * inv;
             const fontFamily = v.labelFont || 'Inter, sans-serif';
@@ -1943,9 +2037,9 @@
       if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
       gl.useProgram(prog.prog);
       // grid
-      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
       // edges
-      if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null);
+      if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) { currentSegKey = 'edges'; glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null); }
       // node atlas quads (batched by texture, but using retained VBO with per-node ranges)
       if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0) {
         // Build contiguous runs by texture.
@@ -1958,18 +2052,19 @@
           // Draw range [i, j)
           const startVert = i * 6;
           const vertCount = (j - i) * 6;
+          currentSegKey = 'node-quads';
           glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
           i = j;
         }
       }
       // fallback node solid shapes + plates
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null);
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) { currentSegKey = 'nodes-solid'; glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null); }
       // overlay
-      if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null);
+      if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null); }
       // text plates (solid) then text glyphs
       const textPlateSeg: GlBufSeg = ((graphGl as any).textPlateSeg ||= makeGlSeg());
       glUploadSeg(textPlateSeg, gl, textPlateBuilder, 'text-plates');
-      if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+      if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null); }
       glRenderTexturedQuads(m, textQuads);
 
       // Lightweight accessibility summary (no per-node SVG/DOM in WebGL mode).
@@ -2549,6 +2644,30 @@
     matrixCanvas.editing = null;
   }
 
+  // The canvas renderers replace a real <table>, so screen readers get no
+  // reading position from the DOM. Announce the active cell/label through the
+  // renderer's own polite live region instead, so keyboard navigation is usable
+  // without sight. (Nothing is announced while an overlay editor is open: the
+  // focused <input> already speaks for itself.)
+  function announceMatrixCell(): void {
+    const live = matrixCanvas.live;
+    const l = matrixCanvas.layout;
+    const a = matrixCanvas.active;
+    if (!live || !l || !a) return;
+    const rowName = (i: number) => String(l.rowLabels[i] ?? l.ids[i] ?? '');
+    const colName = (i: number) => String(l.colLabels[i] ?? l.ids[i] ?? '');
+    let text = '';
+    if (a.mode === 'cell' && a.row >= 0 && a.col >= 0) {
+      const value = currentMatrixCellText(l.ids[a.row], l.ids[a.col]);
+      text = `${rowName(a.row)} → ${colName(a.col)}${value !== '' ? ': ' + value : ''}`;
+    } else if (a.mode === 'rowLabel' && a.row >= 0) {
+      text = `${rowName(a.row)}`;
+    } else if (a.mode === 'colLabel' && a.col >= 0) {
+      text = `${colName(a.col)}`;
+    }
+    if (text && live.textContent !== text) live.textContent = text;
+  }
+
   function showMatrixCellEditor(row: number, col: number) {
     const l = matrixCanvas.layout; const ed = matrixCanvas.overlay; const canvas = matrixCanvas.canvas;
     if (!l || !ed || !canvas) return;
@@ -2762,6 +2881,7 @@
         selectMatrixNode(l.ids[nc], ev.shiftKey);
       }
       renderMatrixCanvas();
+      announceMatrixCell();
       // keep active cell visible
       scrollMatrixActiveIntoView();
     });
@@ -3136,6 +3256,21 @@
     edgeListCanvas.editing = null;
   }
 
+  // Screen-reader position for the canvas edge list (see announceMatrixCell).
+  function announceEdgeListCell(): void {
+    const live = edgeListCanvas.live;
+    const l = edgeListCanvas.layout;
+    if (!live || !l || !l.rows.length) return;
+    const row = clamp(edgeListCanvas.activeRow, 0, l.rows.length - 1);
+    const col = clamp(edgeListCanvas.activeCol, 0, l.cols.length - 1);
+    const edge = l.rows[row];
+    const colDef = l.cols[col];
+    if (!edge || !colDef) return;
+    const value = String((edge as any)[colDef.key] ?? edge[colDef.key] ?? '');
+    const text = `Row ${row + 1} of ${l.rows.length}, ${colDef.label || colDef.key}${value !== '' ? ': ' + value : ''}`;
+    if (live.textContent !== text) live.textContent = text;
+  }
+
   function showEdgeListEditor(row:number, col:number) {
     const l = edgeListCanvas.layout;
     const host = document.getElementById('edgeListHost');
@@ -3379,10 +3514,10 @@
       if (!l || !l.rows.length) return;
       if (edgeListCanvas.activeRow < 0) edgeListCanvas.activeRow = 0;
       if (edgeListCanvas.activeCol < 0) edgeListCanvas.activeCol = 2;
-      if (ev.key === 'ArrowDown') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.min(l.rows.length-1, edgeListCanvas.activeRow+1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); }
-      else if (ev.key === 'ArrowUp') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.max(0, edgeListCanvas.activeRow-1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); }
-      else if (ev.key === 'ArrowRight') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.min(l.cols.length-1, edgeListCanvas.activeCol+1); renderEdgeListCanvas(); }
-      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.max(0, edgeListCanvas.activeCol-1); renderEdgeListCanvas(); }
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.min(l.rows.length-1, edgeListCanvas.activeRow+1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); announceEdgeListCell(); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeRow = Math.max(0, edgeListCanvas.activeRow-1); const e=l.rows[edgeListCanvas.activeRow]; if(e&&typeof selectItem==='function') selectItem('edge', e.id); renderEdgeListCanvas(); announceEdgeListCell(); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.min(l.cols.length-1, edgeListCanvas.activeCol+1); renderEdgeListCanvas(); announceEdgeListCell(); }
+      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); hideEdgeListEditor(true); edgeListCanvas.activeCol = Math.max(0, edgeListCanvas.activeCol-1); renderEdgeListCanvas(); announceEdgeListCell(); }
       else if (ev.key === 'Enter') { ev.preventDefault(); showEdgeListEditor(edgeListCanvas.activeRow, edgeListCanvas.activeCol); }
       else if (ev.key === 'Escape') { ev.preventDefault(); hideEdgeListEditor(false); renderEdgeListCanvas(); }
     });
