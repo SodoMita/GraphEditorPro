@@ -9824,7 +9824,11 @@ class GlMeshBuilder {
         }
     }
 }
-function tessellateQuad(p0, p1, p2, steps = 18) {
+function tessellateQuad(p0, p1, p2, steps) {
+    if (!(steps > 0)) {
+        const approx = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        steps = Math.max(4, Math.min(12, Math.ceil(approx / 24)));
+    }
     const out = [];
     for (let i = 0; i <= steps; i++) {
         const t = i / steps, mt = 1 - t;
@@ -9832,7 +9836,11 @@ function tessellateQuad(p0, p1, p2, steps = 18) {
     }
     return out;
 }
-function tessellateCubic(p0, p1, p2, p3, steps = 24) {
+function tessellateCubic(p0, p1, p2, p3, steps) {
+    if (!(steps > 0)) {
+        const approx = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y) + Math.hypot(p3.x - p2.x, p3.y - p2.y);
+        steps = Math.max(6, Math.min(16, Math.ceil(approx / 24)));
+    }
     const out = [];
     for (let i = 0; i <= steps; i++) {
         const t = i / steps, mt = 1 - t;
@@ -9915,8 +9923,8 @@ class GlTextCache {
             return null;
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -9976,8 +9984,8 @@ class GlShapeAtlas {
         }
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -10337,12 +10345,28 @@ function disposeGraphGl() {
             catch { }
         }
         try {
+            if (graphGl.sceneTex)
+                gl.deleteTexture(graphGl.sceneTex);
+        }
+        catch { }
+        try {
+            if (graphGl.sceneFbo)
+                gl.deleteFramebuffer(graphGl.sceneFbo);
+        }
+        catch { }
+        try {
             if (graphGl.prog)
                 gl.deleteProgram(graphGl.prog.prog);
         }
         catch { }
     }
     shapeAtlas = null;
+    graphGl.sceneTex = null;
+    graphGl.sceneFbo = null;
+    graphGl.sceneFboW = 0;
+    graphGl.sceneFboH = 0;
+    graphGl.sceneValid = false;
+    graphGl.sceneCamKey = '';
     graphGl.gl = null;
     graphGl.prog = null;
     graphGl.vbo = null;
@@ -10490,10 +10514,10 @@ function pushEdgePath(builder, m, d, thicknessCss, color, dashPattern) {
         pts = [mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.ex, d.ey)];
     }
     else if (d.kind === 'quad') {
-        pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey), 20);
+        pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey));
     }
     else if (d.kind === 'cubic') {
-        pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey), 28);
+        pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey));
     }
     else {
         // Fallback: parse simple path? shouldn't happen
@@ -11001,17 +11025,7 @@ function graphGlSceneFingerprint() {
     catch {
         mixStr(String(s.graphDefaults || ''));
     }
-    // selection (hash all ids to avoid false negatives on same-size swaps)
-    const selN = selectedNodeIds();
-    const selE = selectedEdgeIds();
-    mix(selN.size);
-    mix(selE.size);
-    for (const id of selN) {
-        mixStr(id);
-    }
-    for (const id of selE) {
-        mixStr(id);
-    }
+    // Selection is handled separately (fast selection-only path) to avoid full rebuilds.
     // nodes
     const nodes = state.nodes;
     for (let i = 0; i < nodes.length; i++) {
@@ -11092,6 +11106,282 @@ function graphGlSceneFingerprint() {
     }
     // camera/viewport keys are handled separately (pan fast path)
     return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
+}
+function graphGlEnsureSceneFbo(gl, w, h) {
+    const g = graphGl;
+    try {
+        if (typeof gl.createFramebuffer !== 'function' || typeof gl.bindFramebuffer !== 'function')
+            return false;
+        const maxTex = Math.min(8192, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
+        const tw = Math.max(2, Math.min(maxTex, Math.floor(w)));
+        const th = Math.max(2, Math.min(maxTex, Math.floor(h)));
+        if (g.sceneFbo && g.sceneTex && g.sceneFboW === tw && g.sceneFboH === th)
+            return true;
+        try {
+            if (g.sceneTex)
+                gl.deleteTexture(g.sceneTex);
+        }
+        catch { }
+        try {
+            if (g.sceneFbo)
+                gl.deleteFramebuffer(g.sceneFbo);
+        }
+        catch { }
+        const tex = gl.createTexture();
+        const fbo = gl.createFramebuffer();
+        if (!tex || !fbo) {
+            g.sceneFbo = null;
+            g.sceneTex = null;
+            g.sceneFboW = 0;
+            g.sceneFboH = 0;
+            return false;
+        }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        if (!ok) {
+            try {
+                gl.deleteTexture(tex);
+            }
+            catch { }
+            try {
+                gl.deleteFramebuffer(fbo);
+            }
+            catch { }
+            g.sceneFbo = null;
+            g.sceneTex = null;
+            g.sceneFboW = 0;
+            g.sceneFboH = 0;
+            return false;
+        }
+        g.sceneFbo = fbo;
+        g.sceneTex = tex;
+        g.sceneFboW = tw;
+        g.sceneFboH = th;
+        g.sceneCamKey = '';
+        return true;
+    }
+    catch {
+        g.sceneFbo = null;
+        g.sceneTex = null;
+        g.sceneFboW = 0;
+        g.sceneFboH = 0;
+        g.sceneValid = false;
+        return false;
+    }
+}
+function graphGlSceneFboMargin() {
+    // 1.5x => 25% viewport margin on each side for pan reuse.
+    return 1.5;
+}
+function graphGlMakeFboMapping(m, fboW, fboH) {
+    const fboLogicalW = fboW / m.dpr;
+    const fboLogicalH = fboH / m.dpr;
+    const dx = (fboLogicalW - m.vpW) / 2;
+    const dy = (fboLogicalH - m.vpH) / 2;
+    return {
+        ...m,
+        vpW: fboLogicalW,
+        vpH: fboLogicalH,
+        tx: m.tx + dx,
+        ty: m.ty + dy,
+        clipScaleX: 2 / fboLogicalW,
+        clipScaleY: -2 / fboLogicalH,
+        clipTx: -1,
+        clipTy: 1,
+    };
+}
+function graphGlRenderSceneToFbo(m) {
+    const gl = graphGl.gl;
+    const prog = graphGl.prog;
+    if (!gl || !prog)
+        return false;
+    const g = graphGl;
+    try {
+        const margin = graphGlSceneFboMargin();
+        const fboW = Math.ceil(m.vpW * m.dpr * margin);
+        const fboH = Math.ceil(m.vpH * m.dpr * margin);
+        if (!graphGlEnsureSceneFbo(gl, fboW, fboH))
+            return false;
+        const fboM = graphGlMakeFboMapping(m, g.sceneFboW, g.sceneFboH);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, g.sceneFbo);
+        gl.viewport(0, 0, g.sceneFboW, g.sceneFboH);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        // Clear transparent; the screen blit will composite over the canvas background.
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        // Draw retained scene into FBO (grid excluded - drawn live on top/below as needed).
+        gl.useProgram(prog.prog);
+        const pointMode = !!graphGl.lastPointMode;
+        // edges
+        if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
+            glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, fboM, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
+        }
+        if (pointMode) {
+            if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
+                const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (graphGl.lastDpr || 1))));
+                glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null, 0, gl.POINTS, psize);
+            }
+        }
+        else {
+            if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
+                const nodeCount = graphGl.lastNodeCount;
+                const quadTexBySlot = graphGl.lastQuadTexBySlot;
+                const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
+                let i = 0;
+                while (i < nodeCount) {
+                    const tex = quadTexBySlot[i];
+                    if (!tex || !quadVisibleBySlot[i]) {
+                        i++;
+                        continue;
+                    }
+                    let j = i + 1;
+                    while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j])
+                        j++;
+                    const startVert = i * 6;
+                    const vertCount = (j - i) * 6;
+                    glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo, vertCount, fboM, true, tex, startVert);
+                    i = j;
+                }
+            }
+            if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0)
+                glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null);
+            const textPlateSeg = graphGl.textPlateSeg || null;
+            if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0)
+                glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, fboM, false, null);
+            if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
+                for (const batch of graphGl.lastTextBatches) {
+                    glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, fboM, true, batch.tex, batch.startVert);
+                }
+            }
+        }
+        if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0)
+            glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, fboM, false, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        // Restore screen viewport (FBO render changed it).
+        syncGraphGlCanvasSize();
+        gl.viewport(0, 0, graphGl.canvas.width, graphGl.canvas.height);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        g.sceneCamKey = graphGl.lastCameraKey;
+        g.sceneCamTx = m.tx;
+        g.sceneCamTy = m.ty;
+        g.sceneCamScale = m.scale;
+        g.sceneCamVpW = m.vpW;
+        g.sceneCamVpH = m.vpH;
+        g.sceneCamDpr = m.dpr;
+        g.sceneFboLogicalW = g.sceneFboW / m.dpr;
+        g.sceneFboLogicalH = g.sceneFboH / m.dpr;
+        g.sceneValid = true;
+        return true;
+    }
+    catch {
+        try {
+            gl.bindFramebuffer(gl.FRAMEBUFFER || 0x8D40, null);
+        }
+        catch { }
+        try {
+            if (graphGl.canvas) {
+                syncGraphGlCanvasSize();
+                gl.viewport(0, 0, graphGl.canvas.width, graphGl.canvas.height);
+            }
+        }
+        catch { }
+        g.sceneValid = false;
+        return false;
+    }
+}
+function graphGlCanBlitSceneFbo(m) {
+    const g = graphGl;
+    if (!graphGl.gl || !graphGl.prog || !g.sceneFbo || !g.sceneTex || !g.sceneValid)
+        return false;
+    if (g.sceneCamScale !== m.scale || g.sceneCamVpW !== m.vpW || g.sceneCamVpH !== m.vpH || g.sceneCamDpr !== m.dpr)
+        return false;
+    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
+    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
+    const txRef = g.sceneCamTx;
+    const tyRef = g.sceneCamTy;
+    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const minU = Math.min(u0, u1), maxU = Math.max(u0, u1);
+    const minV = Math.min(vTop, vBot), maxV = Math.max(vTop, vBot);
+    const eps = 0.001;
+    return !(minU < -eps || maxU > 1 + eps || minV < -eps || maxV > 1 + eps);
+}
+function graphGlBlitSceneFbo(m) {
+    const gl = graphGl.gl;
+    const prog = graphGl.prog;
+    const g = graphGl;
+    if (!graphGlCanBlitSceneFbo(m))
+        return false;
+    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
+    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
+    const txRef = g.sceneCamTx;
+    const tyRef = g.sceneCamTy;
+    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    // Draw fullscreen quad into the already-prepared screen framebuffer.
+    const rs = glRs();
+    const x0 = (0 - m.tx) * rs / m.scale;
+    const y0 = (0 - m.ty) * rs / m.scale;
+    const x1 = (m.vpW - m.tx) * rs / m.scale;
+    const y1 = (m.vpH - m.ty) * rs / m.scale;
+    const data = new Float32Array([
+        x0, y0, 1, 1, 1, 1, u0, vTop,
+        x1, y0, 1, 1, 1, 1, u1, vTop,
+        x1, y1, 1, 1, 1, 1, u1, vBot,
+        x0, y0, 1, 1, 1, 1, u0, vTop,
+        x1, y1, 1, 1, 1, 1, u1, vBot,
+        x0, y1, 1, 1, 1, 1, u0, vBot,
+    ]);
+    gl.useProgram(prog.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, graphGl.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+    const stride = 8 * 4;
+    gl.enableVertexAttribArray(prog.aPos);
+    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(prog.aColor);
+    gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
+    gl.enableVertexAttribArray(prog.aUv);
+    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
+    const u = graphGlClipUniform(m);
+    gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
+    gl.uniform1f(prog.uUseTex, 1);
+    gl.uniform1f(prog.uPointSize, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, g.sceneTex);
+    gl.uniform1i(prog.uTex, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    return true;
+}
+function graphGlPresentScene(m) {
+    const gl = graphGl.gl;
+    const prog = graphGl.prog;
+    if (!gl || !prog)
+        return;
+    if (graphGlRenderSceneToFbo(m)) {
+        // Screen was cleared by caller; draw grid live, then blit cached scene.
+        if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0)
+            glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+        graphGlBlitSceneFbo(m);
+        return;
+    }
+    graphGlDrawRetained(m);
 }
 function graphGlDrawRetained(m) {
     const gl = graphGl.gl;
@@ -11191,6 +11481,21 @@ function graphGlRender(camera = currentCamera()) {
         const selectedNodes = selectedNodeIds();
         const selectedEdges = selectedEdgeIds();
         const bulk = accentBudgetExceeded(selectedNodes.size, selectedEdges.size);
+        const hashIdSet = (ids) => {
+            let h = 2166136261 >>> 0;
+            for (const id of ids) {
+                let ih = 0;
+                for (let i = 0; i < id.length; i++) {
+                    ih = ((ih * 31) + id.charCodeAt(i)) | 0;
+                }
+                h = (h ^ (ih + 0x9e3779b9 + ((h << 6) >>> 0) + (h >>> 2))) >>> 0;
+            }
+            return (h >>> 0).toString(36) + ':' + ids.size;
+        };
+        const selNodeKey = hashIdSet(selectedNodes);
+        const selEdgeKey = hashIdSet(selectedEdges);
+        const prevBulk = !!graphGl.lastBulk;
+        const bulkChanged = (graphGl.lastSelNodeKey !== undefined) && (bulk !== prevBulk);
         // Fast path: on camera-only (pan/zoom, scene unchanged) skip geometry rebuilds
         // and redraw retained buffers with the new uniform.
         const cameraKey = `${m.tx.toFixed(3)}|${m.ty.toFixed(3)}|${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
@@ -11202,14 +11507,18 @@ function graphGlRender(camera = currentCamera()) {
         const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
         const textNeedsReraster = !nodePointMode && textZoomBucket > (graphGl.lastTextZoomBucket ?? -999);
         const sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
-        const cameraOnly = sceneKey === graphGl.lastSceneKey && cameraKey !== graphGl.lastCameraKey;
-        const noChange = sceneKey === graphGl.lastSceneKey && cameraKey === graphGl.lastCameraKey;
-        if (noChange && !textNeedsReraster) {
+        const selNodeChanged = selNodeKey !== graphGl.lastSelNodeKey;
+        const selEdgeChanged = selEdgeKey !== graphGl.lastSelEdgeKey;
+        const selChanged = selNodeChanged || selEdgeChanged;
+        const dataSame = sceneKey === graphGl.lastSceneKey;
+        const cameraSame = cameraKey === graphGl.lastCameraKey;
+        if (dataSame && cameraSame && !selChanged && !textNeedsReraster) {
             graphGlDrawRetained(m);
             return;
         }
-        if (cameraOnly && !textNeedsReraster) {
-            // Camera moved (pan/zoom) but scene data unchanged: update uniform + grid only, redraw retained buffers.
+        if (dataSame && !cameraSame && !selChanged && !textNeedsReraster) {
+            // Camera moved (pan/zoom) but scene data unchanged.
+            // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
             graphGl.lastCameraKey = cameraKey;
             graphGl.lastZoomKey = zoomKey;
             const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
@@ -11236,17 +11545,61 @@ function graphGlRender(camera = currentCamera()) {
                 }
                 glUploadSeg(graphGl.gridSeg, gl, b, 'grid');
             }
+            const gAny = graphGl;
+            const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
+            if (purePan && graphGlCanBlitSceneFbo(m)) {
+                // Grid is drawn live (correct for current camera); scene comes from cached FBO.
+                if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0)
+                    glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+                graphGlBlitSceneFbo(m);
+                return;
+            }
+            if (purePan) {
+                // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
+                if (graphGlRenderSceneToFbo(m)) {
+                    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0)
+                        glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+                    graphGlBlitSceneFbo(m);
+                    return;
+                }
+            }
+            // Zoom/resize or FBO unavailable: direct draw (avoid oversized-FBO cost on zoom).
+            // Store current camera as ref so the next pure-pan frame can detect "pure pan" and warm the FBO.
+            gAny.sceneCamScale = m.scale;
+            gAny.sceneCamVpW = m.vpW;
+            gAny.sceneCamVpH = m.vpH;
+            gAny.sceneCamDpr = m.dpr;
+            gAny.sceneCamTx = m.tx;
+            gAny.sceneCamTy = m.ty;
+            gAny.sceneValid = false;
             graphGlDrawRetained(m);
             return;
         }
+        // Scene/selection/text changed: cached FBO no longer matches.
+        // Keep camera ref updated so the next pure-pan frame can warm the FBO.
+        graphGl.sceneValid = false;
+        graphGl.sceneCamScale = m.scale;
+        graphGl.sceneCamVpW = m.vpW;
+        graphGl.sceneCamVpH = m.vpH;
+        graphGl.sceneCamDpr = m.dpr;
+        graphGl.sceneCamTx = m.tx;
+        graphGl.sceneCamTy = m.ty;
+        const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selNodeChanged && !selEdgeChanged && !bulkChanged;
+        const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selEdgeChanged && !selNodeChanged && !bulkChanged;
+        const selOnly = selOnlyNode || selOnlyEdge;
         graphGl.lastSceneKey = sceneKey;
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
         graphGl.lastTextZoomBucket = textZoomBucket;
+        graphGl.lastSelNodeKey = selNodeKey;
+        graphGl.lastSelEdgeKey = selEdgeKey;
+        graphGl.lastSelNodeIds = new Set(selectedNodes);
+        graphGl.lastSelEdgeIds = new Set(selectedEdges);
+        graphGl.lastBulk = bulk;
         const localVC = newVisualCache();
         // --- Build edge data (needed for labels and edge rendering) ---
         const edgeData = [];
-        if (!nodePointMode) {
+        if (!nodePointMode && !selOnlyNode) {
             for (const e of state.edges) {
                 const a = nodeById(e.from), b = nodeById(e.to);
                 if (!a || !b)
@@ -11261,30 +11614,32 @@ function graphGlRender(camera = currentCamera()) {
             }
         }
         // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
-        const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        {
-            const b = new GlMeshBuilder();
-            if (grid) {
-                const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-                const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-                const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-                const lineW = Math.max(0.5, 1) * inv;
-                const lineWMajor = Math.max(0.5, 1.25) * inv;
-                for (const x of (grid.vMinor || [])) {
-                    b.pushLine(x, y0, x, y1, lineW, minor);
+        if (!selOnly) {
+            const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+            {
+                const b = new GlMeshBuilder();
+                if (grid) {
+                    const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+                    const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+                    const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+                    const lineW = Math.max(0.5, 1) * inv;
+                    const lineWMajor = Math.max(0.5, 1.25) * inv;
+                    for (const x of (grid.vMinor || [])) {
+                        b.pushLine(x, y0, x, y1, lineW, minor);
+                    }
+                    for (const y of (grid.hMinor || [])) {
+                        b.pushLine(x0, y, x1, y, lineW, minor);
+                    }
+                    for (const x of (grid.vMajor || [])) {
+                        b.pushLine(x, y0, x, y1, lineWMajor, major);
+                    }
+                    for (const y of (grid.hMajor || [])) {
+                        b.pushLine(x0, y, x1, y, lineWMajor, major);
+                    }
                 }
-                for (const y of (grid.hMinor || [])) {
-                    b.pushLine(x0, y, x1, y, lineW, minor);
-                }
-                for (const x of (grid.vMajor || [])) {
-                    b.pushLine(x, y0, x, y1, lineWMajor, major);
-                }
-                for (const y of (grid.hMajor || [])) {
-                    b.pushLine(x0, y, x1, y, lineWMajor, major);
-                }
+                const gridKey = grid ? `g:${grid.x0}:${grid.x1}:${grid.y0}:${grid.y1}:${(grid.vMinor || []).length}:${(grid.vMajor || []).length}:${(grid.hMinor || []).length}:${(grid.hMajor || []).length}` : 'g:none';
+                glUploadSeg(graphGl.gridSeg, gl, b, gridKey);
             }
-            const gridKey = grid ? `g:${grid.x0}:${grid.x1}:${grid.y0}:${grid.y1}:${(grid.vMinor || []).length}:${(grid.vMajor || []).length}:${(grid.hMinor || []).length}:${(grid.hMajor || []).length}` : 'g:none';
-            glUploadSeg(graphGl.gridSeg, gl, b, gridKey);
         }
         if (nodePointMode) {
             // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS only.
@@ -11355,7 +11710,12 @@ function graphGlRender(camera = currentCamera()) {
             graphGl.lastSceneKey = sceneKey;
             graphGl.lastCameraKey = cameraKey;
             graphGl.lastZoomKey = zoomKey;
-            graphGlDrawRetained(m);
+            graphGl.lastSelNodeKey = selNodeKey;
+            graphGl.lastSelEdgeKey = selEdgeKey;
+            graphGl.lastSelNodeIds = new Set(selectedNodes);
+            graphGl.lastSelEdgeIds = new Set(selectedEdges);
+            graphGl.lastBulk = bulk;
+            graphGlPresentScene(m);
             try {
                 const a11y = getGraphA11yLayer();
                 if (a11y)
@@ -11405,183 +11765,246 @@ function graphGlRender(camera = currentCamera()) {
         // Each node gets a fixed 6-vertex slot (48 floats). When a node changes, only
         // its slot is rewritten via bufferSubData. Full rebuild only on structure/order change.
         const nodeCount = state.nodes.length;
-        const nodeStructureKey = `nq:${nodeCount}:${state.nodes.map((n) => n.id).join(',')}`;
-        const quadFloatsPerNode = 6 * 8; // 6 verts * 8 floats
-        let nodeQuadRebuilt = false;
-        if (graphGl.nodeQuadSeg.key !== nodeStructureKey || !graphGl.nodeQuadSeg.vbo || !graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.slots !== nodeCount) {
-            // Structure changed: rebuild full atlas quad buffer.
-            const data = new Float32Array(nodeCount * quadFloatsPerNode);
-            const nodeSlot = new Map();
-            for (let i = 0; i < nodeCount; i++)
-                nodeSlot.set(String(state.nodes[i].id), i);
-            graphGl.nodeQuadSeg.data = data;
-            graphGl.nodeQuadSeg.nodeSlot = nodeSlot;
-            graphGl.nodeQuadSeg.slots = nodeCount;
-            graphGl.nodeQuadSeg.itemCount = nodeCount;
-            graphGl.nodeQuadSeg.key = nodeStructureKey;
-            graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
-            // mark all dirty by clearing per-node hashes stored on the segment
-            graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
-            if (!graphGl.nodeQuadSeg.vbo)
-                graphGl.nodeQuadSeg.vbo = gl.createBuffer();
-            graphGl.nodeQuadSeg.gpuBytes = 0; // force full upload
-            nodeQuadRebuilt = true;
-        }
-        const atlasObj = getShapeAtlas();
-        if (graphGl.nodeQuadSeg._atlas !== atlasObj) {
-            graphGl.nodeQuadSeg._atlas = atlasObj;
-            graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
-        }
-        const nodeHashes = graphGl.nodeQuadSeg._hashes || (graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill(''));
-        if (nodeHashes.length !== nodeCount) {
-            graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
-        }
-        const hashes = graphGl.nodeQuadSeg._hashes;
-        const quadData = graphGl.nodeQuadSeg.data;
-        let anyQuadChanged = false;
-        let firstChangedSlot = nodeCount;
-        let lastChangedSlot = -1;
-        const quadTexBySlot = new Array(nodeCount).fill(null);
-        const quadVisibleBySlot = new Uint8Array(nodeCount);
+        const canReusePrevQuads = (selOnlyEdge || selOnlyNode) && !!graphGl.lastQuadTexBySlot && !!graphGl.lastQuadVisibleBySlot && graphGl.lastNodeCount === nodeCount;
+        const quadTexBySlot = canReusePrevQuads
+            ? graphGl.lastQuadTexBySlot
+            : new Array(nodeCount).fill(null);
+        const quadVisibleBySlot = canReusePrevQuads
+            ? graphGl.lastQuadVisibleBySlot
+            : new Uint8Array(nodeCount);
+        const prevSelNodes = graphGl.lastSelNodeIds || null;
+        const selAffectedNodes = (selOnlyNode && prevSelNodes)
+            ? (() => {
+                const out = new Set();
+                for (const id of selectedNodes) {
+                    if (!prevSelNodes.has(id))
+                        out.add(id);
+                }
+                for (const id of prevSelNodes) {
+                    if (!selectedNodes.has(id))
+                        out.add(id);
+                }
+                return out;
+            })()
+            : null;
         graphGl.lastQuadTexBySlot = quadTexBySlot;
         graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
         graphGl.lastNodeCount = nodeCount;
-        for (let i = 0; i < nodeCount; i++) {
-            const n = state.nodes[i];
-            const visible = !(rangeActive && visIds && !visIds.has(n.id));
-            const selected = selectedNodes.has(n.id);
-            const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
-            const shape = v.shape || 'circle';
-            const fillCss = v.color || '#0ea5e9';
-            const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
-            const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
-            const selRing = selected && !bulk;
-            const pixelScale = m.scale * (graphGl.lastDpr || 1);
-            const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
-            // The slot stores the quad in RENDER space (world − floating origin), so
-            // the hash must carry the same numbers: keying it on raw world x/y made
-            // an origin rebase (Fit / pan across a 1e6-origin cell) look like "node
-            // unchanged" and kept the stale — at 1e6+ coordinates, off-screen —
-            // vertices, so only nodes the rebase happened to leave in place painted.
-            const hash = visible ? `1|${rawRenderX(n.x)}|${rawRenderY(n.y)}|${v.width || 50}|${v.height || 50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle || 'solid'}|${selRing ? 1 : 0}|${psBucket}` : '0';
-            if (!nodeQuadRebuilt && hashes[i] === hash) {
-                // unchanged range: keep existing bytes
+        const nodeStructureKey = (canReusePrevQuads && selOnlyNode)
+            ? (graphGl.nodeQuadSeg.key || `nq:${nodeCount}:${state.nodes.map((n) => n.id).join(',')}`)
+            : `nq:${nodeCount}:${state.nodes.map((n) => n.id).join(',')}`;
+        const quadFloatsPerNode = 6 * 8; // 6 verts * 8 floats
+        let nodeQuadRebuilt = false;
+        if (!(selOnlyEdge && canReusePrevQuads)) {
+            if (graphGl.nodeQuadSeg.key !== nodeStructureKey || !graphGl.nodeQuadSeg.vbo || !graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.slots !== nodeCount) {
+                // Structure changed: rebuild full atlas quad buffer.
+                const data = new Float32Array(nodeCount * quadFloatsPerNode);
+                const nodeSlot = new Map();
+                for (let i = 0; i < nodeCount; i++)
+                    nodeSlot.set(String(state.nodes[i].id), i);
+                graphGl.nodeQuadSeg.data = data;
+                graphGl.nodeQuadSeg.nodeSlot = nodeSlot;
+                graphGl.nodeQuadSeg.slots = nodeCount;
+                graphGl.nodeQuadSeg.itemCount = nodeCount;
+                graphGl.nodeQuadSeg.key = nodeStructureKey;
+                graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
+                // mark all dirty by clearing per-node hashes stored on the segment
+                graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
+                if (!graphGl.nodeQuadSeg.vbo)
+                    graphGl.nodeQuadSeg.vbo = gl.createBuffer();
+                graphGl.nodeQuadSeg.gpuBytes = 0; // force full upload
+                nodeQuadRebuilt = true;
             }
-            else {
-                hashes[i] = hash;
-                anyQuadChanged = true;
-                if (i < firstChangedSlot)
-                    firstChangedSlot = i;
-                if (i > lastChangedSlot)
-                    lastChangedSlot = i;
-                const off = i * quadFloatsPerNode;
-                if (!visible) {
-                    // degenerate quad (zero-size)
-                    quadData.fill(0, off, off + quadFloatsPerNode);
-                }
-                else {
-                    const atlas = getShapeAtlas();
-                    let entry = null;
-                    if (atlas && !atlas.disabled) {
-                        entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-                    }
-                    if (entry) {
-                        const p = mapWorldToCss(m, n.x, n.y); // render-space
-                        const qw = entry.w * rs;
-                        const qh = entry.h * rs;
-                        const x0 = p.x - qw / 2, y0 = p.y - qh / 2, x1 = p.x + qw / 2, y1 = p.y + qh / 2;
-                        // 6 verts * 8 floats: x,y,r,g,b,a,u,v
-                        const d = quadData;
-                        let k = off;
-                        d[k++] = x0;
-                        d[k++] = y0;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u0;
-                        d[k++] = entry.v0;
-                        d[k++] = x1;
-                        d[k++] = y0;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u1;
-                        d[k++] = entry.v0;
-                        d[k++] = x1;
-                        d[k++] = y1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u1;
-                        d[k++] = entry.v1;
-                        d[k++] = x0;
-                        d[k++] = y0;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u0;
-                        d[k++] = entry.v0;
-                        d[k++] = x1;
-                        d[k++] = y1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u1;
-                        d[k++] = entry.v1;
-                        d[k++] = x0;
-                        d[k++] = y1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = 1;
-                        d[k++] = entry.u0;
-                        d[k++] = entry.v1;
+            const atlasObj = getShapeAtlas();
+            if (graphGl.nodeQuadSeg._atlas !== atlasObj) {
+                graphGl.nodeQuadSeg._atlas = atlasObj;
+                graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
+            }
+            const nodeHashes = graphGl.nodeQuadSeg._hashes || (graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill(''));
+            if (nodeHashes.length !== nodeCount) {
+                graphGl.nodeQuadSeg._hashes = new Array(nodeCount).fill('');
+            }
+            const hashes = graphGl.nodeQuadSeg._hashes;
+            const quadData = graphGl.nodeQuadSeg.data;
+            let anyQuadChanged = false;
+            let firstChangedSlot = nodeCount;
+            let lastChangedSlot = -1;
+            const processNodeQuad = (i, n) => {
+                const visible = !(rangeActive && visIds && !visIds.has(n.id));
+                const selected = selectedNodes.has(n.id);
+                const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+                const shape = v.shape || 'circle';
+                // Plain rect/square (no rounding) is cheaper/crisper as solid geometry than atlas texture.
+                const isPlainRect = (shape === 'rect' || shape === 'square');
+                const fillCss = v.color || '#0ea5e9';
+                const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
+                const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
+                const selRing = selected && !bulk;
+                const pixelScale = m.scale * (graphGl.lastDpr || 1);
+                const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
+                // The slot stores the quad in RENDER space (world − floating origin), so
+                // the hash must carry the same numbers: keying it on raw world x/y made
+                // an origin rebase (Fit / pan across a 1e6-origin cell) look like "node
+                // unchanged" and kept the stale — at 1e6+ coordinates, off-screen —
+                // vertices, so only nodes the rebase happened to leave in place painted.
+                const hash = visible ? `1|${rawRenderX(n.x)}|${rawRenderY(n.y)}|${v.width || 50}|${v.height || 50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle || 'solid'}|${selRing ? 1 : 0}|${psBucket}` : '0';
+                if (!nodeQuadRebuilt && hashes[i] === hash) {
+                    // unchanged range: keep existing bytes; refresh texture handle (atlas pages can be evicted).
+                    if (visible && !isPlainRect) {
+                        const atlas = getShapeAtlas();
+                        if (atlas && !atlas.disabled) {
+                            const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
+                            if (entry) {
+                                quadTexBySlot[i] = entry.tex;
+                                quadVisibleBySlot[i] = 1;
+                            }
+                            else {
+                                quadTexBySlot[i] = null;
+                                quadVisibleBySlot[i] = 0;
+                            }
+                        }
+                        else {
+                            quadTexBySlot[i] = null;
+                            quadVisibleBySlot[i] = 0;
+                        }
                     }
                     else {
-                        // no atlas entry (fallback will be drawn in solid segment)
+                        quadTexBySlot[i] = null;
+                        quadVisibleBySlot[i] = 0;
+                    }
+                }
+                else {
+                    hashes[i] = hash;
+                    anyQuadChanged = true;
+                    if (i < firstChangedSlot)
+                        firstChangedSlot = i;
+                    if (i > lastChangedSlot)
+                        lastChangedSlot = i;
+                    const off = i * quadFloatsPerNode;
+                    if (!visible) {
+                        // degenerate quad (zero-size)
                         quadData.fill(0, off, off + quadFloatsPerNode);
+                        quadTexBySlot[i] = null;
+                        quadVisibleBySlot[i] = 0;
+                    }
+                    else {
+                        const atlas = getShapeAtlas();
+                        let entry = null;
+                        if (!isPlainRect && atlas && !atlas.disabled) {
+                            entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
+                        }
+                        if (entry) {
+                            const p = mapWorldToCss(m, n.x, n.y); // render-space
+                            const qw = entry.w * rs;
+                            const qh = entry.h * rs;
+                            const x0 = p.x - qw / 2, y0 = p.y - qh / 2, x1 = p.x + qw / 2, y1 = p.y + qh / 2;
+                            // 6 verts * 8 floats: x,y,r,g,b,a,u,v
+                            const d = quadData;
+                            let k = off;
+                            d[k++] = x0;
+                            d[k++] = y0;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u0;
+                            d[k++] = entry.v0;
+                            d[k++] = x1;
+                            d[k++] = y0;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u1;
+                            d[k++] = entry.v0;
+                            d[k++] = x1;
+                            d[k++] = y1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u1;
+                            d[k++] = entry.v1;
+                            d[k++] = x0;
+                            d[k++] = y0;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u0;
+                            d[k++] = entry.v0;
+                            d[k++] = x1;
+                            d[k++] = y1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u1;
+                            d[k++] = entry.v1;
+                            d[k++] = x0;
+                            d[k++] = y1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = 1;
+                            d[k++] = entry.u0;
+                            d[k++] = entry.v1;
+                            quadTexBySlot[i] = entry.tex;
+                            quadVisibleBySlot[i] = 1;
+                        }
+                        else {
+                            // no atlas entry (fallback will be drawn in solid segment)
+                            quadData.fill(0, off, off + quadFloatsPerNode);
+                            quadTexBySlot[i] = null;
+                            quadVisibleBySlot[i] = 0;
+                        }
                     }
                 }
-            }
-            // determine texture for draw (even if unchanged)
-            if (visible) {
-                const atlas = getShapeAtlas();
-                if (atlas && !atlas.disabled) {
-                    const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-                    if (entry) {
-                        quadTexBySlot[i] = entry.tex;
-                        quadVisibleBySlot[i] = 1;
-                    }
+            };
+            if (canReusePrevQuads && selOnlyNode && selAffectedNodes) {
+                // O(k) selection-only update: only nodes whose selection membership changed.
+                for (const nid of selAffectedNodes) {
+                    const i = graphGl.nodeQuadSeg.nodeSlot.get(nid);
+                    if (i === undefined || i < 0 || i >= nodeCount)
+                        continue;
+                    const n = state.nodes[i];
+                    if (!n)
+                        continue;
+                    processNodeQuad(i, n);
                 }
             }
+            else {
+                for (let i = 0; i < nodeCount; i++) {
+                    processNodeQuad(i, state.nodes[i]);
+                }
+            }
+            // Upload changed ranges to retained GPU buffer.
+            if (nodeQuadRebuilt || graphGl.nodeQuadSeg.gpuBytes < quadData.byteLength) {
+                const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+                gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+                gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.DYNAMIC_DRAW);
+                graphGl.nodeQuadSeg.gpuBytes = quadData.byteLength;
+            }
+            else if (anyQuadChanged && firstChangedSlot <= lastChangedSlot) {
+                // Edit only the changed contiguous range.
+                const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+                gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+                const startFloat = firstChangedSlot * quadFloatsPerNode;
+                const endFloat = (lastChangedSlot + 1) * quadFloatsPerNode;
+                gl.bufferSubData(gl.ARRAY_BUFFER, startFloat * 4, quadData.subarray(startFloat, endFloat));
+            }
+            graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
         }
-        // Upload changed ranges to retained GPU buffer.
-        if (nodeQuadRebuilt || graphGl.nodeQuadSeg.gpuBytes < quadData.byteLength) {
-            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.DYNAMIC_DRAW);
-            graphGl.nodeQuadSeg.gpuBytes = quadData.byteLength;
+        else {
+            // Edge-selection-only: keep node quad buffers/textures as-is.
         }
-        else if (anyQuadChanged && firstChangedSlot <= lastChangedSlot) {
-            // Edit only the changed contiguous range.
-            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            const startFloat = firstChangedSlot * quadFloatsPerNode;
-            const endFloat = (lastChangedSlot + 1) * quadFloatsPerNode;
-            gl.bufferSubData(gl.ARRAY_BUFFER, startFloat * 4, quadData.subarray(startFloat, endFloat));
-        }
-        graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
         // --- NODE SOLID SHAPES (retained buffer) ---
         // Includes fallback meshes (non-atlas) and label plates. Built for correctness,
         // but uploaded to the retained GPU buffer only for changed ranges.
-        {
+        if (!selOnlyEdge) {
             const b = new GlMeshBuilder();
-            for (const n of state.nodes) {
+            for (let ni = 0; ni < state.nodes.length; ni++) {
+                const n = state.nodes[ni];
                 if (rangeActive && visIds && !visIds.has(n.id))
                     continue;
                 const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
@@ -11592,16 +12015,23 @@ function graphGlRender(camera = currentCamera()) {
                 const shape = v.shape || 'circle';
                 // Only draw solid fallback if atlas not used.
                 let usedAtlas = false;
-                const atlas = getShapeAtlas();
-                if (atlas && !atlas.disabled) {
-                    const fillCss = v.color || '#0ea5e9';
-                    const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
-                    const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
-                    const selRing = selected && !bulk;
-                    const pixelScale = m.scale * (graphGl.lastDpr || 1);
-                    const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-                    if (entry)
-                        usedAtlas = true;
+                const quadVis = graphGl.lastQuadVisibleBySlot;
+                const isPlainRect = (shape === 'rect' || shape === 'square');
+                if (quadVis && ni < quadVis.length && quadVis[ni]) {
+                    usedAtlas = true;
+                }
+                else if (!isPlainRect) {
+                    const atlas = getShapeAtlas();
+                    if (atlas && !atlas.disabled) {
+                        const fillCss = v.color || '#0ea5e9';
+                        const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
+                        const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
+                        const selRing = selected && !bulk;
+                        const pixelScale = m.scale * (graphGl.lastDpr || 1);
+                        const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
+                        if (entry)
+                            usedAtlas = true;
+                    }
                 }
                 if (!usedAtlas) {
                     const fill = parseCssColorToRgba(v.color || '#0ea5e9', '#0ea5e9');
@@ -11664,8 +12094,11 @@ function graphGlRender(camera = currentCamera()) {
             }
             glUploadSeg(graphGl.nodeSolidSeg, gl, b, 'nodes-solid');
         }
+        else {
+            // Edge-selection-only: solid/plates unchanged.
+        }
         // --- OVERLAY (drag line / selection draft) - small, rebuilt only when active/changed ---
-        {
+        if (!selOnly) {
             const b = new GlMeshBuilder();
             if (edgeDraft && typeof edgeDraft.x === 'number') {
                 const from = nodeById(edgeDraft.from);
@@ -11739,7 +12172,7 @@ function graphGlRender(camera = currentCamera()) {
         // but VBOs are retained objects and use bufferSubData when possible.
         const textQuads = [];
         const textPlateBuilder = new GlMeshBuilder();
-        if (showLabels) {
+        if (showLabels && !selOnly) {
             // edge labels
             for (const ed of edgeData) {
                 const texts = edgeLabelWeightText(ed.e, showLabels);
@@ -11891,12 +12324,28 @@ function graphGlRender(camera = currentCamera()) {
         }
         // text plates (solid) then text glyphs
         const textPlateSeg = ((_a = graphGl).textPlateSeg || (_a.textPlateSeg = makeGlSeg()));
-        glUploadSeg(textPlateSeg, gl, textPlateBuilder, 'text-plates');
-        if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) {
-            currentSegKey = 'text-plates';
-            glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+        if (!selOnly) {
+            glUploadSeg(textPlateSeg, gl, textPlateBuilder, 'text-plates');
+            if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) {
+                currentSegKey = 'text-plates';
+                glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+            }
+            glRenderTexturedQuads(m, textQuads);
         }
-        glRenderTexturedQuads(m, textQuads);
+        else {
+            // Selection-only: labels unchanged, redraw retained text batches/plates.
+            if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) {
+                currentSegKey = 'text-plates';
+                glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null);
+            }
+            const batches = graphGl.lastTextBatches || [];
+            if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && batches.length > 0) {
+                for (const batch of batches) {
+                    currentSegKey = 'text-glyphs';
+                    glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
+                }
+            }
+        }
         // Lightweight accessibility summary (no per-node SVG/DOM in WebGL mode).
         try {
             const a11y = getGraphA11yLayer();
