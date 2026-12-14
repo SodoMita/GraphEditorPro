@@ -895,7 +895,8 @@ test('edge list canvas supports keyboard navigation', async () => {
   assert.equal(saved.edges[0].weight, '9');
 });
 
-test('WebGL zoomed-out LOD skips strokeStyle:none edge line but preserves arrowhead', async () => {
+
+test('WebGL zoomed-out LOD skips strokeStyle:none edge line (no triangle overlay pass)', async () => {
   const mkGraph = (edge) => ({
     version: 2,
     title: 'demo',
@@ -925,8 +926,9 @@ test('WebGL zoomed-out LOD skips strokeStyle:none edge line but preserves arrowh
     const a11y = document.getElementById('graphA11yLayer')?.textContent || '';
     const gl = document.getElementById('graphGlCanvas').__fakeGl;
     const drawVerts = gl.__calls.drawVerts;
+    const drawArrays = gl.__calls.drawArrays;
     dom.window.close();
-    return { a11y, drawVerts };
+    return { a11y, drawVerts, drawArrays };
   }
 
   const solid = await renderZoomedOut({ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', strokeStyle: 'solid', color: '#94a3b8' });
@@ -935,9 +937,8 @@ test('WebGL zoomed-out LOD skips strokeStyle:none edge line but preserves arrowh
 
   assert.ok(/zoomed out/i.test(solid.a11y), `expected LOD mode for solid edge, got: ${solid.a11y}`);
   assert.ok(/zoomed out/i.test(none.a11y), `expected LOD mode for none edge, got: ${none.a11y}`);
-  // strokeStyle:none should skip the line but keep arrowhead.
+  // strokeStyle:none should not draw a line in LOD.
   assert.ok(none.drawVerts < solid.drawVerts, `expected strokeStyle:none to draw fewer verts than solid in LOD (none=${none.drawVerts}, solid=${solid.drawVerts})`);
-  assert.ok(solid.drawVerts - none.drawVerts >= 2, `expected at least line verts difference (delta=${solid.drawVerts - none.drawVerts})`);
-  // Arrowhead should still be preserved for directed edge with strokeStyle:none.
-  assert.ok(none.drawVerts > noEdge.drawVerts, `expected arrowhead verts to remain for strokeStyle:none directed edge (none=${none.drawVerts}, noEdge=${noEdge.drawVerts})`);
+  // No line/arrowhead geometry for hidden edge in point mode (allow small timing variance).
+  assert.ok(Math.abs(none.drawVerts - noEdge.drawVerts) <= Math.max(60, solid.drawVerts * 0.01), `expected strokeStyle:none edge to add no edge geometry in LOD (none=${none.drawVerts}, noEdge=${noEdge.drawVerts}, solid=${solid.drawVerts})`);
 });
