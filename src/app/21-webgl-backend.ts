@@ -355,7 +355,11 @@
     }
   }
 
-  function tessellateQuad(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, steps=18): Array<{x:number;y:number}> {
+  function tessellateQuad(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, steps?:number): Array<{x:number;y:number}> {
+    if (!(steps > 0)) {
+      const approx = Math.hypot(p1.x-p0.x, p1.y-p0.y) + Math.hypot(p2.x-p1.x, p2.y-p1.y);
+      steps = Math.max(4, Math.min(12, Math.ceil(approx / 24)));
+    }
     const out: Array<{x:number;y:number}> = [];
     for (let i=0;i<=steps;i++){
       const t=i/steps, mt=1-t;
@@ -363,7 +367,11 @@
     }
     return out;
   }
-  function tessellateCubic(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, p3:{x:number;y:number}, steps=24): Array<{x:number;y:number}> {
+  function tessellateCubic(p0:{x:number;y:number}, p1:{x:number;y:number}, p2:{x:number;y:number}, p3:{x:number;y:number}, steps?:number): Array<{x:number;y:number}> {
+    if (!(steps > 0)) {
+      const approx = Math.hypot(p1.x-p0.x, p1.y-p0.y) + Math.hypot(p2.x-p1.x, p2.y-p1.y) + Math.hypot(p3.x-p2.x, p3.y-p2.y);
+      steps = Math.max(6, Math.min(16, Math.ceil(approx / 24)));
+    }
     const out: Array<{x:number;y:number}> = [];
     for (let i=0;i<=steps;i++){
       const t=i/steps, mt=1-t;
@@ -898,9 +906,9 @@
     if (d.kind === 'line') {
       pts = [mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.ex, d.ey)];
     } else if (d.kind === 'quad') {
-      pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey), 20);
+      pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey));
     } else if (d.kind === 'cubic') {
-      pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey), 28);
+      pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey));
     } else {
       // Fallback: parse simple path? shouldn't happen
       return;
