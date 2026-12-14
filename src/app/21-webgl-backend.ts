@@ -439,8 +439,8 @@
       if (!tex) return null;
       const gl = this.gl;
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -485,8 +485,8 @@
       if (!tex) { this.disabled = true; return null; }
       const gl = this.gl;
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -1690,6 +1690,8 @@
         const selected = selectedNodes.has(n.id);
         const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
         const shape = v.shape || 'circle';
+        // Plain rect/square (no rounding) is cheaper/crisper as solid geometry than atlas texture.
+        const isPlainRect = (shape === 'rect' || shape === 'square');
         const fillCss = v.color || '#0ea5e9';
         const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
         const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
@@ -1699,7 +1701,7 @@
         const hash = visible ? `1|${n.x}|${n.y}|${v.width||50}|${v.height||50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle||'solid'}|${selRing?1:0}|${psBucket}` : '0';
         if (!nodeQuadRebuilt && hashes[i] === hash) {
           // unchanged range: keep existing bytes; refresh texture handle (atlas pages can be evicted).
-          if (visible) {
+          if (visible && !isPlainRect) {
             const atlas = getShapeAtlas();
             if (atlas && !atlas.disabled) {
               const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
@@ -1721,7 +1723,7 @@
           } else {
             const atlas = getShapeAtlas();
             let entry: any = null;
-            if (atlas && !atlas.disabled) {
+            if (!isPlainRect && atlas && !atlas.disabled) {
               entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
             }
             if (entry) {
@@ -1801,9 +1803,10 @@
           // Only draw solid fallback if atlas not used.
           let usedAtlas = false;
           const quadVis = graphGl.lastQuadVisibleBySlot;
+          const isPlainRect = (shape === 'rect' || shape === 'square');
           if (quadVis && ni < quadVis.length && quadVis[ni]) {
             usedAtlas = true;
-          } else {
+          } else if (!isPlainRect) {
             const atlas = getShapeAtlas();
             if (atlas && !atlas.disabled) {
               const fillCss = v.color || '#0ea5e9';
