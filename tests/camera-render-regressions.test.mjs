@@ -858,10 +858,11 @@ test('a long edge crossing the viewport is clipped, not discarded', async () => 
   // Arrow size is customizable (Style attributes), so clipped coordinates vary
   // with gap = arrowSize (+ node radius). Check shape and that coordinates are
   // near the expected clipped viewport, not an exact hard-coded value.
-  assert.match(d, /^M\s+\d+\s+0\s+L\s+\d+\s+0$/, `visible edge segment is drawn: ${d}`);
+  assert.match(d, /^M\s+-?\d+(?:\.\d+)?\s+0\s+L\s+\d+\s+0$/, `visible edge segment is drawn: ${d}`);
   const nums = (d.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
   assert.equal(nums.length, 4, `expected 4 numbers in path: ${d}`);
-  assert.ok(nums[0] >= 20 && nums[0] <= 50, `start x ${nums[0]} near node radius + arrow gap`);
+  // Untipped source end starts at node center (edge-endpoint rule).
+  assert.ok(Math.abs(nums[0]) <= 1, `start x ${nums[0]} at untipped node center`);
   assert.ok(nums[2] >= 10999950 && nums[2] <= 11000000, `end x ${nums[2]} near clipped viewport`);
   assert.equal(document.querySelector('#edgesLayer .edge-hit')?.getAttribute('d'), d,
     'the hit path uses the same clipped geometry');
@@ -887,7 +888,8 @@ test('an edge whose endpoint is beyond the SVG coordinate limit is clipped safel
   setCanvasRect(svg);
 
   const d = document.querySelector('#edgesLayer .edge-line')?.getAttribute('d') || '';
-  assert.match(d, /^M\s+27\s+0\s+L\s+30000000\s+0$/, `edge is clipped at the safe limit: ${d}`);
+  // Untipped start is at node center; end is clipped at the safe render limit.
+  assert.match(d, /^M\s+0\s+0\s+L\s+30000000\s+0$/, `edge is clipped at the safe limit: ${d}`);
   assert.equal(document.querySelector('#edgesLayer .edge-arrow'), null,
     'an arrowhead at an off-screen clipped target is not drawn');
   for (const raw of d.match(/-?\d+(?:\.\d+)?/g) || []) {
