@@ -1514,6 +1514,12 @@
     // Clear transparent; the screen blit will composite over the canvas background.
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    // Avoid feedback loop: graphGlBlitSceneFbo() leaves sceneTex bound on TEXTURE0 for
+    // sampling. If we then render into the FBO that owns sceneTex while it is still
+    // bound, solid (non-textured) draws trigger undefined feedback-loop behavior and
+    // can silently disappear (edges vanish while nodes/textured quads remain).
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
 
     // Draw retained scene into FBO (grid excluded - drawn live on top/below as needed).
     gl.useProgram(prog.prog);
@@ -1962,7 +1968,8 @@
       // --- EDGES (retained buffer, camera-independent in render-space) ---
       // Build every frame for correctness (edge endpoints follow nodes), but upload
       // only the changed range into the retained GPU buffer.
-      {
+      // Skip when only node selection changed (edge geometry/style unaffected).
+      if (!selOnlyNode) {
         const b = new GlMeshBuilder();
         const selEdgeColor = parseCssColorToRgba(SEL_EDGE_COLOR, '#22d3ee');
         for (const ed of edgeData) {
