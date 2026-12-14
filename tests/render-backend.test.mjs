@@ -41,8 +41,13 @@ function makeFakeGl(canvas) {
     TEXTURE_WRAP_S: 0x2802,
     TEXTURE_WRAP_T: 0x2803,
     LINEAR: 0x2601,
+    NEAREST: 0x2600,
     CLAMP_TO_EDGE: 0x812F,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    FRAMEBUFFER: 0x8D40,
+    COLOR_ATTACHMENT0: 0x8CE0,
+    FRAMEBUFFER_COMPLETE: 0x8CD5,
+    MAX_TEXTURE_SIZE: 0x0D33,
     drawingBufferWidth: canvas.width || 1000,
     drawingBufferHeight: canvas.height || 660,
     isContextLost() { return this._lost; },
@@ -56,6 +61,10 @@ function makeFakeGl(canvas) {
     attachShader() {},
     linkProgram() {},
     getProgramParameter() { return true; },
+    getParameter(pname) {
+      if (pname === 0x0D33) return 4096; // MAX_TEXTURE_SIZE
+      return 0;
+    },
     getProgramInfoLog() { return ''; },
     deleteProgram() {},
     getAttribLocation(_p, name) { return ({ aPos: 0, aColor: 1, aUv: 2 }[name] ?? 0); },
@@ -89,7 +98,11 @@ function makeFakeGl(canvas) {
     texImage2D() { calls.texImage2D++; },
     deleteTexture() {},
     activeTexture() {},
-    createFramebuffer() { return {}; },
+    createFramebuffer() { return { _fb: true }; },
+    bindFramebuffer() {},
+    framebufferTexture2D() {},
+    checkFramebufferStatus() { return 0x8CD5; },
+    deleteFramebuffer() {},
     getExtension(name) { if (name === 'WEBGL_lose_context') return this.__loseExt; return null; },
   };
   gl.__loseExt = {

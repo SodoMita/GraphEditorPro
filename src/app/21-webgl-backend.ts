@@ -799,9 +799,17 @@
       for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
         try { if ((seg as any).vbo) gl.deleteBuffer((seg as any).vbo); } catch {}
       }
+      try { if ((graphGl as any).sceneTex) gl.deleteTexture((graphGl as any).sceneTex); } catch {}
+      try { if ((graphGl as any).sceneFbo) gl.deleteFramebuffer((graphGl as any).sceneFbo); } catch {}
       try { if (graphGl.prog) gl.deleteProgram(graphGl.prog.prog); } catch {}
     }
     shapeAtlas = null;
+    (graphGl as any).sceneTex = null;
+    (graphGl as any).sceneFbo = null;
+    (graphGl as any).sceneFboW = 0;
+    (graphGl as any).sceneFboH = 0;
+    (graphGl as any).sceneValid = false;
+    (graphGl as any).sceneCamKey = '';
     graphGl.gl = null; graphGl.prog = null; graphGl.vbo = null; graphGl.textCache = null;
     resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
@@ -1346,6 +1354,239 @@
   }
 
 
+  function graphGlEnsureSceneFbo(gl: WebGLRenderingContext, w: number, h: number): boolean {
+    const g: any = graphGl as any;
+    try {
+      if (typeof gl.createFramebuffer !== 'function' || typeof gl.bindFramebuffer !== 'function') return false;
+      const maxTex = Math.min(8192, (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096);
+      const tw = Math.max(2, Math.min(maxTex, Math.floor(w)));
+      const th = Math.max(2, Math.min(maxTex, Math.floor(h)));
+      if (g.sceneFbo && g.sceneTex && g.sceneFboW === tw && g.sceneFboH === th) return true;
+      try { if (g.sceneTex) gl.deleteTexture(g.sceneTex); } catch {}
+      try { if (g.sceneFbo) gl.deleteFramebuffer(g.sceneFbo); } catch {}
+      const tex = gl.createTexture();
+      const fbo = gl.createFramebuffer();
+      if (!tex || !fbo) { g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0; return false; }
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      if (!ok) {
+        try { gl.deleteTexture(tex); } catch {}
+        try { gl.deleteFramebuffer(fbo); } catch {}
+        g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0;
+        return false;
+      }
+      g.sceneFbo = fbo;
+      g.sceneTex = tex;
+      g.sceneFboW = tw;
+      g.sceneFboH = th;
+      g.sceneCamKey = '';
+      return true;
+    } catch {
+      g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0; g.sceneValid = false;
+      return false;
+    }
+  }
+
+  function graphGlSceneFboMargin(): number {
+    // 1.5x => 25% viewport margin on each side for pan reuse.
+    return 1.5;
+  }
+
+  function graphGlMakeFboMapping(m: GraphCameraMapping, fboW: number, fboH: number): GraphCameraMapping {
+    const fboLogicalW = fboW / m.dpr;
+    const fboLogicalH = fboH / m.dpr;
+    const dx = (fboLogicalW - m.vpW) / 2;
+    const dy = (fboLogicalH - m.vpH) / 2;
+    return {
+      ...m,
+      vpW: fboLogicalW,
+      vpH: fboLogicalH,
+      tx: m.tx + dx,
+      ty: m.ty + dy,
+      clipScaleX: 2 / fboLogicalW,
+      clipScaleY: -2 / fboLogicalH,
+      clipTx: -1,
+      clipTy: 1,
+    };
+  }
+
+  function graphGlRenderSceneToFbo(m: GraphCameraMapping): boolean {
+    const gl = graphGl.gl; const prog = graphGl.prog;
+    if (!gl || !prog) return false;
+    const g: any = graphGl as any;
+    try {
+    const margin = graphGlSceneFboMargin();
+    const fboW = Math.ceil(m.vpW * m.dpr * margin);
+    const fboH = Math.ceil(m.vpH * m.dpr * margin);
+    if (!graphGlEnsureSceneFbo(gl, fboW, fboH)) return false;
+    const fboM = graphGlMakeFboMapping(m, g.sceneFboW, g.sceneFboH);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, g.sceneFbo);
+    gl.viewport(0, 0, g.sceneFboW, g.sceneFboH);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    // Clear transparent; the screen blit will composite over the canvas background.
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // Draw retained scene into FBO (grid excluded - drawn live on top/below as needed).
+    gl.useProgram(prog.prog);
+    const pointMode = !!(graphGl as any).lastPointMode;
+    // edges
+    if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
+      glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, fboM, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
+    }
+    if (pointMode) {
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
+        const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (graphGl.lastDpr || 1))));
+        glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null, 0, gl.POINTS, psize);
+      }
+    } else {
+      if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
+        const nodeCount = graphGl.lastNodeCount;
+        const quadTexBySlot = graphGl.lastQuadTexBySlot;
+        const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
+        let i = 0;
+        while (i < nodeCount) {
+          const tex = quadTexBySlot[i];
+          if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
+          let j = i + 1;
+          while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
+          const startVert = i * 6;
+          const vertCount = (j - i) * 6;
+          glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, fboM, true, tex, startVert);
+          i = j;
+        }
+      }
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null);
+      const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
+      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, fboM, false, null);
+      if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
+        for (const batch of graphGl.lastTextBatches) {
+          glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, fboM, true, batch.tex, batch.startVert);
+        }
+      }
+    }
+    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, fboM, false, null);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // Restore screen viewport (FBO render changed it).
+    syncGraphGlCanvasSize();
+    gl.viewport(0, 0, graphGl.canvas!.width, graphGl.canvas!.height);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    g.sceneCamKey = graphGl.lastCameraKey;
+    g.sceneCamTx = m.tx;
+    g.sceneCamTy = m.ty;
+    g.sceneCamScale = m.scale;
+    g.sceneCamVpW = m.vpW;
+    g.sceneCamVpH = m.vpH;
+    g.sceneCamDpr = m.dpr;
+    g.sceneFboLogicalW = g.sceneFboW / m.dpr;
+    g.sceneFboLogicalH = g.sceneFboH / m.dpr;
+    g.sceneValid = true;
+    return true;
+    } catch {
+      try { gl.bindFramebuffer((gl as any).FRAMEBUFFER || 0x8D40, null); } catch {}
+      try { if (graphGl.canvas) { syncGraphGlCanvasSize(); gl.viewport(0, 0, graphGl.canvas.width, graphGl.canvas.height); } } catch {}
+      g.sceneValid = false;
+      return false;
+    }
+  }
+
+  function graphGlCanBlitSceneFbo(m: GraphCameraMapping): boolean {
+    const g: any = graphGl as any;
+    if (!graphGl.gl || !graphGl.prog || !g.sceneFbo || !g.sceneTex || !g.sceneValid) return false;
+    if (g.sceneCamScale !== m.scale || g.sceneCamVpW !== m.vpW || g.sceneCamVpH !== m.vpH || g.sceneCamDpr !== m.dpr) return false;
+    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
+    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
+    const txRef = g.sceneCamTx as number;
+    const tyRef = g.sceneCamTy as number;
+    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const minU = Math.min(u0, u1), maxU = Math.max(u0, u1);
+    const minV = Math.min(vTop, vBot), maxV = Math.max(vTop, vBot);
+    const eps = 0.001;
+    return !(minU < -eps || maxU > 1 + eps || minV < -eps || maxV > 1 + eps);
+  }
+
+  function graphGlBlitSceneFbo(m: GraphCameraMapping): boolean {
+    const gl = graphGl.gl; const prog = graphGl.prog;
+    const g: any = graphGl as any;
+    if (!graphGlCanBlitSceneFbo(m)) return false;
+
+    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
+    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
+    const txRef = g.sceneCamTx as number;
+    const tyRef = g.sceneCamTy as number;
+    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
+    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
+
+    // Draw fullscreen quad into the already-prepared screen framebuffer.
+    const rs = glRs();
+    const x0 = (0 - m.tx) * rs / m.scale;
+    const y0 = (0 - m.ty) * rs / m.scale;
+    const x1 = (m.vpW - m.tx) * rs / m.scale;
+    const y1 = (m.vpH - m.ty) * rs / m.scale;
+
+    const data = new Float32Array([
+      x0,y0, 1,1,1,1, u0,vTop,
+      x1,y0, 1,1,1,1, u1,vTop,
+      x1,y1, 1,1,1,1, u1,vBot,
+      x0,y0, 1,1,1,1, u0,vTop,
+      x1,y1, 1,1,1,1, u1,vBot,
+      x0,y1, 1,1,1,1, u0,vBot,
+    ]);
+
+    gl.useProgram(prog.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, graphGl.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+    const stride = 8 * 4;
+    gl.enableVertexAttribArray(prog.aPos);
+    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(prog.aColor);
+    gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
+    gl.enableVertexAttribArray(prog.aUv);
+    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
+    const u = graphGlClipUniform(m);
+    gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
+    gl.uniform1f(prog.uUseTex, 1);
+    gl.uniform1f(prog.uPointSize, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, g.sceneTex);
+    gl.uniform1i(prog.uTex, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    return true;
+  }
+
+  function graphGlPresentScene(m: GraphCameraMapping): void {
+    const gl = graphGl.gl; const prog = graphGl.prog;
+    if (!gl || !prog) return;
+    if (graphGlRenderSceneToFbo(m)) {
+      // Screen was cleared by caller; draw grid live, then blit cached scene.
+      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+      graphGlBlitSceneFbo(m);
+      return;
+    }
+    graphGlDrawRetained(m);
+  }
+
   function graphGlDrawRetained(m: GraphCameraMapping) {
     const gl = graphGl.gl; const prog = graphGl.prog;
     if (!gl || !prog) return;
@@ -1445,7 +1686,8 @@
         return;
       }
       if (dataSame && !cameraSame && !selChanged && !textNeedsReraster) {
-        // Camera moved (pan/zoom) but scene data unchanged: update uniform + grid only, redraw retained buffers.
+        // Camera moved (pan/zoom) but scene data unchanged.
+        // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
         const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
@@ -1464,9 +1706,44 @@
           }
           glUploadSeg(graphGl.gridSeg, gl, b, 'grid');
         }
+        const gAny: any = graphGl as any;
+        const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
+        if (purePan && graphGlCanBlitSceneFbo(m)) {
+          // Grid is drawn live (correct for current camera); scene comes from cached FBO.
+          if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+          graphGlBlitSceneFbo(m);
+          return;
+        }
+        if (purePan) {
+          // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
+          if (graphGlRenderSceneToFbo(m)) {
+            if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+            graphGlBlitSceneFbo(m);
+            return;
+          }
+        }
+        // Zoom/resize or FBO unavailable: direct draw (avoid oversized-FBO cost on zoom).
+        // Store current camera as ref so the next pure-pan frame can detect "pure pan" and warm the FBO.
+        gAny.sceneCamScale = m.scale;
+        gAny.sceneCamVpW = m.vpW;
+        gAny.sceneCamVpH = m.vpH;
+        gAny.sceneCamDpr = m.dpr;
+        gAny.sceneCamTx = m.tx;
+        gAny.sceneCamTy = m.ty;
+        gAny.sceneValid = false;
         graphGlDrawRetained(m);
         return;
       }
+
+      // Scene/selection/text changed: cached FBO no longer matches.
+      // Keep camera ref updated so the next pure-pan frame can warm the FBO.
+      (graphGl as any).sceneValid = false;
+      (graphGl as any).sceneCamScale = m.scale;
+      (graphGl as any).sceneCamVpW = m.vpW;
+      (graphGl as any).sceneCamVpH = m.vpH;
+      (graphGl as any).sceneCamDpr = m.dpr;
+      (graphGl as any).sceneCamTx = m.tx;
+      (graphGl as any).sceneCamTy = m.ty;
 
       const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selNodeChanged && !selEdgeChanged && !bulkChanged;
       const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selEdgeChanged && !selNodeChanged && !bulkChanged;
@@ -1590,7 +1867,7 @@
         (graphGl as any).lastSelNodeIds = new Set(selectedNodes);
         (graphGl as any).lastSelEdgeIds = new Set(selectedEdges);
         (graphGl as any).lastBulk = bulk;
-        graphGlDrawRetained(m);
+        graphGlPresentScene(m);
         try {
           const a11y = getGraphA11yLayer();
           if (a11y) a11y.textContent = `Graph (WebGL, zoomed out): ${state.nodes.length} nodes, ${state.edges.length} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`;
