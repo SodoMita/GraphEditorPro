@@ -8047,6 +8047,65 @@ function nodeRadius(n) {
     // Approximate "radius" for edge endpoint offset: average of half-width/height
     return Math.max(12, (v.width + v.height) / 4);
 }
+function nodeShapeBoundaryPoints(shape, hw, hh) {
+    if (shape === 'diamond')
+        return [{ x: 0, y: -hh }, { x: hw, y: 0 }, { x: 0, y: hh }, { x: -hw, y: 0 }];
+    if (shape === 'triangleUp')
+        return [{ x: 0, y: -hh }, { x: hw, y: hh }, { x: -hw, y: hh }];
+    if (shape === 'triangleDown')
+        return [{ x: 0, y: hh }, { x: hw, y: -hh }, { x: -hw, y: -hh }];
+    if (shape === 'hexagon') {
+        const q = hw / 2; // hw = w/2, so q = w/4
+        return [{ x: -hw + q, y: -hh }, { x: hw - q, y: -hh }, { x: hw, y: 0 }, { x: hw - q, y: hh }, { x: -hw + q, y: hh }, { x: -hw, y: 0 }];
+    }
+    // square/rect fallback
+    return [{ x: -hw, y: -hh }, { x: hw, y: -hh }, { x: hw, y: hh }, { x: -hw, y: hh }];
+}
+// Distance from node center to its shape boundary along (dirX,dirY).
+// Uses actual shape geometry (not circle radius) so edge endpoints land on
+// the rendered shape.
+function nodeBoundaryDistance(n, dirX, dirY, vc = null) {
+    const v = (typeof nodeVisualC === 'function') ? nodeVisualC(n, vc) : nodeVisual(n);
+    const hw = Math.max(1, (v.width || 50) / 2);
+    const hh = Math.max(1, (v.height || 50) / 2);
+    const shape = v.shape || (state.settings && state.settings.nodeShape) || 'circle';
+    const len = Math.hypot(dirX, dirY) || 1;
+    const ux = dirX / len, uy = dirY / len;
+    if (shape === 'square' || shape === 'rect' || shape === 'roundedRect') {
+        const tx = Math.abs(ux) > 1e-9 ? hw / Math.abs(ux) : Infinity;
+        const ty = Math.abs(uy) > 1e-9 ? hh / Math.abs(uy) : Infinity;
+        return Math.min(tx, ty);
+    }
+    if (shape === 'diamond') {
+        const d = Math.abs(ux) / hw + Math.abs(uy) / hh;
+        return d > 1e-9 ? 1 / d : Math.min(hw, hh);
+    }
+    if (shape === 'triangleUp' || shape === 'triangleDown' || shape === 'hexagon') {
+        const pts = nodeShapeBoundaryPoints(shape, hw, hh);
+        let best = Infinity;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+            const x1 = pts[j].x, y1 = pts[j].y, x2 = pts[i].x, y2 = pts[i].y;
+            const ex = x2 - x1, ey = y2 - y1;
+            const den = ux * ey - uy * ex;
+            if (Math.abs(den) < 1e-9)
+                continue;
+            const t = (x1 * ey - y1 * ex) / den;
+            const s = Math.abs(ex) > Math.abs(ey) ? (ux * t - x1) / (ex || 1e-9) : (uy * t - y1) / (ey || 1e-9);
+            if (t >= -1e-9 && s >= -1e-9 && s <= 1 + 1e-9) {
+                if (t < best)
+                    best = t;
+            }
+        }
+        if (Number.isFinite(best) && best >= 0)
+            return best;
+        // Fallback: approximate
+        const d = Math.abs(ux) / hw + Math.abs(uy) / hh;
+        return d > 1e-9 ? 1 / d : Math.min(hw, hh);
+    }
+    // ellipse / circle (default)
+    const d = (ux * ux) / (hw * hw) + (uy * uy) / (hh * hh);
+    return d > 1e-9 ? 1 / Math.sqrt(d) : Math.min(hw, hh);
+}
 const ARROW_LEN = 18; // arrow length from base to tip
 const ARROW_HW = 8; // arrow half-width
 // Liang–Barsky clip of the straight centre line to the safe render-space
@@ -8116,7 +8175,6 @@ function edgeLabelVisible(a, b, bounds = edgeLabelViewport().bounds) {
     return Boolean(bounds) && mx >= bounds.x0 && mx <= bounds.x1 && my >= bounds.y0 && my <= bounds.y1;
 }
 function edgePath(a, b, e, vc = null, skipPath = false) {
-    const ra = nodeRadiusC(a, vc), rb = nodeRadiusC(b, vc);
     const rc = clampRenderCoord;
     const rawAx = rawRenderX(a.x), rawAy = rawRenderY(a.y);
     const rawBx = rawRenderX(b.x), rawBy = rawRenderY(b.y);
@@ -8138,31 +8196,38 @@ function edgePath(a, b, e, vc = null, skipPath = false) {
         const spread = 0.72;
         const loop = 78 + Math.abs(step) * 10;
         // All geometry stays in raw world units until the final rc() writes.
-        const sxRaw = rawAx + Math.cos(angle - spread) * (ra + arrowGapStart);
-        const syRaw = rawAy + Math.sin(angle - spread) * (ra + arrowGapStart);
-        const txRaw = rawAx + Math.cos(angle + spread) * (ra + arrowGapEnd);
-        const tyRaw = rawAy + Math.sin(angle + spread) * (ra + arrowGapEnd);
-        const c1xRaw = rawAx + Math.cos(angle - spread * 0.45) * (ra + loop);
-        const c1yRaw = rawAy + Math.sin(angle - spread * 0.45) * (ra + loop);
-        const c2xRaw = rawAx + Math.cos(angle + spread * 0.45) * (ra + loop);
-        const c2yRaw = rawAy + Math.sin(angle + spread * 0.45) * (ra + loop);
-        const labelRawX = rawAx + Math.cos(angle) * (ra + loop * 0.78);
-        const labelRawY = rawAy + Math.sin(angle) * (ra + loop * 0.78);
+        // Use shape boundary distances (not circle radius) so the loop attaches
+        // to the actual node shape.
+        const sa = Math.cos(angle - spread), sb = Math.sin(angle - spread);
+        const ea = Math.cos(angle + spread), eb = Math.sin(angle + spread);
+        const dStart = nodeBoundaryDistance(a, sa, sb, vc);
+        const dEnd = nodeBoundaryDistance(a, ea, eb, vc);
+        // Tipped ends land on the shape boundary (tip) with the line pulled back
+        // by arrow gap. Untipped ends attach to the shape boundary (self-loops
+        // stay attached to the node; normal edges use center per the endpoint rule).
+        const sxRaw = rawAx + sa * (hasStart ? (dStart + arrowGapStart) : dStart);
+        const syRaw = rawAy + sb * (hasStart ? (dStart + arrowGapStart) : dStart);
+        const txRaw = rawAx + ea * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
+        const tyRaw = rawAy + eb * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
+        const dLoop = Math.max(dStart, dEnd);
+        const c1xRaw = rawAx + Math.cos(angle - spread * 0.45) * (dLoop + loop);
+        const c1yRaw = rawAy + Math.sin(angle - spread * 0.45) * (dLoop + loop);
+        const c2xRaw = rawAx + Math.cos(angle + spread * 0.45) * (dLoop + loop);
+        const c2yRaw = rawAy + Math.sin(angle + spread * 0.45) * (dLoop + loop);
+        const labelRawX = rawAx + Math.cos(angle) * (dLoop + loop * 0.78);
+        const labelRawY = rawAy + Math.sin(angle) * (dLoop + loop * 0.78);
         const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
         const c1x = rc(c1xRaw), c1y = rc(c1yRaw), c2x = rc(c2xRaw), c2y = rc(c2yRaw);
         const labelX = rc(labelRawX), labelY = rc(labelRawY);
         const arrowAngle = Math.atan2(ty - c2y, tx - c2x);
-        const ac = Math.cos(arrowAngle), as = Math.sin(arrowAngle);
-        const tipX = hasEnd ? rc(txRaw + ac * arrowGapEnd) : null;
-        const tipY = hasEnd ? rc(tyRaw + as * arrowGapEnd) : null;
+        const tipX = hasEnd ? rc(rawAx + ea * dEnd) : null;
+        const tipY = hasEnd ? rc(rawAy + eb * dEnd) : null;
         // For mutual self-loop, also compute start arrow opposite direction
         let startTipX = null, startTipY = null, startArrowAngle = null;
         if (hasStart) {
-            const startAngle = Math.atan2(sy - c1y, sx - c1x);
-            const sac = Math.cos(startAngle), sas = Math.sin(startAngle);
-            startTipX = rc(sxRaw + sac * arrowGapStart);
-            startTipY = rc(syRaw + sas * arrowGapStart);
-            startArrowAngle = startAngle;
+            startArrowAngle = Math.atan2(sy - c1y, sx - c1x);
+            startTipX = rc(rawAx + sa * dStart);
+            startTipY = rc(rawAy + sb * dStart);
         }
         return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'cubic', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x, c1y, c2x, c2y };
     }
@@ -8174,32 +8239,78 @@ function edgePath(a, b, e, vc = null, skipPath = false) {
     const offset = edgeSiblingOffset(e);
     // ORIGINAL midpoint (raw world units), independent of the clipped segment.
     const midRawX = (rawAx + rawBx) / 2, midRawY = (rawAy + rawBy) / 2;
-    // A clipped endpoint is an intersection with the safe window, not a node
-    // boundary: do not reserve a radius or arrow gap there.
-    const sxRaw = clip.startClipped ? clip.x0 : clip.x0 + ux * (ra + arrowGapStart);
-    const syRaw = clip.startClipped ? clip.y0 : clip.y0 + uy * (ra + arrowGapStart);
-    const txRaw = clip.endClipped ? clip.x1 : clip.x1 - ux * (rb + arrowGapEnd);
-    const tyRaw = clip.endClipped ? clip.y1 : clip.y1 - uy * (rb + arrowGapEnd);
-    const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
+    // Shape boundary distances along the straight center line (fallback / straight case).
+    // Tipped ends land on the shape boundary; untipped ends start at node center.
+    const da = nodeBoundaryDistance(a, ux, uy, vc);
+    const db = nodeBoundaryDistance(b, -ux, -uy, vc);
     if (Math.abs(offset) > 1) {
+        // Quad (curved) edge: use tangent direction (control point -> node center)
+        // for the shape boundary so the arrow follows the curve into the shape.
         const mxRaw = midRawX - uy * offset, myRaw = midRawY + ux * offset;
         const mx = rc(mxRaw), my = rc(myRaw);
-        const arrowAngle = Math.atan2(tyRaw - myRaw, txRaw - mxRaw);
-        const ac = Math.cos(arrowAngle), as = Math.sin(arrowAngle);
-        const startArrowAngle = Math.atan2(syRaw - myRaw, sxRaw - mxRaw);
-        const sac = Math.cos(startArrowAngle), sas = Math.sin(startArrowAngle);
-        const tipX = clip.endClipped || !hasEnd ? null : rc(txRaw + ac * arrowGapEnd);
-        const tipY = clip.endClipped || !hasEnd ? null : rc(tyRaw + as * arrowGapEnd);
-        const startTipX = clip.startClipped || !hasStart ? null : rc(sxRaw + sac * arrowGapStart);
-        const startTipY = clip.startClipped || !hasStart ? null : rc(syRaw + sas * arrowGapStart);
+        // End side (B): incoming direction is from control point toward B center.
+        let txRaw, tyRaw, tipX = null, tipY = null, arrowAngle;
+        const endInX = rawBx - mxRaw, endInY = rawBy - myRaw;
+        const endInLen = Math.hypot(endInX, endInY) || 1;
+        const endInUx = endInX / endInLen, endInUy = endInY / endInLen;
+        const dbT = nodeBoundaryDistance(b, -endInUx, -endInUy, vc);
+        arrowAngle = Math.atan2(endInUy, endInUx); // points toward B
+        if (clip.endClipped) {
+            txRaw = clip.x1;
+            tyRaw = clip.y1;
+        }
+        else if (!hasEnd) {
+            txRaw = rawBx;
+            tyRaw = rawBy;
+        }
+        else {
+            txRaw = rawBx - endInUx * (dbT + arrowGapEnd);
+            tyRaw = rawBy - endInUy * (dbT + arrowGapEnd);
+        }
+        if (!clip.endClipped && hasEnd) {
+            tipX = rc(rawBx - endInUx * dbT);
+            tipY = rc(rawBy - endInUy * dbT);
+        }
+        // Start side (A): incoming direction is from control point toward A center.
+        let sxRaw, syRaw, startTipX = null, startTipY = null, startArrowAngle;
+        const startInX = rawAx - mxRaw, startInY = rawAy - myRaw;
+        const startInLen = Math.hypot(startInX, startInY) || 1;
+        const startInUx = startInX / startInLen, startInUy = startInY / startInLen;
+        const daT = nodeBoundaryDistance(a, -startInUx, -startInUy, vc);
+        startArrowAngle = Math.atan2(startInUy, startInUx); // points toward A
+        if (clip.startClipped) {
+            sxRaw = clip.x0;
+            syRaw = clip.y0;
+        }
+        else if (!hasStart) {
+            sxRaw = rawAx;
+            syRaw = rawAy;
+        }
+        else {
+            sxRaw = rawAx - startInUx * (daT + arrowGapStart);
+            syRaw = rawAy - startInUy * (daT + arrowGapStart);
+        }
+        if (!clip.startClipped && hasStart) {
+            startTipX = rc(rawAx - startInUx * daT);
+            startTipY = rc(rawAy - startInUy * daT);
+        }
+        const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
         return { path: skipPath ? '' : `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`, labelX: mx, labelY: my, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'quad', sx, sy, ex: tx, ey: ty, cx: mx, cy: my, c1x: null, c1y: null, c2x: null, c2y: null };
     }
+    // Straight edge.
+    // A clipped endpoint is an intersection with the safe window, not a node
+    // boundary: do not reserve shape/arrow gap there.
+    const sxRaw = clip.startClipped ? clip.x0 : (hasStart ? rawAx + ux * (da + arrowGapStart) : rawAx);
+    const syRaw = clip.startClipped ? clip.y0 : (hasStart ? rawAy + uy * (da + arrowGapStart) : rawAy);
+    const txRaw = clip.endClipped ? clip.x1 : (hasEnd ? rawBx - ux * (db + arrowGapEnd) : rawBx);
+    const tyRaw = clip.endClipped ? clip.y1 : (hasEnd ? rawBy - uy * (db + arrowGapEnd) : rawBy);
+    const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
     const arrowAngle = Math.atan2(uy, ux);
     const startArrowAngle = Math.atan2(-uy, -ux);
-    const tipX = clip.endClipped || !hasEnd ? null : rc(clip.x1 - ux * rb);
-    const tipY = clip.endClipped || !hasEnd ? null : rc(clip.y1 - uy * rb);
-    const startTipX = clip.startClipped || !hasStart ? null : rc(clip.x0 + ux * ra);
-    const startTipY = clip.startClipped || !hasStart ? null : rc(clip.y0 + uy * ra);
+    const tipX = clip.endClipped || !hasEnd ? null : rc(rawBx - ux * db);
+    const tipY = clip.endClipped || !hasEnd ? null : rc(rawBy - uy * db);
+    const startTipX = clip.startClipped || !hasStart ? null : rc(rawAx + ux * da);
+    const startTipY = clip.startClipped || !hasStart ? null : rc(rawAy + uy * da);
     return { path: skipPath ? '' : `M ${sx} ${sy} L ${tx} ${ty}`, labelX: rc(midRawX), labelY: rc(midRawY), tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'line', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x: null, c1y: null, c2x: null, c2y: null };
 }
 // A 50-unit node becomes sub-pixel when Fit spans millions of units, so
