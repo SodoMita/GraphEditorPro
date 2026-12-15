@@ -8218,13 +8218,6 @@ function edgePath(a, b, e, vc = null, skipPath = false) {
         const ea = Math.cos(angle + spread), eb = Math.sin(angle + spread);
         const dStart = nodeBoundaryDistance(a, sa, sb, vc);
         const dEnd = nodeBoundaryDistance(a, ea, eb, vc);
-        // Tipped ends land on the shape boundary (tip) with the line pulled back
-        // by arrow gap. Untipped ends attach to the shape boundary (self-loops
-        // stay attached to the node; normal edges use center per the endpoint rule).
-        const sxRaw = rawAx + sa * (hasStart ? (dStart + arrowGapStart) : dStart);
-        const syRaw = rawAy + sb * (hasStart ? (dStart + arrowGapStart) : dStart);
-        const txRaw = rawAx + ea * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
-        const tyRaw = rawAy + eb * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
         const dLoop = Math.max(dStart, dEnd);
         const c1xRaw = rawAx + Math.cos(angle - spread * 0.45) * (dLoop + loop);
         const c1yRaw = rawAy + Math.sin(angle - spread * 0.45) * (dLoop + loop);
@@ -8232,19 +8225,35 @@ function edgePath(a, b, e, vc = null, skipPath = false) {
         const c2yRaw = rawAy + Math.sin(angle + spread * 0.45) * (dLoop + loop);
         const labelRawX = rawAx + Math.cos(angle) * (dLoop + loop * 0.78);
         const labelRawY = rawAy + Math.sin(angle) * (dLoop + loop * 0.78);
+        // Place endpoints and arrow tips along the control-point-to-node direction
+        // (same as the curved quad case) so the arrowhead follows the bezier tangent
+        // instead of the radial spread direction. Without this the tip sits on the
+        // radial but is oriented by the tangent, which makes self-loop arrows look
+        // rotated (off counterclockwise).
+        const endInX = rawAx - c2xRaw, endInY = rawAy - c2yRaw;
+        const endInLen = Math.hypot(endInX, endInY) || 1;
+        const endInUx = endInX / endInLen, endInUy = endInY / endInLen;
+        const dEndT = nodeBoundaryDistance(a, -endInUx, -endInUy, vc);
+        const arrowAngle = Math.atan2(endInUy, endInUx); // points toward node center
+        const txRaw = hasEnd ? rawAx - endInUx * (dEndT + arrowGapEnd) : rawAx - endInUx * dEndT;
+        const tyRaw = hasEnd ? rawAy - endInUy * (dEndT + arrowGapEnd) : rawAy - endInUy * dEndT;
+        const tipX = hasEnd ? rc(rawAx - endInUx * dEndT) : null;
+        const tipY = hasEnd ? rc(rawAy - endInUy * dEndT) : null;
+        const startInX = rawAx - c1xRaw, startInY = rawAy - c1yRaw;
+        const startInLen = Math.hypot(startInX, startInY) || 1;
+        const startInUx = startInX / startInLen, startInUy = startInY / startInLen;
+        const dStartT = nodeBoundaryDistance(a, -startInUx, -startInUy, vc);
+        let startTipX = null, startTipY = null, startArrowAngle = null;
+        startArrowAngle = Math.atan2(startInUy, startInUx); // points toward node center
+        const sxRaw = hasStart ? rawAx - startInUx * (dStartT + arrowGapStart) : rawAx - startInUx * dStartT;
+        const syRaw = hasStart ? rawAy - startInUy * (dStartT + arrowGapStart) : rawAy - startInUy * dStartT;
+        if (hasStart) {
+            startTipX = rc(rawAx - startInUx * dStartT);
+            startTipY = rc(rawAy - startInUy * dStartT);
+        }
         const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
         const c1x = rc(c1xRaw), c1y = rc(c1yRaw), c2x = rc(c2xRaw), c2y = rc(c2yRaw);
         const labelX = rc(labelRawX), labelY = rc(labelRawY);
-        const arrowAngle = Math.atan2(ty - c2y, tx - c2x);
-        const tipX = hasEnd ? rc(rawAx + ea * dEnd) : null;
-        const tipY = hasEnd ? rc(rawAy + eb * dEnd) : null;
-        // For mutual self-loop, also compute start arrow opposite direction
-        let startTipX = null, startTipY = null, startArrowAngle = null;
-        if (hasStart) {
-            startArrowAngle = Math.atan2(sy - c1y, sx - c1x);
-            startTipX = rc(rawAx + sa * dStart);
-            startTipY = rc(rawAy + sb * dStart);
-        }
         return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind: 'cubic', sx, sy, ex: tx, ey: ty, cx: null, cy: null, c1x, c1y, c2x, c2y };
     }
     const clip = clipEdgeSegment(rawAx, rawAy, rawBx, rawBy);
@@ -12112,37 +12121,42 @@ function graphGlRender(camera = currentCamera()) {
         if (dataSame && !cameraSame && !selChanged && !textNeedsReraster) {
             // Camera moved (pan/zoom) but scene data unchanged.
             // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
+            const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
             graphGl.lastCameraKey = cameraKey;
             graphGl.lastZoomKey = zoomKey;
-            const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-            const gridBuildKey = grid ? `${grid.__key || ''}|${inv.toFixed(6)}` : 'none';
-            if (gridBuildKey !== graphGl.lastGridBuildKey) {
-                const b = new GlMeshBuilder();
-                if (grid) {
-                    const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-                    const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-                    const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-                    const lineW = Math.max(0.5, 1) * inv;
-                    const lineWMajor = Math.max(0.5, 1.25) * inv;
-                    for (const x of (grid.vMinor || [])) {
-                        b.pushLine(x, y0, x, y1, lineW, minor);
+            // During pure pan resolution/scale does not change, so do not rebuild
+            // render buffers (grid is kept as-is). Zoom/resize may change grid
+            // resolution/decimation and must rebuild when the key changes.
+            if (!purePan || !graphGl.lastGridBuildKey) {
+                const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+                const gridBuildKey = grid ? `${grid.__key || ''}|${inv.toFixed(6)}` : 'none';
+                if (gridBuildKey !== graphGl.lastGridBuildKey) {
+                    const b = new GlMeshBuilder();
+                    if (grid) {
+                        const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+                        const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+                        const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+                        const lineW = Math.max(0.5, 1) * inv;
+                        const lineWMajor = Math.max(0.5, 1.25) * inv;
+                        for (const x of (grid.vMinor || [])) {
+                            b.pushLine(x, y0, x, y1, lineW, minor);
+                        }
+                        for (const y of (grid.hMinor || [])) {
+                            b.pushLine(x0, y, x1, y, lineW, minor);
+                        }
+                        for (const x of (grid.vMajor || [])) {
+                            b.pushLine(x, y0, x, y1, lineWMajor, major);
+                        }
+                        for (const y of (grid.hMajor || [])) {
+                            b.pushLine(x0, y, x1, y, lineWMajor, major);
+                        }
                     }
-                    for (const y of (grid.hMinor || [])) {
-                        b.pushLine(x0, y, x1, y, lineW, minor);
-                    }
-                    for (const x of (grid.vMajor || [])) {
-                        b.pushLine(x, y0, x, y1, lineWMajor, major);
-                    }
-                    for (const y of (grid.hMajor || [])) {
-                        b.pushLine(x0, y, x1, y, lineWMajor, major);
-                    }
+                    glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+                    graphGl.lastGridBuildKey = gridBuildKey;
                 }
-                glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
-                graphGl.lastGridBuildKey = gridBuildKey;
             }
-            const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
             if (purePan && graphGlCanBlitSceneFbo(m)) {
-                // Grid is drawn live (correct for current camera); scene comes from cached FBO.
+                // Pure pan: keep render buffers/resolution unchanged; draw cached grid + blit cached scene FBO.
                 if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0)
                     glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
                 graphGlBlitSceneFbo(m);
@@ -12150,6 +12164,7 @@ function graphGlRender(camera = currentCamera()) {
             }
             if (purePan) {
                 // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
+                // No buffer rebuilds (resolution unchanged).
                 if (graphGlRenderSceneToFbo(m)) {
                     if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0)
                         glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);

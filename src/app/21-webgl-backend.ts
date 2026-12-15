@@ -1805,35 +1805,41 @@
       if (dataSame && !cameraSame && !selChanged && !textNeedsReraster) {
         // Camera moved (pan/zoom) but scene data unchanged.
         // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
+        const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
-        const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
-        if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
-          const b = new GlMeshBuilder();
-          if (grid) {
-            const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-            const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-            const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-            const lineW = Math.max(0.5, 1) * inv;
-            const lineWMajor = Math.max(0.5, 1.25) * inv;
-            for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
-            for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
-            for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
-            for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
+        // During pure pan resolution/scale does not change, so do not rebuild
+        // render buffers (grid is kept as-is). Zoom/resize may change grid
+        // resolution/decimation and must rebuild when the key changes.
+        if (!purePan || !(graphGl as any).lastGridBuildKey) {
+          const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+          const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
+          if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
+            const b = new GlMeshBuilder();
+            if (grid) {
+              const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+              const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+              const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+              const lineW = Math.max(0.5, 1) * inv;
+              const lineWMajor = Math.max(0.5, 1.25) * inv;
+              for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
+              for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
+              for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
+              for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
+            }
+            glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+            (graphGl as any).lastGridBuildKey = gridBuildKey;
           }
-          glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
-          (graphGl as any).lastGridBuildKey = gridBuildKey;
         }
-        const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
         if (purePan && graphGlCanBlitSceneFbo(m)) {
-          // Grid is drawn live (correct for current camera); scene comes from cached FBO.
+          // Pure pan: keep render buffers/resolution unchanged; draw cached grid + blit cached scene FBO.
           if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
           graphGlBlitSceneFbo(m);
           return;
         }
         if (purePan) {
           // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
+          // No buffer rebuilds (resolution unchanged).
           if (graphGlRenderSceneToFbo(m)) {
             if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
             graphGlBlitSceneFbo(m);

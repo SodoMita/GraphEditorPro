@@ -1838,13 +1838,6 @@
       const ea = Math.cos(angle + spread), eb = Math.sin(angle + spread);
       const dStart = nodeBoundaryDistance(a, sa, sb, vc);
       const dEnd = nodeBoundaryDistance(a, ea, eb, vc);
-      // Tipped ends land on the shape boundary (tip) with the line pulled back
-      // by arrow gap. Untipped ends attach to the shape boundary (self-loops
-      // stay attached to the node; normal edges use center per the endpoint rule).
-      const sxRaw = rawAx + sa * (hasStart ? (dStart + arrowGapStart) : dStart);
-      const syRaw = rawAy + sb * (hasStart ? (dStart + arrowGapStart) : dStart);
-      const txRaw = rawAx + ea * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
-      const tyRaw = rawAy + eb * (hasEnd ? (dEnd + arrowGapEnd) : dEnd);
       const dLoop = Math.max(dStart, dEnd);
       const c1xRaw = rawAx + Math.cos(angle - spread * 0.45) * (dLoop + loop);
       const c1yRaw = rawAy + Math.sin(angle - spread * 0.45) * (dLoop + loop);
@@ -1852,19 +1845,37 @@
       const c2yRaw = rawAy + Math.sin(angle + spread * 0.45) * (dLoop + loop);
       const labelRawX = rawAx + Math.cos(angle) * (dLoop + loop * 0.78);
       const labelRawY = rawAy + Math.sin(angle) * (dLoop + loop * 0.78);
+      // Place endpoints and arrow tips along the control-point-to-node direction
+      // (same as the curved quad case) so the arrowhead follows the bezier tangent
+      // instead of the radial spread direction. Without this the tip sits on the
+      // radial but is oriented by the tangent, which makes self-loop arrows look
+      // rotated (off counterclockwise).
+      const endInX = rawAx - c2xRaw, endInY = rawAy - c2yRaw;
+      const endInLen = Math.hypot(endInX, endInY) || 1;
+      const endInUx = endInX / endInLen, endInUy = endInY / endInLen;
+      const dEndT = nodeBoundaryDistance(a, -endInUx, -endInUy, vc);
+      const arrowAngle = Math.atan2(endInUy, endInUx); // points toward node center
+      const txRaw = hasEnd ? rawAx - endInUx * (dEndT + arrowGapEnd) : rawAx - endInUx * dEndT;
+      const tyRaw = hasEnd ? rawAy - endInUy * (dEndT + arrowGapEnd) : rawAy - endInUy * dEndT;
+      const tipX = hasEnd ? rc(rawAx - endInUx * dEndT) : null;
+      const tipY = hasEnd ? rc(rawAy - endInUy * dEndT) : null;
+
+      const startInX = rawAx - c1xRaw, startInY = rawAy - c1yRaw;
+      const startInLen = Math.hypot(startInX, startInY) || 1;
+      const startInUx = startInX / startInLen, startInUy = startInY / startInLen;
+      const dStartT = nodeBoundaryDistance(a, -startInUx, -startInUy, vc);
+      let startTipX=null, startTipY=null, startArrowAngle=null;
+      startArrowAngle = Math.atan2(startInUy, startInUx); // points toward node center
+      const sxRaw = hasStart ? rawAx - startInUx * (dStartT + arrowGapStart) : rawAx - startInUx * dStartT;
+      const syRaw = hasStart ? rawAy - startInUy * (dStartT + arrowGapStart) : rawAy - startInUy * dStartT;
+      if(hasStart){
+        startTipX = rc(rawAx - startInUx * dStartT);
+        startTipY = rc(rawAy - startInUy * dStartT);
+      }
+
       const sx = rc(sxRaw), sy = rc(syRaw), tx = rc(txRaw), ty = rc(tyRaw);
       const c1x = rc(c1xRaw), c1y = rc(c1yRaw), c2x = rc(c2xRaw), c2y = rc(c2yRaw);
       const labelX = rc(labelRawX), labelY = rc(labelRawY);
-      const arrowAngle = Math.atan2(ty - c2y, tx - c2x);
-      const tipX = hasEnd ? rc(rawAx + ea * dEnd) : null;
-      const tipY = hasEnd ? rc(rawAy + eb * dEnd) : null;
-      // For mutual self-loop, also compute start arrow opposite direction
-      let startTipX=null, startTipY=null, startArrowAngle=null;
-      if(hasStart){
-        startArrowAngle = Math.atan2(sy - c1y, sx - c1x);
-        startTipX = rc(rawAx + sa * dStart);
-        startTipY = rc(rawAy + sb * dStart);
-      }
       return { path: skipPath ? '' : `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`, labelX, labelY, tx, ty, tipX, tipY, arrowAngle, startTipX, startTipY, startArrowAngle, arrowSize, kind:'cubic', sx, sy, ex:tx, ey:ty, cx:null, cy:null, c1x, c1y, c2x, c2y };
     }
     const clip = clipEdgeSegment(rawAx, rawAy, rawBx, rawBy);
