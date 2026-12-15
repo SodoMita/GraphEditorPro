@@ -11634,10 +11634,22 @@ function graphGlRender(camera = currentCamera()) {
         const textNeedsReraster = !nodePointMode && textZoomBucket > (graphGl.lastTextZoomBucket ?? -999);
         // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
         // frames (zoom/pan) when no graph/style/origin/draft change happened.
+        // Includes a numeric node-geometry hash so position/size drags (which do not
+        // bump graphRev) still invalidate the cached full fingerprint.
         const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
         const vrS = state.settings?.visibleRange;
         const _settingsRev = globalThis.settingsRev ?? 0;
-        const cheapSceneKey = `${graphRev}|${(typeof styleRev !== 'undefined' ? styleRev : 0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels() ? 1 : 0}|${nodePointMode ? 'P' : 'N'}|${vrS?.start ?? -9999}|${vrS?.end ?? -9999}|${state.nodes.length}|${state.edges.length}`;
+        let geomHash = 0;
+        const _nodesForKey = state.nodes;
+        for (let _ni = 0; _ni < _nodesForKey.length; _ni++) {
+            const _nd = _nodesForKey[_ni];
+            geomHash = (Math.imul(geomHash, 31) + (((_nd.x || 0) * 10) | 0)) | 0;
+            geomHash = (Math.imul(geomHash, 31) + (((_nd.y || 0) * 10) | 0)) | 0;
+            geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.size) || 0) * 10) | 0)) | 0;
+            const _shape = _nd.shape || '';
+            geomHash = (Math.imul(geomHash, 31) + _shape.length) | 0;
+        }
+        const cheapSceneKey = `${graphRev}|${(typeof styleRev !== 'undefined' ? styleRev : 0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels() ? 1 : 0}|${nodePointMode ? 'P' : 'N'}|${vrS?.start ?? -9999}|${vrS?.end ?? -9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
         const gAny = graphGl;
         let sceneKey;
         if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
