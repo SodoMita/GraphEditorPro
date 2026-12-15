@@ -669,7 +669,9 @@
     .edge-sel{fill:none; stroke:var(--accent); stroke-linejoin:miter; stroke-linecap:butt; pointer-events:none}
     .edge-sel-arrow{fill:var(--accent); stroke:none; pointer-events:none}
     .edge-label{paint-order:stroke; stroke-linejoin:round; pointer-events:none}
-    .edge-weight{paint-order:stroke; stroke-linejoin:round; pointer-events:none}
+    /* `edge-weight` is also the class of the edge-list <input>; this rule must
+       only hit the SVG <text> label, or the list weight cell cannot be clicked. */
+    svg text.edge-weight{paint-order:stroke; stroke-linejoin:round; pointer-events:none}
     /* Background plate behind a label ("Background plate" outline mode) */
     .label-plate{pointer-events:none}
     .drag-line{stroke:var(--accent); stroke-width:calc(2px * var(--render-scale, 1)); stroke-dasharray:calc(6px * var(--render-scale, 1)) calc(6px * var(--render-scale, 1)); opacity:.82; pointer-events:none}
@@ -901,7 +903,7 @@
       .main[data-orient="h"]:not(.v-canvas){grid-template-columns:minmax(0,1fr); grid-template-areas:"bottom"}
       .main[data-orient="h"] .table-scroll{max-height:none}
       .main:not(.v-canvas) .table-scroll{max-height:none}
-      .table-scroll{flex:1 1 auto; min-height:0; max-height:calc(26vh - 58px)}
+      .table-scroll{flex:1 1 auto; min-height:0}
     }
 
     /* Compact desktop: the badge is enough branding beside symbolic commands. */
