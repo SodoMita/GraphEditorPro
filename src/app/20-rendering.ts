@@ -2618,18 +2618,18 @@
     // The rebuild replaces #matrixHost: remember an editor the user has open
     // (value and caret) so it can be re-opened on the fresh DOM below.
     captureMatrixEditSession();
-    if(total === 0){ $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_yet') + '</div>'; $('#edgeListHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_edges_yet') + '</div>'; note.textContent=''; restoreMatrixEditSession(); return; }
-    if(n === 0){ $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_range') + '</div>'; note.textContent = `0 / ${total}`; }
+    if(total === 0){ $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_yet') + '</div>'; $('#edgeListHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_edges_yet') + '</div>'; if(note) note.textContent=''; restoreMatrixEditSession(); return; }
+    if(n === 0){ $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_range') + '</div>'; if(note) note.textContent = `0 / ${total}`; }
     else if(n > limit){
       // Report the real graph size and the render ceiling, not the already
       // clamped slice: "300 nodes" for a 350-node graph (with advice to raise a
       // limit that could not help) was misleading.
       $('#matrixHost').innerHTML = '<div class="tiny muted">' + esc(I18N.t('matrix_hidden_limit', {total, limit, cap: MATRIX_MAX_NODES})) + '</div>';
-      note.textContent = I18N.t('matrix_note_hidden', {n, total});
+      if(note) note.textContent = I18N.t('matrix_note_hidden', {n, total});
     }
     else {
       $('#matrixHost').innerHTML = adjacencyMatrixHtml(visNodes);
-      note.textContent = rangeActive
+      if(note) note.textContent = rangeActive
         ? I18N.t('matrix_note_range', {n, start: vr.start >= 0 ? vr.start : 0, end: vr.end >= 0 ? vr.end : I18N.t('matrix_note_end'), total})
         : n === total ? `${n}×${n}` : I18N.t('matrix_note_view', {n, total});
     }

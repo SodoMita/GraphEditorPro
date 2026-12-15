@@ -2669,7 +2669,13 @@
   function ensureMatrixCanvasHost() {
     const host = document.getElementById('matrixHost');
     if (!host) return null;
-    if (host.dataset.canvasRenderer === '1' && matrixCanvas.canvas && matrixCanvas.canvas.isConnected) return host;
+    if (host.dataset.canvasRenderer === '1' && matrixCanvas.canvas && matrixCanvas.canvas.isConnected) {
+      if (!(host as any).__matrixScrollBound) {
+        host.addEventListener('scroll', () => { if (host.dataset.canvasRenderer === '1') scheduleMatrixCanvasRedraw(); }, { passive: true });
+        (host as any).__matrixScrollBound = true;
+      }
+      return host;
+    }
     host.innerHTML = '';
     host.dataset.canvasRenderer = '1';
     const wrap = document.createElement('div');
@@ -2697,7 +2703,6 @@
     overlay.style.color = '#e2e8f0';
     overlay.style.padding = '2px 4px';
     overlay.style.font = '12px Inter, sans-serif';
-    overlay.style.borderRadius = '4px';
 
     const live = document.createElement('div');
     live.className = 'visually-hidden';
@@ -2718,6 +2723,10 @@
     matrixCanvas.dpr = graphCanvasDpr();
 
     bindMatrixCanvasEvents(wrap, canvas, overlay);
+    if (!(host as any).__matrixScrollBound) {
+      host.addEventListener('scroll', () => { if (host.dataset.canvasRenderer === '1') scheduleMatrixCanvasRedraw(); }, { passive: true });
+      (host as any).__matrixScrollBound = true;
+    }
     return host;
   }
 
@@ -2732,6 +2741,17 @@
   }
 
   function matrixCellSize() { return { cellW: 64, cellH: 34, headerW: 140, headerH: 58 }; }
+
+  let matrixCanvasScrollRaf = 0;
+  function scheduleMatrixCanvasRedraw() {
+    if (matrixCanvasScrollRaf) return;
+    matrixCanvasScrollRaf = requestAnimationFrame(() => {
+      matrixCanvasScrollRaf = 0;
+      if (matrixCanvas.canvas && matrixCanvas.ctx && matrixCanvas.layout) {
+        drawMatrixCanvasFromLayout();
+      }
+    });
+  }
 
   function renderMatrixCanvas() {
     const host = document.getElementById('matrixHost');
@@ -2791,123 +2811,14 @@
     matrixCanvas.layout = layout;
     matrixCanvas.dpr = graphCanvasDpr();
 
-    const canvas = matrixCanvas.canvas;
-    const dpr = matrixCanvas.dpr;
-    const w = Math.max(1, Math.floor(layout.totalW * dpr));
-    const h = Math.max(1, Math.floor(layout.totalH * dpr));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    canvas.style.width = layout.totalW + 'px';
-    canvas.style.height = layout.totalH + 'px';
-
-    const ctx = matrixCanvas.ctx;
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, layout.totalW, layout.totalH);
-
-    // background
-    ctx.fillStyle = '#0b1220';
-    ctx.fillRect(0, 0, layout.totalW, layout.totalH);
-
-    // header backgrounds
-    ctx.fillStyle = '#111827';
-    ctx.fillRect(0, 0, layout.totalW, headerH);
-    ctx.fillRect(0, 0, headerW, layout.totalH);
-
-    // grid lines
-    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let i = 0; i <= n; i++) {
-      const x = headerW + i * cellW + 0.5;
-      ctx.moveTo(x, 0); ctx.lineTo(x, layout.totalH);
-    }
-    for (let i = 0; i <= n; i++) {
-      const y = headerH + i * cellH + 0.5;
-      ctx.moveTo(0, y); ctx.lineTo(layout.totalW, y);
-    }
-    ctx.stroke();
-
-    // corner
-    ctx.fillStyle = '#0f172a';
-    ctx.fillRect(0,0,headerW,headerH);
-    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
-    ctx.strokeRect(0.5,0.5,headerW-1,headerH-1);
-
-    // selected row/col highlighting
-    for (let i=0;i<n;i++) {
-      if (layout.selectedNodes[i]) {
-        ctx.fillStyle = 'rgba(34,211,238,0.10)';
-        ctx.fillRect(headerW + i*cellW, 0, cellW, headerH); // col header
-        ctx.fillRect(0, headerH + i*cellH, headerW, cellH); // row header
-      }
+    // Size the wrap to the full content extent so the host scrolls naturally.
+    const wrap = matrixCanvas.canvas.parentElement as HTMLElement | null;
+    if (wrap) {
+      wrap.style.width = layout.totalW + 'px';
+      wrap.style.height = layout.totalH + 'px';
     }
 
-    // headers text + move controls
-    ctx.font = '12px Inter, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#dbe4f0';
-    for (let i=0;i<n;i++) {
-      const id = layout.ids[i];
-      const label = layout.rowLabels[i] || id;
-      const pos = layout.orderPos.get(id) ?? i;
-      // Column header
-      const cx = headerW + i*cellW;
-      drawMatrixHeader(ctx, label, cx, 0, cellW, headerH, false, pos, layout.allSortedLen);
-      // Row header
-      const ry = headerH + i*cellH;
-      drawMatrixHeader(ctx, label, 0, ry, headerW, cellH, true, pos, layout.allSortedLen);
-    }
-
-    // Cells
-    ctx.font = '12px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (let i=0;i<n;i++) {
-      const rowVals = values[i] || [];
-      const rowIds = edgeIds[i] || [];
-      for (let j=0;j<n;j++) {
-        const cell = rowVals[j] || [];
-        const ids = rowIds[j] || [];
-        const selected = ids.length > 0 && ids.some((eid:string) => edgeSel.has(eid));
-        const x = headerW + j*cellW;
-        const y = headerH + i*cellH;
-        if (selected) {
-          ctx.fillStyle = 'rgba(34,211,238,0.18)';
-          ctx.fillRect(x+1, y+1, cellW-2, cellH-2);
-        }
-        if (cell.length > 0) {
-          ctx.fillStyle = selected ? '#67e8f9' : '#e2e8f0';
-          const text = String(cell.join(';'));
-          ctx.fillText(text.length > 9 ? text.slice(0,8) + '…' : text, x + cellW/2, y + cellH/2);
-        } else {
-          // empty cell: faint 0-like indicator? current table uses placeholder via CSS, no text.
-        }
-      }
-    }
-
-    // Active cell highlight
-    if (matrixCanvas.active) {
-      const a = matrixCanvas.active;
-      if (a.mode === 'cell') {
-        const x = headerW + a.col*cellW;
-        const y = headerH + a.row*cellH;
-        ctx.strokeStyle = '#22d3ee';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x+1, y+1, cellW-2, cellH-2);
-      } else if (a.mode === 'rowLabel') {
-        const y = headerH + a.row*cellH;
-        ctx.strokeStyle = '#22d3ee';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(1, y+1, headerW-2, cellH-2);
-      } else if (a.mode === 'colLabel') {
-        const x = headerW + a.col*cellW;
-        ctx.strokeStyle = '#22d3ee';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x+1, 1, cellW-2, headerH-2);
-      }
-    }
-
-    ctx.restore();
+    drawMatrixCanvasFromLayout();
 
     if (note) {
       note.textContent = rangeActive
@@ -2916,35 +2827,236 @@
     }
   }
 
-  function drawMatrixHeader(ctx: CanvasRenderingContext2D, label: string, x: number, y: number, w: number, h: number, rowHeader: boolean, pos: number, total: number) {
+  function drawMatrixCanvasFromLayout() {
+    const host = document.getElementById('matrixHost');
+    const canvas = matrixCanvas.canvas;
+    const ctx = matrixCanvas.ctx;
+    const l = matrixCanvas.layout;
+    if (!host || !canvas || !ctx || !l) return;
+
+    const dpr = graphCanvasDpr();
+    matrixCanvas.dpr = dpr;
+    const { n, cellW, cellH, headerW, headerH, totalW, totalH, values, edgeIds } = l;
+    const edgeSel = l.selectedEdges;
+
+    // Viewport-sized canvas (sticky) — avoids huge canvases that are slow/blank.
+    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || totalW)));
+    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || totalH)));
+    const pxW = Math.max(1, Math.floor(viewW * dpr));
+    const pxH = Math.max(1, Math.floor(viewH * dpr));
+    if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }
+    canvas.style.width = viewW + 'px';
+    canvas.style.height = viewH + 'px';
+
+    const scrollLeft = host.scrollLeft || 0;
+    const scrollTop = host.scrollTop || 0;
+
+    // Visible cell range (in content coords, excluding sticky headers).
+    const colStart = Math.max(0, Math.floor((scrollLeft) / cellW));
+    const colEnd = Math.min(n, Math.ceil((scrollLeft + Math.max(0, viewW - headerW)) / cellW));
+    const rowStart = Math.max(0, Math.floor((scrollTop) / cellH));
+    const rowEnd = Math.min(n, Math.ceil((scrollTop + Math.max(0, viewH - headerH)) / cellH));
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(0, 0, viewW, viewH);
+
+    // --- Cells (scrolling) -------------------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(headerW, headerH, Math.max(0, viewW - headerW), Math.max(0, viewH - headerH));
+    ctx.clip();
+    ctx.translate(-scrollLeft, -scrollTop);
+
+
+    // Cell grid lines
+    ctx.strokeStyle = 'rgba(51,65,85,0.55)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let c = colStart; c <= colEnd; c++) {
+      const x = headerW + c * cellW + 0.5;
+      ctx.moveTo(x, headerH + rowStart * cellH);
+      ctx.lineTo(x, headerH + rowEnd * cellH);
+    }
+    for (let r = rowStart; r <= rowEnd; r++) {
+      const y = headerH + r * cellH + 0.5;
+      ctx.moveTo(headerW + colStart * cellW, y);
+      ctx.lineTo(headerW + colEnd * cellW, y);
+    }
+    ctx.stroke();
+
+    // Cell contents
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let r = rowStart; r < rowEnd; r++) {
+      const rowVals = values[r] || [];
+      const rowIds = edgeIds[r] || [];
+      for (let c = colStart; c < colEnd; c++) {
+        const cell = rowVals[c] || [];
+        const ids = rowIds[c] || [];
+        const selected = ids.length > 0 && ids.some((eid:string) => edgeSel.has(eid));
+        const x = headerW + c * cellW;
+        const y = headerH + r * cellH;
+        if (selected) {
+          ctx.fillStyle = 'rgba(34,211,238,0.18)';
+          ctx.fillRect(x + 1, y + 1, cellW - 2, cellH - 2);
+        }
+        if (cell.length > 0) {
+          ctx.fillStyle = selected ? '#67e8f9' : '#e2e8f0';
+          const text = String(cell.join(';'));
+          ctx.fillText(text.length > 9 ? text.slice(0, 8) + '…' : text, x + cellW / 2, y + cellH / 2);
+        } else {
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText('0', x + cellW / 2, y + cellH / 2);
+        }
+      }
+    }
+
+    // Active cell highlight (content coords)
+    if (matrixCanvas.active && matrixCanvas.active.mode === 'cell') {
+      const a = matrixCanvas.active;
+      if (a.row >= rowStart && a.row < rowEnd && a.col >= colStart && a.col < colEnd) {
+        const x = headerW + a.col * cellW;
+        const y = headerH + a.row * cellH;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x + 1, y + 1, cellW - 2, cellH - 2);
+      }
+    }
+    ctx.restore();
+
+    // --- Column headers (sticky top) ---------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(headerW, 0, Math.max(0, viewW - headerW), headerH);
+    ctx.clip();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(headerW, 0, Math.max(0, viewW - headerW), headerH);
+    for (let c = colStart; c < colEnd; c++) {
+      const x = headerW + c * cellW - scrollLeft;
+      const id = l.ids[c];
+      const label = String(l.colLabels[c] ?? id);
+      if (l.selectedNodes[c]) {
+        ctx.fillStyle = 'rgba(34,211,238,0.12)';
+        ctx.fillRect(x, 0, cellW, headerH);
+        ctx.fillStyle = '#111827';
+      }
+      ctx.strokeStyle = 'rgba(51,65,85,0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, 0.5, cellW - 1, headerH - 1);
+      const pos = l.orderPos.get(id) ?? c;
+      const orderLabel = String((l.nodes[c] as any).order ?? 0);
+      drawMatrixHeader(ctx, label, x, 0, cellW, headerH, false, pos, l.allSortedLen, orderLabel);
+    }
+    // Active col header highlight
+    if (matrixCanvas.active && matrixCanvas.active.mode === 'colLabel') {
+      const c = matrixCanvas.active.col;
+      if (c >= colStart && c < colEnd) {
+        const x = headerW + c * cellW - scrollLeft;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x + 1, 1, cellW - 2, headerH - 2);
+      }
+    }
+    ctx.restore();
+
+    // --- Row headers (sticky left) -----------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, headerH, headerW, Math.max(0, viewH - headerH));
+    ctx.clip();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, headerH, headerW, Math.max(0, viewH - headerH));
+    for (let r = rowStart; r < rowEnd; r++) {
+      const y = headerH + r * cellH - scrollTop;
+      const id = l.ids[r];
+      const label = String(l.rowLabels[r] ?? id);
+      ctx.fillStyle = l.selectedNodes[r] ? 'rgba(34,211,238,0.12)' : '#0f172a';
+      ctx.fillRect(0, y, headerW, cellH);
+      ctx.strokeStyle = 'rgba(51,65,85,0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, y + 0.5, headerW - 1, cellH - 1);
+      const pos = l.orderPos.get(id) ?? r;
+      const orderLabel = String((l.nodes[r] as any).order ?? 0);
+      drawMatrixHeader(ctx, label, 0, y, headerW, cellH, true, pos, l.allSortedLen, orderLabel);
+    }
+    // Active row header highlight
+    if (matrixCanvas.active && matrixCanvas.active.mode === 'rowLabel') {
+      const r = matrixCanvas.active.row;
+      if (r >= rowStart && r < rowEnd) {
+        const y = headerH + r * cellH - scrollTop;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, y + 1, headerW - 2, cellH - 2);
+      }
+    }
+    ctx.restore();
+
+    // --- Corner (sticky top-left) ------------------------------------------
+    ctx.save();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, headerW, headerH);
+    ctx.strokeStyle = 'rgba(51,65,85,0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, headerW - 1, headerH - 1);
+    ctx.restore();
+
+    ctx.restore();
+
+    // Keep header-label editor pinned to sticky axes while scrolling.
+    if (matrixCanvas.editing && matrixCanvas.editing.kind === 'label' && matrixCanvas.overlay && matrixCanvas.overlay.style.display !== 'none') {
+      const ed = matrixCanvas.overlay;
+      const e = matrixCanvas.editing;
+      if (e.rowHeader && (e.row as number) >= 0) {
+        ed.style.left = scrollLeft + 'px';
+        ed.style.top = (headerH + (e.row as number) * cellH) + 'px';
+      } else if (!e.rowHeader && (e.col as number) >= 0) {
+        ed.style.left = (headerW + (e.col as number) * cellW) + 'px';
+        ed.style.top = scrollTop + 'px';
+      }
+    }
+  }
+
+  function drawMatrixHeader(ctx: CanvasRenderingContext2D, label: string, x: number, y: number, w: number, h: number, rowHeader: boolean, globalPos: number, globalTotal: number, orderLabel: string) {
     ctx.save();
     ctx.fillStyle = '#dbe4f0';
     ctx.font = '12px Inter, sans-serif';
     ctx.textBaseline = 'middle';
-    ctx.textAlign = rowHeader ? 'left' : 'center';
-    const textX = rowHeader ? x + 8 : x + w/2;
-    const textY = y + 16;
-    const maxW = rowHeader ? w - 16 : w - 10;
-    let t = String(label);
-    while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0, -1);
-    if (t !== label && t.length > 1) t = t.slice(0,-1) + '…';
-    ctx.fillText(t, textX, textY);
 
-    // Move buttons (small)
-    const btnY = y + h - 16;
     if (rowHeader) {
-      // up/down
-      drawMiniButton(ctx, x + 12, btnY, 18, 16, '▲', pos === 0);
-      drawMiniButton(ctx, x + 34, btnY, 18, 16, '▼', pos === total - 1);
+      const btnY = y + Math.floor((h - 16) / 2);
+      const upX = x + w - 42;
+      const downX = x + w - 22;
+      const maxW = Math.max(20, upX - (x + 8) - 4);
+      let t = String(label);
+      ctx.textAlign = 'left';
+      while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0, -1);
+      if (t !== label && t.length > 1) t = t.slice(0,-1) + '…';
+      ctx.fillText(t, x + 8, y + h/2);
+      drawMiniButton(ctx, upX, btnY, 18, 16, '▲', globalPos === 0);
+      drawMiniButton(ctx, downX, btnY, 18, 16, '▼', globalPos === globalTotal - 1);
     } else {
-      drawMiniButton(ctx, x + w/2 - 20, btnY, 18, 16, '◀', pos === 0);
-      drawMiniButton(ctx, x + w/2 + 2, btnY, 18, 16, '▶', pos === total - 1);
+      const textY = y + 16;
+      const maxW = w - 10;
+      let t = String(label);
+      ctx.textAlign = 'center';
+      while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0, -1);
+      if (t !== label && t.length > 1) t = t.slice(0,-1) + '…';
+      ctx.fillText(t, x + w/2, textY);
+      const btnY = y + h - 18;
+      const leftX = x + 3;
+      const rightX = x + w - 21;
+      drawMiniButton(ctx, leftX, btnY, 18, 16, '◀', globalPos === 0);
+      drawMiniButton(ctx, rightX, btnY, 18, 16, '▶', globalPos === globalTotal - 1);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '10px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(orderLabel, x + w/2, btnY + 8);
     }
-    // order badge
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '10px Inter, sans-serif';
-    ctx.textAlign = rowHeader ? 'left' : 'center';
-    ctx.fillText(String(pos), rowHeader ? x + 58 : x + w/2 + 24, btnY + 8);
     ctx.restore();
   }
 
@@ -2953,8 +3065,8 @@
     ctx.fillStyle = disabled ? '#1e293b' : '#334155';
     ctx.strokeStyle = disabled ? '#334155' : '#475569';
     ctx.lineWidth = 1;
-    roundRectPath(ctx, x, y, w, h, 3);
-    ctx.fill(); ctx.stroke();
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = disabled ? '#64748b' : '#e2e8f0';
     ctx.font = '9px Inter, sans-serif';
     ctx.textAlign = 'center';
@@ -2963,59 +3075,57 @@
     ctx.restore();
   }
 
-  function roundRectPath(ctx: CanvasRenderingContext2D, x:number,y:number,w:number,h:number,r:number) {
-    const rr = Math.min(r, w/2, h/2);
-    ctx.beginPath();
-    ctx.moveTo(x+rr,y);
-    ctx.arcTo(x+w,y,x+w,y+h,rr);
-    ctx.arcTo(x+w,y+h,x,y+h,rr);
-    ctx.arcTo(x,y+h,x,y,rr);
-    ctx.arcTo(x,y,x+w,y,rr);
-    ctx.closePath();
-  }
 
   function matrixHitTest(localX: number, localY: number): MatrixCellHit {
     const l = matrixCanvas.layout;
     if (!l) return null;
     const { headerW, headerH, cellW, cellH, n } = l;
-    if (localX < 0 || localY < 0 || localX > l.totalW || localY > l.totalH) return null;
+    const host = document.getElementById('matrixHost');
+    const scrollLeft = host ? (host.scrollLeft || 0) : 0;
+    const scrollTop = host ? (host.scrollTop || 0) : 0;
+    const canvas = matrixCanvas.canvas;
+    const viewW = canvas ? (parseFloat(canvas.style.width) || l.totalW) : l.totalW;
+    const viewH = canvas ? (parseFloat(canvas.style.height) || l.totalH) : l.totalH;
+    if (localX < 0 || localY < 0 || localX > viewW || localY > viewH) return null;
     if (localX < headerW && localY < headerH) return { kind: 'corner' };
 
-    // Column header
+    // Column header (sticky top)
     if (localY < headerH && localX >= headerW) {
-      const col = Math.floor((localX - headerW) / cellW);
+      const col = Math.floor((localX - headerW + scrollLeft) / cellW);
       if (col < 0 || col >= n) return null;
       const id = l.ids[col];
-      // move buttons
-      const cx = headerW + col * cellW;
-      const btnY = headerH - 16;
+      // move buttons (must match drawMatrixHeader)
+      const cx = headerW + col * cellW - scrollLeft;
+      const btnY = headerH - 18;
       if (localY >= btnY && localY <= btnY + 16) {
-        const leftBtnX = cx + cellW/2 - 20;
-        const rightBtnX = cx + cellW/2 + 2;
+        const leftBtnX = cx + 3;
+        const rightBtnX = cx + cellW - 21;
         if (localX >= leftBtnX && localX <= leftBtnX + 18) return { kind: 'move', id, rowHeader: false, dir: -1, index: col };
         if (localX >= rightBtnX && localX <= rightBtnX + 18) return { kind: 'move', id, rowHeader: false, dir: 1, index: col };
       }
       return { kind: 'label', id, rowHeader: false, index: col };
     }
 
-    // Row header
+    // Row header (sticky left)
     if (localX < headerW && localY >= headerH) {
-      const row = Math.floor((localY - headerH) / cellH);
+      const row = Math.floor((localY - headerH + scrollTop) / cellH);
       if (row < 0 || row >= n) return null;
       const id = l.ids[row];
-      const ry = headerH + row * cellH;
-      const btnY = ry + cellH - 16;
+      const ry = headerH + row * cellH - scrollTop;
+      const btnY = ry + Math.floor((cellH - 16) / 2);
       if (localY >= btnY && localY <= btnY + 16) {
-        if (localX >= 12 && localX <= 30) return { kind: 'move', id, rowHeader: true, dir: -1, index: row };
-        if (localX >= 34 && localX <= 52) return { kind: 'move', id, rowHeader: true, dir: 1, index: row };
+        const upX = headerW - 42;
+        const downX = headerW - 22;
+        if (localX >= upX && localX <= upX + 18) return { kind: 'move', id, rowHeader: true, dir: -1, index: row };
+        if (localX >= downX && localX <= downX + 18) return { kind: 'move', id, rowHeader: true, dir: 1, index: row };
       }
       return { kind: 'label', id, rowHeader: true, index: row };
     }
 
-    // Cell
+    // Cell (scrolling content)
     if (localX >= headerW && localY >= headerH) {
-      const col = Math.floor((localX - headerW) / cellW);
-      const row = Math.floor((localY - headerH) / cellH);
+      const col = Math.floor((localX - headerW + scrollLeft) / cellW);
+      const row = Math.floor((localY - headerH + scrollTop) / cellH);
       if (row < 0 || row >= n || col < 0 || col >= n) return null;
       return { kind: 'cell', row, col, from: l.ids[row], to: l.ids[col] };
     }
@@ -3086,11 +3196,22 @@
     const id = l.ids[index];
     const node = nodeById(id);
     const value = node ? (node.label || node.id) : id;
+    const host = document.getElementById('matrixHost');
+    const scrollLeft = host ? (host.scrollLeft || 0) : 0;
+    const scrollTop = host ? (host.scrollTop || 0) : 0;
     let x = 0, y = 0, w = 0, h = 0;
     if (rowHeader) {
-      x = 0; y = l.headerH + index * l.cellH; w = l.headerW; h = l.cellH;
+      // Row header is sticky-left: keep editor at viewport left.
+      x = scrollLeft;
+      y = l.headerH + index * l.cellH;
+      w = l.headerW;
+      h = l.cellH;
     } else {
-      x = l.headerW + index * l.cellW; y = 0; w = l.cellW; h = l.headerH - 20;
+      // Column header is sticky-top: keep editor at viewport top.
+      x = l.headerW + index * l.cellW;
+      y = scrollTop;
+      w = l.cellW;
+      h = l.headerH - 20;
     }
     ed.style.left = x + 'px';
     ed.style.top = y + 'px';
@@ -3382,7 +3503,13 @@
   function ensureEdgeListCanvasHost() {
     const host = document.getElementById('edgeListHost');
     if (!host) return null;
-    if (host.dataset.canvasRenderer === '1' && edgeListCanvas.canvas && edgeListCanvas.canvas.isConnected) return host;
+    if (host.dataset.canvasRenderer === '1' && edgeListCanvas.canvas && edgeListCanvas.canvas.isConnected) {
+      if (!(host as any).__edgeListScrollBound) {
+        host.addEventListener('scroll', () => { if (host.dataset.canvasRenderer === '1') scheduleEdgeListCanvasRedraw(); }, { passive: true });
+        (host as any).__edgeListScrollBound = true;
+      }
+      return host;
+    }
     host.innerHTML = '';
     host.dataset.canvasRenderer = '1';
     const wrap = document.createElement('div');
@@ -3394,6 +3521,9 @@
     const canvas = document.createElement('canvas');
     canvas.className = 'edge-list-canvas';
     canvas.style.display = 'block';
+    canvas.style.position = 'sticky';
+    canvas.style.top = '0';
+    canvas.style.left = '0';
     canvas.tabIndex = 0;
     canvas.setAttribute('role', 'grid');
     canvas.setAttribute('aria-label', I18N.t('edge_list') || 'Edge list');
@@ -3409,7 +3539,6 @@
     overlay.style.color = '#e2e8f0';
     overlay.style.padding = '2px 4px';
     overlay.style.font = '12px Inter, sans-serif';
-    overlay.style.borderRadius = '4px';
 
     const live = document.createElement('div');
     live.className = 'visually-hidden';
@@ -3425,6 +3554,12 @@
     edgeListCanvas.live = live;
     edgeListCanvas.layout = null;
     bindEdgeListCanvasEvents(canvas, overlay);
+    if (!(host as any).__edgeListScrollBound) {
+      host.addEventListener('scroll', () => {
+        if (host.dataset.canvasRenderer === '1') scheduleEdgeListCanvasRedraw();
+      }, { passive: true });
+      (host as any).__edgeListScrollBound = true;
+    }
     return host;
   }
 
@@ -3435,6 +3570,17 @@
       delete host.dataset.canvasRenderer;
     }
     edgeListCanvas.canvas = null; edgeListCanvas.ctx = null; edgeListCanvas.overlay = null; edgeListCanvas.live = null; edgeListCanvas.layout = null; edgeListCanvas.editing = null;
+  }
+
+  let edgeListCanvasScrollRaf = 0;
+  function scheduleEdgeListCanvasRedraw() {
+    if (edgeListCanvasScrollRaf) return;
+    edgeListCanvasScrollRaf = requestAnimationFrame(() => {
+      edgeListCanvasScrollRaf = 0;
+      if (edgeListCanvas.canvas && edgeListCanvas.ctx && edgeListCanvas.layout) {
+        drawEdgeListCanvasFromLayout();
+      }
+    });
   }
 
   function renderEdgeListCanvas() {
@@ -3481,52 +3627,89 @@
       moreCount,
     };
 
+    const wrap = edgeListCanvas.canvas.parentElement as HTMLElement | null;
+    if (wrap) {
+      wrap.style.width = totalW + 'px';
+      wrap.style.height = totalH + 'px';
+    }
+
+    drawEdgeListCanvasFromLayout();
+
+    if (noteEl) {
+      const totalCount = state.edges.length;
+      const shown = filteredEdges.length;
+      const rendered = renderedEdges.length;
+      const filterNote = rangeActive
+        ? I18N.t('n_edges_filtered', {n: shown, m: totalCount})
+        : I18N.t('n_edges', {n: totalCount});
+      const pageNote = rendered < shown
+        ? I18N.t('edge_list_showing', {n: rendered})
+        : '';
+      noteEl.textContent = filterNote + pageNote;
+    }
+  }
+
+  function drawEdgeListCanvasFromLayout() {
+    const host = document.getElementById('edgeListHost');
     const canvas = edgeListCanvas.canvas;
     const ctx = edgeListCanvas.ctx;
+    const l = edgeListCanvas.layout;
+    if (!host || !canvas || !ctx || !l) return;
+
+    const { rows, rowH, headerH, totalW, totalH, cols, moreCount } = l;
     const dpr = graphCanvasDpr();
-    const w = Math.max(1, Math.floor(totalW * dpr));
-    const h = Math.max(1, Math.floor(totalH * dpr));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    canvas.style.width = totalW + 'px';
-    canvas.style.height = totalH + 'px';
+    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || totalW)));
+    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || totalH)));
+    const pxW = Math.max(1, Math.floor(viewW * dpr));
+    const pxH = Math.max(1, Math.floor(viewH * dpr));
+    if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }
+    canvas.style.width = viewW + 'px';
+    canvas.style.height = viewH + 'px';
+
+    const scrollLeft = host.scrollLeft || 0;
+    const scrollTop = host.scrollTop || 0;
+
+    const rowStart = Math.max(0, Math.floor((scrollTop) / rowH));
+    const rowEnd = Math.min(rows.length, Math.ceil((scrollTop + Math.max(0, viewH - headerH)) / rowH));
 
     ctx.save();
     ctx.setTransform(dpr,0,0,dpr,0,0);
-    ctx.clearRect(0,0,totalW,totalH);
+    ctx.clearRect(0,0,viewW,viewH);
     ctx.fillStyle = '#0b1220';
-    ctx.fillRect(0,0,totalW,totalH);
+    ctx.fillRect(0,0,viewW,viewH);
 
-    // Header
-    ctx.fillStyle = '#111827';
-    ctx.fillRect(0,0,totalW,headerH);
-    ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+    // --- Body (scrolls both ways) ------------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, headerH, viewW, Math.max(0, viewH - headerH));
+    ctx.clip();
+    ctx.translate(-scrollLeft, -scrollTop);
+
+    // Grid lines (body)
+    ctx.strokeStyle = 'rgba(51,65,85,0.55)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, headerH+0.5); ctx.lineTo(totalW, headerH+0.5);
-    for (const col of cols) { ctx.moveTo(col.x+0.5, 0); ctx.lineTo(col.x+0.5, totalH); }
+    for (let i = rowStart; i <= rowEnd; i++) {
+      const y = headerH + i * rowH + 0.5;
+      ctx.moveTo(0, y); ctx.lineTo(totalW, y);
+    }
+    for (const col of cols) {
+      const x = col.x + 0.5;
+      ctx.moveTo(x, headerH + rowStart * rowH); ctx.lineTo(x, headerH + rowEnd * rowH);
+    }
+    // right/bottom edges
+    ctx.moveTo(totalW - 0.5, headerH + rowStart * rowH); ctx.lineTo(totalW - 0.5, headerH + rowEnd * rowH);
     ctx.stroke();
 
-    ctx.fillStyle = '#dbe4f0';
-    ctx.font = '12px Inter, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    for (const col of cols) {
-      ctx.fillText(col.label, col.x + 6, headerH/2);
-    }
-
     const selectedEdges = selectedEdgeIds();
-    for (let i=0;i<renderedEdges.length;i++) {
-      const e = renderedEdges[i];
-      const y = headerH + i*rowH;
+    for (let i = rowStart; i < rowEnd; i++) {
+      const e = rows[i];
+      const y = headerH + i * rowH;
       const selected = selectedEdges.has(e.id);
       if (selected) {
         ctx.fillStyle = 'rgba(34,211,238,0.12)';
-        ctx.fillRect(0,y,totalW,rowH);
+        ctx.fillRect(0, y, totalW, rowH);
       }
-      // row line
-      ctx.strokeStyle = 'rgba(148,163,184,0.15)';
-      ctx.beginPath();
-      ctx.moveTo(0, y+rowH+0.5); ctx.lineTo(totalW, y+rowH+0.5); ctx.stroke();
 
       const fromNode = nodeById(e.from);
       const toNode = nodeById(e.to);
@@ -3556,80 +3739,112 @@
         if (col.key === 'color') {
           const colorVal = values.color || '#94a3b8';
           ctx.fillStyle = colorVal;
-          roundRectPath(ctx, col.x + 8, y + 7, 20, 16, 3);
-          ctx.fill();
+          ctx.fillRect(col.x + 8, y + 7, 20, 16);
           ctx.strokeStyle = '#475569';
-          ctx.stroke();
+          ctx.lineWidth = 1;
+          ctx.strokeRect(col.x + 8.5, y + 7.5, 19, 15);
           ctx.fillStyle = selected ? '#a5f3fc' : '#e2e8f0';
           continue;
         }
         let text = values[col.key] ?? '';
         if (col.key === 'dir') text = text === 'mutual' ? '↔' : text === 'undirected' ? '—' : '→';
         const maxW = col.w - 12;
-        let t = text;
-        while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0,-1);
-        if (t !== text && t.length > 1) t = t.slice(0,-1) + '…';
-        ctx.fillText(t, col.x + 6, y + rowH/2);
+        let ttext = text;
+        while (ttext.length > 1 && ctx.measureText(ttext).width > maxW) ttext = ttext.slice(0,-1);
+        if (ttext !== text && ttext.length > 1) ttext = ttext.slice(0,-1) + '…';
+        ctx.fillText(ttext, col.x + 6, y + rowH/2);
       }
     }
 
     // active row/col
-    if (edgeListCanvas.activeRow >= 0 && edgeListCanvas.activeRow < renderedEdges.length) {
+    if (edgeListCanvas.activeRow >= 0 && edgeListCanvas.activeRow < rows.length) {
       const row = edgeListCanvas.activeRow;
-      const y = headerH + row*rowH;
-      ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(1, y+1, totalW-2, rowH-2);
-      if (edgeListCanvas.activeCol >= 0 && edgeListCanvas.activeCol < cols.length) {
-        const col = cols[edgeListCanvas.activeCol];
-        ctx.strokeStyle = '#38bdf8';
-        ctx.strokeRect(col.x+1, y+1, col.w-2, rowH-2);
+      if (row >= rowStart && row < rowEnd) {
+        const y = headerH + row*rowH;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, y+1, totalW-2, rowH-2);
+        if (edgeListCanvas.activeCol >= 0 && edgeListCanvas.activeCol < cols.length) {
+          const col = cols[edgeListCanvas.activeCol];
+          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeRect(col.x+1, y+1, col.w-2, rowH-2);
+        }
       }
     }
 
     // "Show more"
     if (moreCount > 0) {
-      const y = headerH + renderedEdges.length * rowH;
-      ctx.fillStyle = '#111827';
-      ctx.fillRect(0,y,totalW,moreH);
-      ctx.strokeStyle = '#475569';
-      roundRectPath(ctx, totalW/2 - 70, y + 6, 140, 22, 6);
-      ctx.stroke();
-      ctx.fillStyle = '#e2e8f0';
-      ctx.textAlign = 'center';
-      ctx.font = '12px Inter, sans-serif';
-      ctx.fillText(I18N.t('edge_list_more', {n: Math.min(configuredEdgeListPageSize(), moreCount)}), totalW/2, y + 17);
-      ctx.textAlign = 'left';
+      const y = headerH + rows.length * rowH;
+      const moreTop = y - scrollTop;
+      if (moreTop < viewH && moreTop + 34 > headerH) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, y, totalW, 34);
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(totalW/2 - 70 + 0.5, y + 6 + 0.5, 139, 21);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.textAlign = 'center';
+        ctx.font = '12px Inter, sans-serif';
+        ctx.fillText(I18N.t('edge_list_more', {n: Math.min(configuredEdgeListPageSize(), moreCount)}), totalW/2, y + 17);
+        ctx.textAlign = 'left';
+      }
     }
 
     ctx.restore();
 
-    if (noteEl) {
-      const totalCount = state.edges.length;
-      const shown = filteredEdges.length;
-      const rendered = renderedEdges.length;
-      const filterNote = rangeActive
-        ? I18N.t('n_edges_filtered', {n: shown, m: totalCount})
-        : I18N.t('n_edges', {n: totalCount});
-      const pageNote = rendered < shown
-        ? I18N.t('edge_list_showing', {n: rendered})
-        : '';
-      noteEl.textContent = filterNote + pageNote;
+    // --- Header (sticky top) -----------------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, viewW, headerH);
+    ctx.clip();
+    ctx.translate(-scrollLeft, 0);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0,0,totalW,headerH);
+    ctx.strokeStyle = 'rgba(51,65,85,0.55)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, headerH+0.5); ctx.lineTo(totalW, headerH+0.5);
+    for (const col of cols) { ctx.moveTo(col.x+0.5, 0); ctx.lineTo(col.x+0.5, headerH); }
+    ctx.stroke();
+
+    ctx.fillStyle = '#dbe4f0';
+    ctx.font = '12px Inter, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    for (const col of cols) {
+      ctx.fillText(col.label, col.x + 6, headerH/2);
     }
+    ctx.restore();
+
+    ctx.restore();
   }
 
   function edgeListHitTest(x:number, y:number) {
     const l = edgeListCanvas.layout;
     if (!l) return null;
-    if (x < 0 || y < 0 || x > l.totalW || y > l.totalH) return null;
-    if (y < l.headerH) return { kind: 'header' as const };
-    const row = Math.floor((y - l.headerH) / l.rowH);
+    const host = document.getElementById('edgeListHost');
+    const scrollLeft = host ? (host.scrollLeft || 0) : 0;
+    const scrollTop = host ? (host.scrollTop || 0) : 0;
+    const canvas = edgeListCanvas.canvas;
+    const viewW = canvas ? (parseFloat(canvas.style.width) || l.totalW) : l.totalW;
+    const viewH = canvas ? (parseFloat(canvas.style.height) || l.totalH) : l.totalH;
+    if (x < 0 || y < 0 || x > viewW || y > viewH) return null;
+    const contentX = x + scrollLeft;
+    const contentY = y + scrollTop;
+    if (y < l.headerH) {
+      // Header is sticky top (but scrolls horizontally).
+      const col = l.cols.findIndex(c => contentX >= c.x && contentX < c.x + c.w);
+      if (col < 0) return { kind: 'header' as const };
+      return { kind: 'header' as const, col, key: l.cols[col].key };
+    }
+    const row = Math.floor((contentY - l.headerH) / l.rowH);
     if (row >= l.rows.length) {
-      // maybe "more"
-      if (l.moreCount > 0) return { kind: 'more' as const };
+      // "Show more" area
+      if (l.moreCount > 0 && contentY >= l.headerH + l.rows.length * l.rowH && contentY < l.totalH) return { kind: 'more' as const };
       return null;
     }
-    const col = l.cols.findIndex(c => x >= c.x && x < c.x + c.w);
+    if (row < 0) return null;
+    const col = l.cols.findIndex(c => contentX >= c.x && contentX < c.x + c.w);
     if (col < 0) return null;
     return { kind: 'cell' as const, row, col, key: l.cols[col].key };
   }
@@ -3693,7 +3908,6 @@
       el.style.background = '#0f172a';
       el.style.color = '#e2e8f0';
       el.style.font = '12px Inter, sans-serif';
-      el.style.borderRadius = '4px';
       el.style.padding = '2px 4px';
     };
 
@@ -3873,7 +4087,9 @@
         if (key === 'move') {
           ev.preventDefault();
           hideEdgeListEditor(true);
-          const up = pt.x < l.cols[hit.col].x + 24;
+          const hostEl = document.getElementById('edgeListHost');
+          const contentX = pt.x + (hostEl ? (hostEl.scrollLeft || 0) : 0);
+          const up = contentX < l.cols[hit.col].x + 24;
           if (typeof moveEdge === 'function') moveEdge(edge.id, up ? -1 : 1);
           return;
         }
