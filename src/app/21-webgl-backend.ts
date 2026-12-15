@@ -2699,6 +2699,9 @@
     const canvas = document.createElement('canvas');
     canvas.className = 'matrix-canvas';
     canvas.style.display = 'block';
+    canvas.style.position = 'sticky';
+    canvas.style.top = '0';
+    canvas.style.left = '0';
     canvas.tabIndex = 0;
     canvas.setAttribute('role', 'grid');
     canvas.setAttribute('aria-label', I18N.t('adjacency_matrix') || 'Adjacency matrix');
