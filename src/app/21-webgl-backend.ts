@@ -1768,10 +1768,22 @@
       const textNeedsReraster = !nodePointMode && textZoomBucket > (((graphGl as any).lastTextZoomBucket ?? -999) as number);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
+      // Includes a numeric node-geometry hash so position/size drags (which do not
+      // bump graphRev) still invalidate the cached full fingerprint.
       const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
       const vrS = (state.settings as any)?.visibleRange;
       const _settingsRev = (globalThis as any).settingsRev ?? 0;
-      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}`;
+      let geomHash = 0;
+      const _nodesForKey: any[] = state.nodes;
+      for (let _ni = 0; _ni < _nodesForKey.length; _ni++) {
+        const _nd: any = _nodesForKey[_ni];
+        geomHash = (Math.imul(geomHash, 31) + (((_nd.x || 0) * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + (((_nd.y || 0) * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.size) || 0) * 10) | 0)) | 0;
+        const _shape = _nd.shape || '';
+        geomHash = (Math.imul(geomHash, 31) + _shape.length) | 0;
+      }
+      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
       const gAny: any = graphGl as any;
       let sceneKey: string;
       if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
@@ -2687,6 +2699,9 @@
     const canvas = document.createElement('canvas');
     canvas.className = 'matrix-canvas';
     canvas.style.display = 'block';
+    canvas.style.position = 'sticky';
+    canvas.style.top = '0';
+    canvas.style.left = '0';
     canvas.tabIndex = 0;
     canvas.setAttribute('role', 'grid');
     canvas.setAttribute('aria-label', I18N.t('adjacency_matrix') || 'Adjacency matrix');
