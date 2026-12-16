@@ -717,7 +717,7 @@
       readName === wanted && (anyScope || readScope === scope));
   }
 
-  const FONT_FAMILIES = ['Inter','Press Start 2P','Silkscreen','Pixelify Sans','Foldit','Noto Color Emoji','ui-sans-serif','ui-serif','ui-monospace','Arial','Helvetica','Times New Roman','Courier New'];
+  const FONT_FAMILIES = ['Inter','ui-sans-serif','ui-serif','ui-monospace','Arial','Helvetica','Times New Roman','Courier New'];
 
   const defaultState = (): GraphState => ({
     title: 'untitled', mode: 'select', selectTool: 'single', selectCombine: 'replace', nextNode: 1, nextEdge: 1,
