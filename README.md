@@ -2,7 +2,7 @@
 
 Graph Editor Pro is an offline-first graph editor distributed as **one self-contained `index.html`**. It has no runtime dependencies, external assets or dynamic imports, and can be opened directly from disk. Network requests are made only if you explicitly connect to the optional collaboration server.
 
-The application is maintained as TypeScript, HTML, and CSS source files. The build compiles and inlines them into the single-file deliverable.
+The application is maintained as TypeScript, HTML, and CSS source files. The build compiles and inlines them into the single-file deliverable. No fonts are bundled: labels use the browser’s available fonts, with browser canvas shaping for complex scripts and installed font formats. Optional session fonts can be loaded from local TTF, OTF, WOFF, or WOFF2 files in the Style tab; they remain in browser memory and are not saved with the graph. WebGL parses eligible straight-outline glyphs from those uploads and uses browser canvas shaping as the fallback.
 
 ## Development
 

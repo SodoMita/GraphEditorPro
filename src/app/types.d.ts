@@ -1,3 +1,4 @@
+declare const GepOpenTypeModule: { parse(data: ArrayBuffer, options?: any): any };
 type Translation = Readonly<{
   en: string;
   ru: string;

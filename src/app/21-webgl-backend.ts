@@ -380,6 +380,206 @@
     return out;
   }
 
+  type RuntimeFontRecord = { family: string; weight: number; font: any | null; bytes: ArrayBuffer | null; nearest: boolean; fontFace?: FontFace | null; };
+  const sessionFonts: RuntimeFontRecord[] = [];
+  const runtimeParsedFonts = new Map<string, any | null>();
+  const runtimeFontResolution = new Map<string, RuntimeFontRecord | null>();
+
+  function canonicalFontFamily(value: string): string {
+    return String(value || '').split(',')[0].trim().replace(/^["']|["']$/g, '').toLocaleLowerCase();
+  }
+  function cssFontFamilyList(value: string): string {
+    return String(value || 'Inter, sans-serif').split(',').map(part => {
+      const name = part.trim().replace(/^["']|["']$/g, '');
+      return name ? JSON.stringify(name) : 'sans-serif';
+    }).join(', ');
+  }
+  function fontHasOnlyStraightGlyphs(font: any, text: string): boolean {
+    if (!/^[\x20-\x7e]*$/.test(text)) return false;
+    const glyphs = font.stringToGlyphs(text);
+    if (!glyphs.length) return false;
+    for (const glyph of glyphs) {
+      if (!glyph || glyph.index === 0) return false;
+      const commands = glyph.path?.commands || [];
+      for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') return false;
+    }
+    return true;
+  }
+  function nearestSamplingFace(font: any): boolean {
+    if (!font || font.numGlyphs > 4096 || !Number.isFinite(font.tables?.head?.lowestRecPPEM) || font.tables.head.lowestRecPPEM < 6) return false;
+    for (let i = 1; i < font.numGlyphs; i++) {
+      const commands = font.glyphs.get(i)?.path?.commands || [];
+      for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') return false;
+    }
+    return true;
+  }
+  function registerRuntimeFontFace(record: RuntimeFontRecord): Promise<boolean> {
+    if (typeof FontFace === 'undefined' || !document.fonts) return Promise.resolve(false);
+    if (record.fontFace) return record.fontFace.status === 'loaded' ? Promise.resolve(true) : record.fontFace.load().then(() => true, () => false);
+    try {
+      if (!record.bytes) return Promise.resolve(false);
+      const face = new FontFace(record.family, record.bytes, { weight: String(record.weight || 400) });
+      record.fontFace = face;
+      document.fonts.add(face);
+      return face.load().then(() => { invalidateRuntimeFontCaches(); return true; }, () => false);
+    } catch { return Promise.resolve(false); }
+  }
+  function parseRuntimeFont(record: RuntimeFontRecord): any | null {
+    const id = `${record.family.toLowerCase()}:${record.weight}`;
+    if (runtimeParsedFonts.has(id)) {
+      const cached = runtimeParsedFonts.get(id) || null;
+      record.font = cached;
+      if (cached) record.nearest = nearestSamplingFace(cached);
+      return cached;
+    }
+    try {
+      const parsed = record.bytes ? GepOpenTypeModule.parse(record.bytes, { lowMemory: true }) : null;
+      record.font = parsed;
+      record.nearest = nearestSamplingFace(parsed);
+      runtimeParsedFonts.set(id, parsed);
+      return parsed;
+    } catch {
+      runtimeParsedFonts.set(id, null);
+      return null;
+    }
+  }
+  function runtimeFontCandidates(family: string, weight: number): RuntimeFontRecord[] {
+    const wanted = canonicalFontFamily(family);
+    return sessionFonts.filter(record => canonicalFontFamily(record.family) === wanted)
+      .sort((a, b) => Math.abs(a.weight - weight) - Math.abs(b.weight - weight));
+  }
+  function ensureRuntimeFont(family: string, weight: number, text: string): RuntimeFontRecord | null {
+    const resolutionKey = `${canonicalFontFamily(family)}|${weight}|${text}`;
+    if (runtimeFontResolution.has(resolutionKey)) return runtimeFontResolution.get(resolutionKey) || null;
+    const candidates = runtimeFontCandidates(family, weight);
+    for (const record of candidates) void registerRuntimeFontFace(record);
+    for (const record of candidates) {
+      const font = parseRuntimeFont(record);
+      if (font) {
+        const indices = font.stringToGlyphs(text);
+        if (!indices.some((glyph: any) => !glyph || glyph.index === 0)) {
+          cacheRuntimeFontResolution(resolutionKey, record);
+          return record;
+        }
+      } else {
+        cacheRuntimeFontResolution(resolutionKey, record);
+        return record;
+      }
+    }
+    cacheRuntimeFontResolution(resolutionKey, null);
+    return null;
+  }
+  function cacheRuntimeFontResolution(key: string, record: RuntimeFontRecord | null): void {
+    if (runtimeFontResolution.size >= 4096 && !runtimeFontResolution.has(key)) {
+      const oldest = runtimeFontResolution.keys().next().value;
+      if (oldest !== undefined) runtimeFontResolution.delete(oldest);
+    }
+    runtimeFontResolution.set(key, record);
+  }
+  function invalidateRuntimeFontCaches(): void {
+    if (typeof invalidateLabelMetrics === 'function') invalidateLabelMetrics();
+    const cache = graphGl.textCache;
+    if (cache) cache.clear();
+    graphGl.lastSceneKey = '';
+    if (typeof queueRender === 'function') queueRender(true);
+    scheduleGraphGlRender();
+  }
+  function runtimeFontAliasFromParsed(font: any): string {
+    return String(font?.names?.fontFamily?.en || font?.names?.preferredFamily?.en || font?.names?.fullName?.en || '').trim().slice(0, 80);
+  }
+  function renderSessionFontList(): void {
+    const host = document.getElementById('sessionFontList');
+    if (!host) return;
+    host.replaceChildren();
+    for (const record of sessionFonts) {
+      const row = document.createElement('div');
+      row.className = 'session-font-row';
+      const label = document.createElement('span');
+      label.textContent = `${record.family} · ${record.weight}`;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn small';
+      remove.textContent = I18N.t('session_font_remove');
+      remove.addEventListener('click', () => {
+        const index = sessionFonts.indexOf(record);
+        if (index >= 0) sessionFonts.splice(index, 1);
+        if (record.fontFace && document.fonts) document.fonts.delete(record.fontFace);
+        runtimeFontResolution.clear(); runtimeParsedFonts.clear();
+        renderSessionFontList();
+        if (typeof populateStyleSelects === 'function') populateStyleSelects();
+        invalidateRuntimeFontCaches();
+      });
+      row.append(label, remove);
+      host.append(row);
+    }
+  }
+  function wireSessionFontControls(): void {
+    const fileInput = document.getElementById('sessionFontFile') as HTMLInputElement | null;
+    if (!fileInput || fileInput.dataset.fontWired) return;
+    fileInput.dataset.fontWired = '1';
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      const status = document.getElementById('sessionFontStatus');
+      if (!file) return;
+      try {
+        if (file.size > 20 * 1024 * 1024) throw new Error('Font file exceeds 20 MiB');
+        const bytes = await file.arrayBuffer();
+        let parsed: any = null;
+        try { parsed = GepOpenTypeModule.parse(bytes, { lowMemory: true }); } catch { /* WOFF2 and some CFF fonts remain browser-shaped. */ }
+        const alias = (document.getElementById('sessionFontFamily') as HTMLInputElement | null)?.value.trim().slice(0, 80);
+        const family = alias || runtimeFontAliasFromParsed(parsed) || file.name.replace(/\.[^.]+$/, '').slice(0, 80);
+        const weight = Math.max(1, Math.min(1000, Number(parsed?.tables?.os2?.usWeightClass) || 400));
+        const forceNearest = Boolean((document.getElementById('sessionFontNearest') as HTMLInputElement | null)?.checked);
+        const record: RuntimeFontRecord = { family, weight, font: parsed, bytes, nearest: forceNearest || nearestSamplingFace(parsed) };
+        const loaded = await registerRuntimeFontFace(record);
+        if (!loaded) {
+          if (status) status.textContent = I18N.t('session_font_error');
+          return;
+        }
+        for (let i = sessionFonts.length - 1; i >= 0; i--) {
+          if (canonicalFontFamily(sessionFonts[i].family) === canonicalFontFamily(family) && sessionFonts[i].weight === weight) {
+            if (sessionFonts[i].fontFace && document.fonts) document.fonts.delete(sessionFonts[i].fontFace);
+            sessionFonts.splice(i, 1);
+          }
+        }
+        sessionFonts.push(record);
+        runtimeFontResolution.clear(); runtimeParsedFonts.clear();
+        renderSessionFontList();
+        if (typeof populateStyleSelects === 'function') populateStyleSelects();
+        if (status) status.textContent = I18N.t('session_font_ready', { family });
+        invalidateRuntimeFontCaches();
+      } catch {
+        if (status) status.textContent = I18N.t('session_font_error');
+      } finally {
+        fileInput.value = '';
+      }
+    });
+  }
+  function renderStraightFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
+    let hasPath = false;
+    ctx.beginPath();
+    const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number, size: number) => {
+      const path = glyph.getPath(glyphX, glyphY, size, undefined, font);
+      for (const command of path.commands) {
+        if (command.type === 'M') ctx.moveTo(command.x, command.y);
+        else if (command.type === 'L') { ctx.lineTo(command.x, command.y); hasPath = true; }
+        else if (command.type === 'Z') ctx.closePath();
+        else throw new Error('Curved outline is not eligible for the polygon text path');
+      }
+    });
+    if (hasPath) {
+      if (outlineWidth > 0) {
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+        ctx.strokeStyle = outlineColor || '#020617';
+        ctx.lineWidth = outlineWidth;
+        ctx.stroke();
+      }
+      ctx.fill();
+    }
+    return endX - x;
+  }
+
   type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; key: string; lastUse: number; };
   class GlTextCache {
     gl: WebGLRenderingContext;
@@ -402,25 +602,40 @@
         return;
       }
       this.ctx = ctx;
+      if (typeof document.fonts !== 'undefined') document.fonts.addEventListener('loadingdone', this.onFontsLoaded);
     }
+    private onFontsLoaded = () => {
+      if (this.map.size) invalidateRuntimeFontCaches();
+    };
     clear() {
       for (const v of this.map.values()) { try { this.gl.deleteTexture(v.tex); } catch {} }
       this.map.clear();
     }
+    dispose() {
+      this.clear();
+      if (typeof document.fonts !== 'undefined') document.fonts.removeEventListener('loadingdone', this.onFontsLoaded);
+    }
     get(key: string): TextTex | null { return this.map.get(key) || null; }
-    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number): TextTex | null {
+    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400): TextTex | null {
       if (this.disabled || !this.ctx || !this.canvas) return null;
+      const cacheKey = `${key}|weight:${weight}`;
       this.tick++;
-      const existing = this.map.get(key);
+      const existing = this.map.get(cacheKey);
       if (existing) { existing.lastUse = this.tick; return existing; }
       const ctx = this.ctx;
-      const font = `${fontPx}px ${fontFamily || 'Inter, sans-serif'}`;
+      const record = ensureRuntimeFont(fontFamily, weight, text);
+      const parsed = record ? parseRuntimeFont(record) : null;
+      const vectorFastPath = Boolean(parsed && fontHasOnlyStraightGlyphs(parsed, text));
+      const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
+      const font = `${weight} ${fontPx}px ${family}`;
       ctx.font = font;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
       const metrics = ctx.measureText(text);
-      const textW = Math.ceil(Math.max(1, (metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6));
-      const pad = Math.ceil(Math.max(2, outlineWidthPx * 1.5 + fontPx * 0.2));
+      const vectorWidth = vectorFastPath ? parsed.getAdvanceWidth(text, fontPx, { kerning: true }) : 0;
+      const textW = Math.ceil(Math.max(1, vectorFastPath ? vectorWidth : ((metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6)));
+      const overhang = vectorFastPath ? Math.ceil(fontPx * 0.35) : Math.max(metrics.actualBoundingBoxLeft || 0, (metrics.actualBoundingBoxRight || 0) - textW);
+      const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
       this.canvas.width = w;
@@ -439,23 +654,28 @@
         c2.miterLimit = 2;
         c2.strokeStyle = outlineColor || '#020617';
         c2.lineWidth = outlineWidthPx;
-        c2.strokeText(text, x, y);
+        if (!vectorFastPath) c2.strokeText(text, x, y);
       }
       c2.fillStyle = color || '#f8fafc';
-      c2.fillText(text, x, y);
+      if (vectorFastPath) {
+        const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
+        try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
+        catch { c2.fillText(text, x, y); }
+      } else c2.fillText(text, x, y);
       const tex = this.gl.createTexture();
       if (!tex) return null;
       const gl = this.gl;
+      const nearest = Boolean(record?.nearest);
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.canvas);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      const entry: TextTex = { tex, w, h, textW, pad, fontPx, key, lastUse: this.tick };
-      this.map.set(key, entry);
+      const entry: TextTex = { tex, w, h, textW, pad, fontPx, key: cacheKey, lastUse: this.tick };
+      this.map.set(cacheKey, entry);
       if (this.map.size > 800) {
         const entries = [...this.map.values()].sort((a,b) => a.lastUse - b.lastUse);
         for (let i=0; i<200 && i<entries.length; i++) { try { gl.deleteTexture(entries[i].tex); } catch {} this.map.delete(entries[i].key); }
@@ -798,7 +1018,7 @@
   function disposeGraphGl() {
     if (graphGl.gl) {
       const gl = graphGl.gl;
-      try { if (graphGl.textCache) graphGl.textCache.clear(); } catch {}
+      try { if (graphGl.textCache) graphGl.textCache.dispose(); } catch {}
       try { if (shapeAtlas) shapeAtlas.clear(); } catch {}
       try { if (graphGl.vbo) gl.deleteBuffer(graphGl.vbo); } catch {}
       const extra: any = (graphGl as any).textPlateSeg;
@@ -2261,7 +2481,7 @@
             const ty = p.y + ly;
             if (outlineConf.mode === 'plate') {
               const key = `t:${n.label}|${fontSizeScreen}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
               if (tex) {
                 const platePad = Math.max(2 * rs, outlineWRS * 0.8);
                 const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -2420,12 +2640,12 @@
           const ty = p.y + ly;
           if (outlineConf.mode === 'plate') {
             const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
+            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           } else {
             const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
             const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
+            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 800);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           }
         }

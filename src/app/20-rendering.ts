@@ -131,8 +131,10 @@
   // getComputedTextLength forces layout, so it must not run per render pass;
   // when measurement is unavailable (e.g. jsdom) fall back to a per-glyph
   // estimate that is close enough for a background plate.
+  let labelMetricsGeneration = 0;
+  function invalidateLabelMetrics(): void { labelMetricsGeneration++; }
   function measuredTextWidth(el, text, size, font){
-    const sig = text + '|' + size + '|' + font + '|' + renderScale;
+    const sig = text + '|' + size + '|' + font + '|' + renderScale + '|' + labelMetricsGeneration;
     if(el.__twSig !== sig){
       let w = 0;
       try { if(typeof el.getComputedTextLength === 'function') w = el.getComputedTextLength(); } catch(err){ w = 0; }
@@ -242,6 +244,7 @@
         g.appendChild(label); g.__label = label;
       }
       if(label.textContent !== labelText) label.textContent = labelText;
+      ensureRuntimeFont(v.labelFont || 'Inter', 400, labelText);
       setAttr(label, 'x', d.labelX); setAttr(label, 'y', d.labelY + labelOffsetY);
       setAttr(label, 'fill', v.labelColor);
       setAttr(label, 'font-size', renderSize(v.labelSize));
@@ -257,6 +260,7 @@
         g.appendChild(weight); g.__weight = weight;
       }
       if(weight.textContent !== weightText) weight.textContent = weightText;
+      ensureRuntimeFont(v.labelFont || 'Inter', 400, weightText);
       setAttr(weight, 'x', d.labelX); setAttr(weight, 'y', d.labelY);
       setAttr(weight, 'fill', v.labelColor);
       setAttr(weight, 'font-size', renderSize(v.labelSize));
@@ -2138,6 +2142,7 @@
         }
         // Text content first: the background plate measurement depends on it
         if(label.textContent !== n.label) label.textContent = n.label;
+        ensureRuntimeFont(v.labelFont || 'Inter', 800, n.label);
         let anchor = 'middle', baseline = 'middle';
         let lx = 0, ly = 0;
         const offset = Math.max(w, h)/2 + v.labelSize * 0.7;
