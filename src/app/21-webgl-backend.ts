@@ -458,7 +458,11 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      // Upload premultiplied: the canvas backing store is premultiplied, the
+      // shader outputs premultiplied colour and the blend is
+      // ONE, ONE_MINUS_SRC_ALPHA. Un-premultiplying here (flag 0) made every
+      // partial-alpha texel blend at full brightness (halo fringes).
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.canvas);
       gl.bindTexture(gl.TEXTURE_2D, null);
       const entry: TextTex = { tex, w, h, textW, pad, fontPx, key, lastUse: this.tick };
@@ -504,7 +508,9 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      // Premultiplied upload to match the premultiplied shader/blend path
+      // (see GlTextCache.make).
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.pageSize, this.pageSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
       const page = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false };
@@ -540,7 +546,9 @@
       for (const p of this.pages) {
         if (!p.dirty) continue;
         gl.bindTexture(gl.TEXTURE_2D, p.tex);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+        // Premultiplied upload to match the premultiplied shader/blend path
+        // (see GlTextCache.make).
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
         gl.bindTexture(gl.TEXTURE_2D, null);
         p.dirty = false;
@@ -1070,33 +1078,6 @@
     };
   }
 
-  type GlBuf = { vbo: WebGLBuffer | null; cpu: Float32Array | null; gpuBytes: number; };
-  function glEnsureBuf(buf: GlBuf, gl: WebGLRenderingContext): WebGLBuffer | null {
-    if (!buf.vbo) buf.vbo = gl.createBuffer();
-    return buf.vbo;
-  }
-  function glUpload(buf: GlBuf, gl: WebGLRenderingContext, data: Float32Array) {
-    const vbo = glEnsureBuf(buf, gl);
-    if (!vbo) return;
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    const bytes = data.byteLength;
-    if (buf.cpu && buf.gpuBytes >= bytes) {
-      // Retained buffer: update changed range only (full segment upload when rebuilt).
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
-    } else {
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-      buf.gpuBytes = bytes;
-    }
-    buf.cpu = data;
-  }
-  function glUploadRange(buf: GlBuf, gl: WebGLRenderingContext, data: Float32Array, floatOffset: number) {
-    const vbo = glEnsureBuf(buf, gl);
-    if (!vbo) return;
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    // Range edit: update only the changed range in the retained buffer.
-    gl.bufferSubData(gl.ARRAY_BUFFER, floatOffset * 4, data);
-  }
-
   // Uploads happen per segment; keep a shadow of the last geometry each segment
   // was built from so the clip uniform can be anchored near it (see
   // graphGlClipUniform). Only a coarse screen-space anchor is needed, and one
@@ -1128,34 +1109,6 @@
     const rs = glRs();
     const midX = (b.minX + b.maxX) / 2, midY = (b.minY + b.maxY) / 2;
     return graphGlClipUniform(m, { x: midX, y: midY }, { x: m.tx + midX * m.scale / rs, y: m.ty + midY * m.scale / rs });
-  }
-
-  function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null) {
-    if (!builder.len) return;
-    glSegAnchor.set('__immediate__', boundsOfBuilder(builder) || { minX: 0, minY: 0, maxX: 0, maxY: 0 });
-    currentSegKey = '__immediate__';
-    const data = builder.toFloat32Array();
-    gl.useProgram(prog.prog);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    // Retained VBO object; data is uploaded per draw (segment buffers below use range updates).
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-    const stride = 8 * 4;
-    gl.enableVertexAttribArray(prog.aPos);
-    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(prog.aColor);
-    gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
-    gl.enableVertexAttribArray(prog.aUv);
-    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
-    const u = clipUniformForVertexRange(m);
-    gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
-    gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
-    gl.uniform1f(prog.uPointSize, 1);
-    if (useTex && tex) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.uniform1i(prog.uTex, 0);
-    }
-    gl.drawArrays(gl.TRIANGLES, 0, data.length / 8);
   }
 
   // `mode` defaults to -1 rather than 0: gl.POINTS *is* 0, so a falsy fallback
@@ -1200,7 +1153,11 @@
     if (baseline === 'middle') y = cy - h/2;
     else if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cy - h/2 - tex.fontPx * 0.15 * scale;
     else if (baseline === 'hanging' || baseline === 'top') y = cy - h/2 + tex.fontPx * 0.15 * scale;
-    const c: [number,number,number,number] = [1,1,1,alpha];
+    // Premultiplied tint (a,a,a,a): the texture is premultiplied and the
+    // shader/blend output is premultiplied, so scaling by opacity must scale
+    // rgb and alpha alike. A straight (1,1,1,a) tint leaves rgb at full
+    // brightness when alpha < 1.
+    const c: [number,number,number,number] = [alpha,alpha,alpha,alpha];
     builder.pushVert(x, y, c, 0, 0);
     builder.pushVert(x+w, y, c, 1, 0);
     builder.pushVert(x+w, y+h, c, 1, 1);
@@ -1227,30 +1184,6 @@
     const c = bg || [0,0,0,0];
     gl.clearColor(c[0], c[1], c[2], c[3]);
     gl.clear(gl.COLOR_BUFFER_BIT);
-  }
-
-  function glRenderAtlasQuads(m: GraphCameraMapping, quads: Array<{tex:WebGLTexture; u0:number;v0:number;u1:number;v1:number; cx:number; cy:number; w:number; h:number; alpha:number}>) {
-    if (!graphGl.gl || !graphGl.prog || !graphGl.vbo || !quads.length) return;
-    const byTex = new Map<WebGLTexture, Array<any>>();
-    for (const q of quads) { let arr = byTex.get(q.tex); if (!arr) { arr=[]; byTex.set(q.tex, arr); } arr.push(q); }
-    for (const [tex, arr] of byTex.entries()) {
-      const b = new GlMeshBuilder();
-      for (const q of arr) {
-        const hw=q.w/2, hh=q.h/2;
-        const x0=q.cx-hw, y0=q.cy-hh, x1=q.cx+hw, y1=q.cy+hh;
-        const a=q.alpha;
-        // tint = white * alpha (straight RGBA)
-        b.pushRaw([
-          x0,y0,1,1,1,a,q.u0,q.v0,
-          x1,y0,1,1,1,a,q.u1,q.v0,
-          x1,y1,1,1,1,a,q.u1,q.v1,
-          x0,y0,1,1,1,a,q.u0,q.v0,
-          x1,y1,1,1,1,a,q.u1,q.v1,
-          x0,y1,1,1,1,a,q.u0,q.v1,
-        ]);
-      }
-      glDrawArrays(graphGl.gl, graphGl.prog, graphGl.vbo, b, m, true, tex);
-    }
   }
 
   function glRenderTexturedQuads(m: GraphCameraMapping, quads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>) {
@@ -1779,18 +1712,20 @@
       // bump graphRev) still invalidate the cached full fingerprint.
       const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
       const vrS = (state.settings as any)?.visibleRange;
-      const _settingsRev = (globalThis as any).settingsRev ?? 0;
       let geomHash = 0;
       const _nodesForKey: any[] = state.nodes;
       for (let _ni = 0; _ni < _nodesForKey.length; _ni++) {
         const _nd: any = _nodesForKey[_ni];
         geomHash = (Math.imul(geomHash, 31) + (((_nd.x || 0) * 10) | 0)) | 0;
         geomHash = (Math.imul(geomHash, 31) + (((_nd.y || 0) * 10) | 0)) | 0;
-        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.size) || 0) * 10) | 0)) | 0;
+        // Node size lives in width/height (or w/h) — an earlier `size` read was
+        // always 0 and silently missed size-only geometry drags.
+        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.width ?? _nd.w) || 0) * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.height ?? _nd.h) || 0) * 10) | 0)) | 0;
         const _shape = _nd.shape || '';
         geomHash = (Math.imul(geomHash, 31) + _shape.length) | 0;
       }
-      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${_settingsRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
+      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
       const gAny: any = graphGl as any;
       let sceneKey: string;
       if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
