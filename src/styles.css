@@ -376,6 +376,11 @@
     .row{display:flex; align-items:center; gap:7px; flex-wrap:wrap; min-width:0}
     .row + .row{margin-top:7px}
     .tiny{font-size:0.75rem} .muted{color:var(--muted)} .dim{color:var(--dim)} .nowrap{white-space:nowrap}
+    .available-font-list{display:grid;gap:3px;max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:4px}
+    .available-font-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 6px;border-bottom:1px solid rgba(51,65,85,.35)}
+    .available-font-row:last-child{border-bottom:0}
+    .available-font-row code{font-size:.75rem;overflow-wrap:anywhere}
+    .available-font-sample{font-size:1rem;white-space:nowrap;color:var(--text)}
 
     /* ---------- Import/export: format names plus compact symbolic actions ---------- */
     .io-grid{display:grid;gap:6px;min-width:0}

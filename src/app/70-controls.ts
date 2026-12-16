@@ -424,7 +424,7 @@
     }
     const fontList = $('#fontList');
     if(fontList){
-      const families = [...new Set([...FONT_FAMILIES, ...sessionFonts.map(face => face.family)])];
+      const families = allAvailableFontFamilies();
       const wanted = families.map(f => `<option value="${esc(f)}">`).join('');
       if(fontList.innerHTML !== wanted) fontList.innerHTML = wanted;
     }
