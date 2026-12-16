@@ -476,14 +476,22 @@
   }
 
   type ShapeAtlasEntry = { tex: WebGLTexture; page: number; u0:number; v0:number; u1:number; v1:number; w:number; h:number; lastUse:number; key:string; };
+  type ShapeAtlasPage = {
+    canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture;
+    x: number; y: number; rowH: number; dirty: boolean;
+    // Dirty rectangle (inclusive-exclusive), kept so flush() can upload only
+    // the changed area instead of the whole 1024x1024 page.
+    dirtyX0: number; dirtyY0: number; dirtyX1: number; dirtyY1: number;
+  };
   class GlShapeAtlas {
     gl: WebGLRenderingContext;
     pageSize = 1024;
     maxPages = 8;
-    pages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture; x: number; y: number; rowH: number; dirty: boolean; }> = [];
+    pages: ShapeAtlasPage[] = [];
     map: Map<string, ShapeAtlasEntry> = new Map();
     tick = 0;
     disabled = false;
+    private tmpCanvas: HTMLCanvasElement | null = null;
     constructor(gl: WebGLRenderingContext) {
       this.gl = gl;
       this.addPage();
@@ -513,11 +521,11 @@
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.pageSize, this.pageSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      const page = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false };
+      const page: ShapeAtlasPage = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false, dirtyX0: 1e9, dirtyY0: 1e9, dirtyX1: -1e9, dirtyY1: -1e9 };
       this.pages.push(page);
       return page;
     }
-    private alloc(w: number, h: number) {
+    alloc(w: number, h: number) {
       const pad = 2;
       const W = Math.ceil(w) + pad * 2;
       const H = Math.ceil(h) + pad * 2;
@@ -541,6 +549,13 @@
       p.x += W; p.rowH = Math.max(p.rowH, H);
       return { pageIndex: i, x, y, W, H };
     }
+    markDirty(p: ShapeAtlasPage, x: number, y: number, w: number, h: number) {
+      p.dirty = true;
+      if (x < p.dirtyX0) p.dirtyX0 = x;
+      if (y < p.dirtyY0) p.dirtyY0 = y;
+      if (x + w > p.dirtyX1) p.dirtyX1 = x + w;
+      if (y + h > p.dirtyY1) p.dirtyY1 = y + h;
+    }
     flush() {
       const gl = this.gl;
       for (const p of this.pages) {
@@ -549,35 +564,31 @@
         // Premultiplied upload to match the premultiplied shader/blend path
         // (see GlTextCache.make).
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+        const x0 = Math.max(0, Math.floor(p.dirtyX0));
+        const y0 = Math.max(0, Math.floor(p.dirtyY0));
+        const x1 = Math.min(this.pageSize, Math.ceil(p.dirtyX1));
+        const y1 = Math.min(this.pageSize, Math.ceil(p.dirtyY1));
+        const dw = x1 - x0, dh = y1 - y0;
+        if (dw > 0 && dh > 0 && (dw < this.pageSize || dh < this.pageSize)) {
+          // Upload just the dirty rectangle: crop through a scratch canvas and
+          // texSubImage it. A full-page texImage2D re-uploads 4MB per page.
+          const tmp = this.tmpCanvas || (this.tmpCanvas = document.createElement('canvas'));
+          tmp.width = dw; tmp.height = dh;
+          const tctx = tmp.getContext('2d');
+          if (tctx) {
+            tctx.clearRect(0, 0, dw, dh);
+            tctx.drawImage(p.canvas, x0, y0, dw, dh, 0, 0, dw, dh);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, gl.RGBA, gl.UNSIGNED_BYTE, tmp);
+          } else {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+          }
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+        }
         gl.bindTexture(gl.TEXTURE_2D, null);
         p.dirty = false;
+        p.dirtyX0 = 1e9; p.dirtyY0 = 1e9; p.dirtyX1 = -1e9; p.dirtyY1 = -1e9;
       }
-    }
-    getOrCreate(key: string, w: number, h: number, draw: (ctx: CanvasRenderingContext2D, pad: number) => void): ShapeAtlasEntry | null {
-      if (this.disabled) return null;
-      this.tick++;
-      const existing = this.map.get(key);
-      if (existing) { existing.lastUse = this.tick; return existing; }
-      const slot = this.alloc(w, h);
-      if (!slot) return null;
-      const p = this.pages[slot.pageIndex];
-      const pad = 2;
-      draw(p.ctx, pad + 0); // draw at slot.x, slot.y
-      p.dirty = true;
-      const entry: ShapeAtlasEntry = {
-        tex: p.tex, page: slot.pageIndex,
-        u0: slot.x / this.pageSize, v0: slot.y / this.pageSize,
-        u1: (slot.x + Math.ceil(w)) / this.pageSize, v1: (slot.y + Math.ceil(h)) / this.pageSize,
-        w: Math.ceil(w), h: Math.ceil(h), lastUse: this.tick, key
-      };
-      this.map.set(key, entry);
-      if (this.map.size > 1200) {
-        // simple eviction: drop old entries (textures stay; atlas fragmentation is acceptable for session)
-        const entries = [...this.map.values()].sort((a,b)=>a.lastUse-b.lastUse);
-        for (let i=0; i<300 && i<entries.length; i++) this.map.delete(entries[i].key);
-      }
-      return entry;
     }
   }
 
@@ -709,7 +720,7 @@
       try { p.ctx.setLineDash([]); } catch {}
     }
     p.ctx.restore();
-    p.dirty = true;
+    atlas.markDirty(p, ox - 2, oy - 2, bw + 4, bh + 4);
     const entry: ShapeAtlasEntry = {
       tex: p.tex, page: slot.pageIndex,
       u0: ox / atlas.pageSize, v0: oy / atlas.pageSize,
@@ -843,6 +854,7 @@
     graphGl.lastNodeCount = 0;
     graphGl.lastTextBatches = [];
     graphGl.ready = false; graphGl.contextLost = false;
+    (graphGl as any).screenDirty = true;
   }
 
   function initGraphGl(): boolean {
@@ -866,6 +878,7 @@
     graphGl.gl = gl;
     graphGl.ready = true;
     graphGl.contextLost = false;
+    (graphGl as any).screenDirty = true;
     bindGraphGlContextEvents(canvas);
     syncGraphGlCanvasSize();
     return true;
@@ -919,6 +932,8 @@
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w; canvas.height = h;
       changed = true;
+      // Assigning width/height clears the drawing buffer: force a repaint.
+      (graphGl as any).screenDirty = true;
     }
     if (canvas.style.width !== width + 'px') { canvas.style.width = width + 'px'; changed = true; }
     if (canvas.style.height !== height + 'px') { canvas.style.height = height + 'px'; changed = true; }
@@ -1343,28 +1358,10 @@
       mixStr(e.type);
     }
     // Zoom/pan: camera-only fast path handles uniform+grid; do NOT rebuild scene geometry on zoom.
-    // overlay state
-    mix(edgeDraft ? 1 : 0);
-    if (edgeDraft) {
-      mixStr((edgeDraft as any).from);
-      mix((Number((edgeDraft as any).x) * 10) | 0);
-      mix((Number((edgeDraft as any).y) * 10) | 0);
-      mixStr((edgeDraft as any).targetNodeId);
-    }
-    mix(selectDraft ? 1 : 0);
-    if (selectDraft) {
-      mixStr((selectDraft as any).tool);
-      const pts = (selectDraft as any).points;
-      mix((pts ? pts.length : 0) | 0);
-      const s0 = (selectDraft as any).start;
-      const s1 = (selectDraft as any).end;
-      if (s0) { mix((Number(s0.x) * 10) | 0); mix((Number(s0.y) * 10) | 0); }
-      if (s1) { mix((Number(s1.x) * 10) | 0); mix((Number(s1.y) * 10) | 0); }
-      if (pts && pts.length) {
-        const last = pts[pts.length - 1];
-        if (last) { mix((Number(last.x) * 10) | 0); mix((Number(last.y) * 10) | 0); }
-      }
-    }
+    // Draft overlays (edge draft / selection draft) are NOT part of this key:
+    // they only affect the overlay segment, which has a draft-only fast path in
+    // graphGlRender. Mixing them in here forced a full O(N+E) scene rebuild on
+    // every pointermove of a rubber-band/lasso/edge-draft drag.
     // camera/viewport keys are handled separately (pan fast path)
         return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
   }
@@ -1664,16 +1661,78 @@
     if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null); }
   }
 
+  // Edge-draft line and selection-draft shapes (rubber band / lasso / brush /
+  // polygon). Small enough to rebuild per frame; extracted so the draft-only
+  // fast path in graphGlRender can rebuild just this segment while a draft is
+  // being dragged, instead of the whole scene.
+  function buildGraphGlOverlay(b: GlMeshBuilder, m: GraphCameraMapping, rs: number, inv: number): void {
+    if (edgeDraft && typeof edgeDraft.x === 'number') {
+      const from = nodeById(edgeDraft.from);
+      if (from) {
+        const a = mapWorldToCss(m, from.x, from.y); // render-space
+        const bb = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
+        const draftTarget = (edgeDraft as any).targetNodeId;
+        const draftColor = parseCssColorToRgba('#22d3ee', '#22d3ee');
+        const draftW = Math.max(1.5 * inv, (draftTarget ? 3 : 2) * inv);
+        b.pushLine(a.x,a.y,bb.x,bb.y, draftW, draftColor);
+        const ang = Math.atan2(bb.y-a.y, bb.x-a.x);
+        const ah = (draftTarget ? 12 : 10) * rs;
+        const baseX = bb.x - Math.cos(ang)*ah;
+        const baseY = bb.y - Math.sin(ang)*ah;
+        const nx = -Math.sin(ang)*ah*0.45;
+        const ny = Math.cos(ang)*ah*0.45;
+        b.pushTri(bb.x,bb.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, draftColor);
+      }
+    }
+    if (selectDraft) {
+      const color = parseCssColorToRgba('rgba(34,211,238,0.85)', '#22d3ee');
+      const fill = parseCssColorToRgba('rgba(34,211,238,0.10)', '#22d3ee');
+      const strokeW = Math.max(1, 1.5) * rs / Math.max(0.001, m.scale);
+      if (selectDraft.tool === 'rect') {
+        const x0 = Math.min(selectDraft.start.x, selectDraft.end.x);
+        const y0 = Math.min(selectDraft.start.y, selectDraft.end.y);
+        const x1 = Math.max(selectDraft.start.x, selectDraft.end.x);
+        const y1 = Math.max(selectDraft.start.y, selectDraft.end.y);
+        const p0 = mapWorldToCss(m, x0, y0), p1 = mapWorldToCss(m, x1, y1);
+        const cx = (p0.x+p1.x)/2, cy = (p0.y+p1.y)/2, w = Math.abs(p1.x-p0.x), h = Math.abs(p1.y-p0.y);
+        b.pushRect(cx,cy,w,h,fill);
+        b.pushRectStroke(cx,cy,w,h,strokeW,color);
+      } else if (selectDraft.tool === 'line') {
+        const a = mapWorldToCss(m, selectDraft.start.x, selectDraft.start.y);
+        const bb = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+        b.pushLine(a.x,a.y,bb.x,bb.y,strokeW,color);
+      } else if (selectDraft.tool === 'brush') {
+        const c = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+        const r = ((state.settings.brushDiameter || 80) / 2) * rs;
+        b.pushCircle(c.x,c.y,r,fill,32);
+        b.pushEllipseStroke(c.x,c.y,r,r,strokeW,color,32);
+      } else if (selectDraft.tool === 'polygon') {
+        const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+        if (pts.length >= 2) {
+          b.pushPolyline(pts, strokeW, color, false);
+          if (selectDraft.end && selectDraft.points && selectDraft.points.length) {
+            const last = mapWorldToCss(m, selectDraft.points[selectDraft.points.length-1].x, selectDraft.points[selectDraft.points.length-1].y);
+            const cur = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
+            b.pushLine(last.x,last.y,cur.x,cur.y,strokeW,color);
+          }
+        }
+      } else {
+        const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
+        if (pts.length >= 3) {
+          b.pushPolygon(pts, fill);
+          b.pushPolyline(pts, strokeW, color, true);
+        } else if (pts.length === 2) {
+          b.pushLine(pts[0].x,pts[0].y,pts[1].x,pts[1].y,strokeW,color);
+        }
+      }
+    }
+  }
+
   function graphGlRender(camera: any = currentCamera()) {
     if (requestedRenderBackend() !== 'webgl') return;
     if (!ensureGraphGlReady()) return;
     const gl = graphGl.gl!, prog = graphGl.prog!;
     try {
-      // The canvas is transparent (alpha:true, premultiplied). Filling it with
-      // an opaque canvasBgColor here would paint over the CSS grid and replace
-      // the themed background with a flat colour; the DOM grid layer already
-      // owns the background, exactly like the SVG backend. Clear to transparent.
-      graphGlClear();
       const m = graphCameraMapping(camera);
       const rs = glRs();
       // screen px -> render-space: one screen pixel spans 1/scale world units,
@@ -1710,7 +1769,6 @@
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
       // bump graphRev) still invalidate the cached full fingerprint.
-      const draftActive = (typeof edgeDraft !== 'undefined' && !!edgeDraft) || (typeof selectDraft !== 'undefined' && !!selectDraft);
       const vrS = (state.settings as any)?.visibleRange;
       let geomHash = 0;
       const _nodesForKey: any[] = state.nodes;
@@ -1727,24 +1785,79 @@
       }
       const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
       const gAny: any = graphGl as any;
+      // Draft overlays are keyed separately from the scene fingerprint: they
+      // only rebuild the small overlay segment (draft-only fast path below), so
+      // moving a rubber-band/lasso/edge draft no longer rebuilds the world.
+      const draftKey = (typeof edgeDraft !== 'undefined' && edgeDraft)
+        ? `E|${(edgeDraft as any).from}|${(edgeDraft as any).x}|${(edgeDraft as any).y}|${(edgeDraft as any).targetNodeId || ''}`
+        : (typeof selectDraft !== 'undefined' && selectDraft)
+          ? (() => {
+              const d: any = selectDraft;
+              const pts: any[] = d.points || [];
+              const last = pts.length ? pts[pts.length - 1] : null;
+              return `S|${d.tool}|${d.start && d.start.x}|${d.start && d.start.y}|${d.end && d.end.x}|${d.end && d.end.y}|${pts.length}|${last && last.x}|${last && last.y}`;
+            })()
+          : '';
       let sceneKey: string;
-      if (!draftActive && cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
+      if (cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
         sceneKey = gAny.lastSceneKeyFull;
       } else {
-        sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
-        if (!draftActive) { gAny.lastCheapSceneKey = cheapSceneKey; gAny.lastSceneKeyFull = sceneKey; }
-        else { gAny.lastCheapSceneKey = ''; gAny.lastSceneKeyFull = ''; }
+        const cheapBaseKey = cheapSceneKey.slice(0, cheapSceneKey.lastIndexOf('|'));
+        const posOnlyChange = !!gAny.lastSceneKeyFull && gAny.lastCheapBaseKey === cheapBaseKey && gAny.lastGeomHash !== geomHash;
+        if (posOnlyChange) {
+          // Position/size-only mutation (node drag, gizmo gesture, nudge — these
+          // bypass queueRender and touch nothing else): skip the O(N+E)
+          // fingerprint scan; the rebuild below reads live state regardless of
+          // the key, and the next static frame fingerprints normally.
+          sceneKey = 'G:' + cheapSceneKey;
+        } else {
+          sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+        }
+        gAny.lastCheapSceneKey = cheapSceneKey;
+        gAny.lastCheapBaseKey = cheapBaseKey;
+        gAny.lastGeomHash = geomHash;
+        gAny.lastSceneKeyFull = sceneKey;
       }
       const selNodeChanged = selNodeKey !== (graphGl as any).lastSelNodeKey;
       const selEdgeChanged = selEdgeKey !== (graphGl as any).lastSelEdgeKey;
       const selChanged = selNodeChanged || selEdgeChanged;
+      const draftChanged = draftKey !== gAny.lastDraftKey;
       const dataSame = sceneKey === graphGl.lastSceneKey;
       const cameraSame = cameraKey === graphGl.lastCameraKey;
-      if (dataSame && cameraSame && !selChanged && !textNeedsReraster) {
+
+      const repaintOnly = dataSame && !draftChanged && !selChanged && !textNeedsReraster && cameraSame;
+      if (repaintOnly && !gAny.screenDirty) {
+        // Nothing changed and the canvas already shows this exact frame: issue
+        // no GL commands. The drawing buffer is not preserved, so any draw
+        // here (even a clear) would present a fresh frame for nothing.
+        return;
+      }
+      // The canvas is transparent (alpha:true, premultiplied). Filling it with
+      // an opaque canvasBgColor here would paint over the CSS grid and replace
+      // the themed background with a flat colour; the DOM grid layer already
+      // owns the background, exactly like the SVG backend. Clear to transparent.
+      graphGlClear();
+      gAny.screenDirty = false;
+      if (repaintOnly) {
         graphGlDrawRetained(m);
         return;
       }
-      if (dataSame && !cameraSame && !selChanged && !textNeedsReraster) {
+      if (dataSame && draftChanged && !selChanged && !textNeedsReraster) {
+        // Draft-only change: rebuild just the overlay segment and redraw the
+        // retained scene. Camera may also have moved (drag out a rubber band
+        // while panning): retained buffers are camera-independent, so the
+        // direct redraw lands at the current camera.
+        graphGl.lastCameraKey = cameraKey;
+        graphGl.lastZoomKey = zoomKey;
+        gAny.lastDraftKey = draftKey;
+        gAny.sceneValid = false;
+        const ob = new GlMeshBuilder();
+        buildGraphGlOverlay(ob, m, rs, inv);
+        glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
+        graphGlDrawRetained(m);
+        return;
+      }
+      if (dataSame && !draftChanged && !selChanged && !textNeedsReraster && !cameraSame) {
         // Camera moved (pan/zoom) but scene data unchanged.
         // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
         const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
@@ -1810,8 +1923,8 @@
       (graphGl as any).sceneCamTx = m.tx;
       (graphGl as any).sceneCamTy = m.ty;
 
-      const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selNodeChanged && !selEdgeChanged && !bulkChanged;
-      const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selEdgeChanged && !selNodeChanged && !bulkChanged;
+      const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
+      const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selEdgeChanged && !selNodeChanged && !bulkChanged;
       const selOnly = selOnlyNode || selOnlyEdge;
 
       graphGl.lastSceneKey = sceneKey;
@@ -1823,12 +1936,20 @@
       (graphGl as any).lastSelNodeIds = new Set(selectedNodes);
       (graphGl as any).lastSelEdgeIds = new Set(selectedEdges);
       (graphGl as any).lastBulk = bulk;
+      gAny.lastDraftKey = draftKey;
 
       const localVC = newVisualCache();
 
       // --- Build edge data (needed for labels and edge rendering) ---
-      const edgeData: Array<{e:any; d:any; v:any; selected:boolean}> = [];
-      if (!nodePointMode && !selOnlyNode) {
+      // Edge geometry is camera-zoom-independent (widths/arrows scale with
+      // renderScale, not the camera), so a zoom-in frame that only re-rasters
+      // text reuses the previous tessellation instead of re-walking O(E).
+      const edgeGeomReusable = dataSame && !selChanged && !draftChanged && !nodePointMode
+        && !(graphGl as any).lastPointMode && Array.isArray(gAny.lastEdgeData) && gAny.lastEdgeDataKey === sceneKey;
+      let edgeData: Array<{e:any; d:any; v:any; selected:boolean}> = [];
+      if (edgeGeomReusable) {
+        edgeData = gAny.lastEdgeData;
+      } else if (!nodePointMode && !selOnlyNode) {
         for (const e of state.edges) {
           const a = nodeById(e.from), b = nodeById(e.to);
           if (!a || !b) continue;
@@ -1838,6 +1959,8 @@
           const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
           edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });
         }
+        gAny.lastEdgeData = edgeData;
+        gAny.lastEdgeDataKey = sceneKey;
       }
 
       // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
@@ -1944,8 +2067,9 @@
       // --- EDGES (retained buffer, camera-independent in render-space) ---
       // Build every frame for correctness (edge endpoints follow nodes), but upload
       // only the changed range into the retained GPU buffer.
-      // Skip when only node selection changed (edge geometry/style unaffected).
-      if (!selOnlyNode) {
+      // Skip when only node selection changed (edge geometry/style unaffected),
+      // or when a zoom-raster frame reuses the camera-independent tessellation.
+      if (!selOnlyNode && !edgeGeomReusable) {
         const b = new GlMeshBuilder();
         const selEdgeColor = parseCssColorToRgba(SEL_EDGE_COLOR, '#22d3ee');
         for (const ed of edgeData) {
@@ -2001,9 +2125,26 @@
       graphGl.lastQuadTexBySlot = quadTexBySlot;
       graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
       graphGl.lastNodeCount = nodeCount;
+      // Hash of the ordered id list — replacing an O(total-ids) string join that
+      // ran on every rebuild frame. Two independent 32-bit hashes keep the
+      // collision risk negligible.
+      const nodeIdsHash = (() => {
+        let h1 = 2166136261 >>> 0, h2 = 5381 >>> 0;
+        for (let i = 0; i < state.nodes.length; i++) {
+          const id = String((state.nodes[i] as any).id);
+          for (let j = 0; j < id.length; j++) {
+            const c = id.charCodeAt(j);
+            h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+            h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+          }
+          h1 = Math.imul(h1 ^ 44, 16777619) >>> 0; // separator between ids
+          h2 = (Math.imul(h2, 33) ^ 44) >>> 0;
+        }
+        return h1.toString(36) + '-' + h2.toString(36);
+      })();
       const nodeStructureKey = (canReusePrevQuads && selOnlyNode)
-        ? (graphGl.nodeQuadSeg.key || `nq:${nodeCount}:${state.nodes.map((n:any)=>n.id).join(',')}`)
-        : `nq:${nodeCount}:${state.nodes.map((n:any)=>n.id).join(',')}`;
+        ? (graphGl.nodeQuadSeg.key || `nq:${nodeCount}:${nodeIdsHash}`)
+        : `nq:${nodeCount}:${nodeIdsHash}`;
       const quadFloatsPerNode = 6 * 8; // 6 verts * 8 floats
       let nodeQuadRebuilt = false;
       if (!(selOnlyEdge && canReusePrevQuads)) {
@@ -2226,66 +2367,7 @@
       // --- OVERLAY (drag line / selection draft) - small, rebuilt only when active/changed ---
       if (!selOnly) {
         const b = new GlMeshBuilder();
-        if (edgeDraft && typeof edgeDraft.x === 'number') {
-          const from = nodeById(edgeDraft.from);
-          if (from) {
-            const a = mapWorldToCss(m, from.x, from.y); // render-space
-            const bb = mapWorldToCss(m, edgeDraft.x, edgeDraft.y);
-            const draftTarget = (edgeDraft as any).targetNodeId;
-            const draftColor = parseCssColorToRgba('#22d3ee', '#22d3ee');
-            const draftW = Math.max(1.5 * inv, (draftTarget ? 3 : 2) * inv);
-            b.pushLine(a.x,a.y,bb.x,bb.y, draftW, draftColor);
-            const ang = Math.atan2(bb.y-a.y, bb.x-a.x);
-            const ah = (draftTarget ? 12 : 10) * rs;
-            const baseX = bb.x - Math.cos(ang)*ah;
-            const baseY = bb.y - Math.sin(ang)*ah;
-            const nx = -Math.sin(ang)*ah*0.45;
-            const ny = Math.cos(ang)*ah*0.45;
-            b.pushTri(bb.x,bb.y, baseX+nx, baseY+ny, baseX-nx, baseY-ny, draftColor);
-          }
-        }
-        if (selectDraft) {
-          const color = parseCssColorToRgba('rgba(34,211,238,0.85)', '#22d3ee');
-          const fill = parseCssColorToRgba('rgba(34,211,238,0.10)', '#22d3ee');
-          const strokeW = Math.max(1, 1.5) * rs / Math.max(0.001, m.scale);
-          if (selectDraft.tool === 'rect') {
-            const x0 = Math.min(selectDraft.start.x, selectDraft.end.x);
-            const y0 = Math.min(selectDraft.start.y, selectDraft.end.y);
-            const x1 = Math.max(selectDraft.start.x, selectDraft.end.x);
-            const y1 = Math.max(selectDraft.start.y, selectDraft.end.y);
-            const p0 = mapWorldToCss(m, x0, y0), p1 = mapWorldToCss(m, x1, y1);
-            const cx = (p0.x+p1.x)/2, cy = (p0.y+p1.y)/2, w = Math.abs(p1.x-p0.x), h = Math.abs(p1.y-p0.y);
-            b.pushRect(cx,cy,w,h,fill);
-            b.pushRectStroke(cx,cy,w,h,strokeW,color);
-          } else if (selectDraft.tool === 'line') {
-            const a = mapWorldToCss(m, selectDraft.start.x, selectDraft.start.y);
-            const bb = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-            b.pushLine(a.x,a.y,bb.x,bb.y,strokeW,color);
-          } else if (selectDraft.tool === 'brush') {
-            const c = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-            const r = ((state.settings.brushDiameter || 80) / 2) * rs;
-            b.pushCircle(c.x,c.y,r,fill,32);
-            b.pushEllipseStroke(c.x,c.y,r,r,strokeW,color,32);
-          } else if (selectDraft.tool === 'polygon') {
-            const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
-            if (pts.length >= 2) {
-              b.pushPolyline(pts, strokeW, color, false);
-              if (selectDraft.end && selectDraft.points && selectDraft.points.length) {
-                const last = mapWorldToCss(m, selectDraft.points[selectDraft.points.length-1].x, selectDraft.points[selectDraft.points.length-1].y);
-                const cur = mapWorldToCss(m, selectDraft.end.x, selectDraft.end.y);
-                b.pushLine(last.x,last.y,cur.x,cur.y,strokeW,color);
-              }
-            }
-          } else {
-            const pts = (selectDraft.points || []).map((p:any) => mapWorldToCss(m, p.x, p.y));
-            if (pts.length >= 3) {
-              b.pushPolygon(pts, fill);
-              b.pushPolyline(pts, strokeW, color, true);
-            } else if (pts.length === 2) {
-              b.pushLine(pts[0].x,pts[0].y,pts[1].x,pts[1].y,strokeW,color);
-            }
-          }
-        }
+        buildGraphGlOverlay(b, m, rs, inv);
         glUploadSeg(graphGl.overlaySeg, gl, b, 'overlay');
       }
 
@@ -2534,6 +2616,7 @@
         const gl = graphGl.gl;
         if (gl) {
           try { syncGraphGlCanvasSize(); gl.viewport(0,0,canvas.width,canvas.height); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); } catch {}
+          (graphGl as any).screenDirty = true;
         }
       }
     }
