@@ -1,3 +1,5 @@
+import { build } from 'esbuild';
+import { fontOutlines } from './font-outlines.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 
 const TEMPLATE_MARKER = '  <!-- INLINE_STYLES -->';
@@ -27,8 +29,15 @@ const browserCore = compiledCore.replace(coreMarker, 'const GraphPatchCore =');
 
 // Everything is deliberately inlined. The generated file can be opened from
 // disk, emailed, or hosted as-is without a server or asset requests.
-const script = `  <script>\n(() => {\n  'use strict';\n${browserCore.trimEnd()}\n${compiledScript.trimEnd()}\n})();\n  </script>`;
-const css = `  <style>\n${styles.trimEnd()}\n  </style>`;
+const fonts = await fontOutlines();
+// Bundle the pure buffer parser only, excluding the library's network loaders.
+const parser = await build({
+  stdin: { contents: "export { parse } from './node_modules/opentype.js/dist/opentype.module.js'", resolveDir: process.cwd() },
+  bundle: true, minify: true, write: false, format: 'iife', globalName: 'outlineParser', external: ['fs'],
+});
+const parserLicense = await readFile('node_modules/opentype.js/LICENSE','utf8');
+const script = `  <script>\n(() => {\n  'use strict';\n${browserCore.trimEnd()}\n/* ${parserLicense} */\n${parser.outputFiles[0].text}\n${fonts.script}\n${compiledScript.trimEnd()}\n})();\n  </script>`;
+const css = `  <style>\n${styles.trimEnd()}\n${fonts.css}\n  </style>`;
 
 let output = replaceExactlyOnce(template, TEMPLATE_MARKER, css);
 output = replaceExactlyOnce(output, SCRIPT_MARKER, script);

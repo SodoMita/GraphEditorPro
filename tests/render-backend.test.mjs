@@ -95,7 +95,9 @@ function makeFakeGl(canvas) {
     bindTexture() {},
     texParameteri() {},
     pixelStorei() {},
+    generateMipmap() { calls.mipmaps = (calls.mipmaps || 0) + 1; },
     texImage2D() { calls.texImage2D++; },
+    texSubImage2D() {},
     deleteTexture() {},
     activeTexture() {},
     createFramebuffer() { return { _fb: true }; },
@@ -628,6 +630,7 @@ test('WebGL cache invalidates on node label edit (full-string fingerprint)', asy
 
   const gl = document.getElementById('graphGlCanvas').__fakeGl;
   const before = gl.__calls.texImage2D;
+  const mipmaps = gl.__calls.mipmaps;
 
   // Change chars the old sampled fingerprint missed (samples 0, middle, last only).
   input.value = 'aXYdef';
@@ -636,7 +639,8 @@ test('WebGL cache invalidates on node label edit (full-string fingerprint)', asy
   await settle(dom.window);
 
   const after = gl.__calls.texImage2D;
-  assert.ok(after > before, `expected WebGL rebuild/retxture after label edit (before texImage2D=${before}, after=${after})`);
+  assert.equal(after, before, "label edit must reuse the glyph page");
+  assert.ok(gl.__calls.mipmaps > mipmaps, "new X/Y glyphs rasterized into the existing atlas");
   dom.window.close();
 });
 

@@ -122,7 +122,7 @@
     return p;
   }
 
-  function makeGraphGlProgram(gl: WebGLRenderingContext): GlProg {
+  function makeGraphGlProgram(gl: WebGLRenderingContext, glyph = false): GlProg {
     const vs = `
       attribute vec2 aPos;
       attribute vec4 aColor;
@@ -138,7 +138,14 @@
         vColor = aColor;
         vUv = aUv;
       }`;
-    const fs = `
+    const fs = glyph ? `
+      precision mediump float;
+      varying vec4 vColor;
+      varying vec2 vUv;
+      void main(){
+        if (vUv.y < vUv.x*vUv.x) discard;
+        gl_FragColor = vColor;
+      }` : `
       precision mediump float;
       varying vec4 vColor;
       varying vec2 vUv;
@@ -146,7 +153,9 @@
       uniform sampler2D uTex;
       void main(){
         if(uUseTex > 0.5){
-          vec4 t = texture2D(uTex, vUv);
+          // Prefer finer coverage when minifying mipmapped text. Non-mipmapped
+          // pages (including pixel fonts) still sample their sole level.
+          vec4 t = texture2D(uTex, vUv, -0.6);
           // Canvas textures are uploaded as premultiplied alpha; output premultiplied.
           // vColor.rgb = tint color, vColor.a = tint alpha (straight).
           gl_FragColor = vec4(t.rgb * vColor.rgb, t.a * vColor.a);
@@ -380,52 +389,394 @@
     return out;
   }
 
-  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; key: string; lastUse: number; };
-  class GlTextCache {
-    gl: WebGLRenderingContext;
-    canvas: HTMLCanvasElement | null;
-    ctx: CanvasRenderingContext2D | null;
-    map: Map<string, TextTex> = new Map();
-    tick = 0;
-    disabled = false;
-    constructor(gl: WebGLRenderingContext) {
-      this.gl = gl;
-      this.canvas = document.createElement('canvas');
-      this.canvas.width = 256; this.canvas.height = 64;
-      const ctx = this.canvas.getContext('2d');
-      if (!ctx) {
-        // 2D canvas not available (e.g. jsdom without canvas package). Disable text
-        // rendering but keep the WebGL backend alive for shapes/edges/nodes.
-        this.ctx = null;
-        this.canvas = null;
-        this.disabled = true;
-        return;
+  declare const outlineParser: { parse(bytes:ArrayBuffer):any };
+  let runtimeFontId = 0;
+  // FontFace validates the file before parsing. For static outline faces, cache
+  // only glyphs that actually occur in labels. Complex shaping, variable fonts,
+  // color layers and formats not decoded by the parser use browser-run pages.
+  function runtimeOutlineFace(bytes:ArrayBuffer) {
+    try {
+      const data = new DataView(bytes);
+      const signature = data.getUint32(0);
+      const woff = signature === 0x774f4646;
+      if (!woff && signature !== 0x10000 && signature !== 0x4f54544f) return undefined;
+      const count = data.getUint16(woff ? 12 : 4);
+      for (let i=0;i<count;i++) {
+        const offset = woff ? 44+i*20 : 12+i*16;
+        const tag = String.fromCharCode(...new Uint8Array(bytes,offset,4));
+        if (['COLR','SVG ','CBDT','sbix','fvar'].includes(tag)) return undefined;
       }
-      this.ctx = ctx;
+      const font = outlineParser.parse(bytes);
+      const key = `runtime:${++runtimeFontId}`;
+      const scale = 2048/font.unitsPerEm;
+      const metrics = { middle:(font.tables.os2?.sxHeight || font.unitsPerEm/2)*scale/4096,
+        hanging:0.8*font.ascender/font.unitsPerEm };
+      const outlines:Record<number,number[]> = Object.create(null);
+      fontGlyphs[key] = outlines;
+      function shape(text:string) {
+        if (!/^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{N}\p{P}\p{Zs}]+$/u.test(text)) return undefined;
+        try {
+          const glyphs = font.stringToGlyphs(text);
+          const indices:number[] = [], kern:number[] = [];
+          for (const glyph of glyphs) {
+            if (!glyph.index) return undefined;
+            if (!outlines[glyph.index]) {
+              const path = glyph.path.commands;
+              const coords = [glyph.advanceWidth*scale];
+              for (const c of path) {
+                if (c.type === 'Z') continue;
+                if (!['M','L','Q'].includes(c.type)) return undefined;
+                coords.push(c.type==='M'?0:c.type==='L'?1:2,c.x*scale,-c.y*scale);
+                if (c.type==='Q') coords.push(c.x1*scale,-c.y1*scale);
+              }
+              outlines[glyph.index] = coords;
+            }
+            const prev = glyphs[indices.length-1];
+            kern.push(prev ? font.getKerningValue(prev,glyph)*glyphEm/font.unitsPerEm : 0);
+            indices.push(glyph.index);
+          }
+          return {indices,kern};
+        } catch { return undefined; }
+      }
+      return {key,metrics,shape};
+    } catch { return undefined; }
+  }
+
+  type FontMetrics = {middle:number; hanging:number};
+  declare const pixelMetrics: Record<string, FontMetrics>;
+  declare const fontGlyphs: Record<string, Record<number, number[]>>;
+  type GlyphColor = [number,number,number,number];
+  declare const colorFaces: Record<'emoji'|'foldit', {middle:number; glyphs:Record<number,[number,string]>}>;
+  type GlyphTile = { face?: 'emoji'|'foldit'; x:number; y:number; w:number; h:number; left:number; top:number; advance:number };
+  type GlyphRun = { kern?:number[]; metrics?:FontMetrics; tiles:GlyphTile[]; fill:GlyphColor; outline?:GlyphColor; strokes?:GlyphTile[] };
+  const glyphEm = 64;
+  const colorDensity = 2;
+  const glyphPage = 2048;
+
+  // Fan triangles toggle the interior under even-odd filling. Each quadratic
+  // adds a correction triangle: in its interpolated coordinates the exact
+  // Bezier is v=u². No distance field or curve evaluation in the scene pass.
+  class GlyphAtlas {
+    atlas: GlShapeAtlas;
+    program: GlProg;
+    tiles = new Map<string,GlyphTile>();
+    private layers = new GlMeshBuilder();
+    constructor(private gl: WebGLRenderingContext, private pixel = false) {
+      this.program = makeGraphGlProgram(gl, true);
+      this.atlas = new GlShapeAtlas(gl, glyphPage, 1);
     }
     clear() {
-      for (const v of this.map.values()) { try { this.gl.deleteTexture(v.tex); } catch {} }
-      this.map.clear();
+      this.atlas.clear();
+      this.gl.deleteProgram(this.program.prog);
     }
-    get(key: string): TextTex | null { return this.map.get(key) || null; }
-    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number): TextTex | null {
-      if (this.disabled || !this.ctx || !this.canvas) return null;
-      this.tick++;
-      const existing = this.map.get(key);
-      if (existing) { existing.lastUse = this.tick; return existing; }
-      const ctx = this.ctx;
-      const font = `${fontPx}px ${fontFamily || 'Inter, sans-serif'}`;
+    // Packed COLR layers are ordered triangles, not bitmaps. Keep their
+    // premultiplied colors in the same page as the monochrome coverage masks.
+    colorTile(face: 'foldit'|'emoji', code:number): GlyphTile | null {
+      const id = `${face}:${code}`;
+      const cached = this.tiles.get(id);
+      if (cached) return cached;
+      const [advance,packed] = colorFaces[face].glyphs[code];
+      const bytes = Uint8Array.from(atob(packed), c => c.charCodeAt(0));
+      const data = new DataView(bytes.buffer);
+      const k = colorDensity * glyphEm / 2048;
+      let xmin=0, xmax=0, ymin=0, ymax=0;
+      for (let i=0; i<bytes.length; i+=8) {
+        const x=data.getInt16(i,true)*k, y=data.getInt16(i+2,true)*k;
+        xmin=Math.min(xmin,x); xmax=Math.max(xmax,x);
+        ymin=Math.min(ymin,y); ymax=Math.max(ymax,y);
+      }
+      const left=Math.floor(xmin)-3, top=Math.floor(ymin)-3;
+      const w=Math.ceil(xmax)-left+3, h=Math.ceil(ymax)-top+3;
+      const slot=this.atlas.alloc(w,h);
+      if (!slot) return null;
+      for (let i=0; i<bytes.length; i+=8) {
+        const x=slot.x-left+data.getInt16(i,true)*k;
+        const y=slot.y-top+data.getInt16(i+2,true)*k;
+        const a=bytes[i+7]/255;
+        this.layers.pushVert(x,y,[bytes[i+4]*a/255,bytes[i+5]*a/255,bytes[i+6]*a/255,a]);
+      }
+      const tile={x:slot.x,y:slot.y,w,h,left,top,advance:advance*k/colorDensity,face};
+      this.tiles.set(id,tile);
+      return tile;
+    }
+    tile(code:number, faceKey:string, radius=0): GlyphTile | null {
+      const id = `${faceKey}:${code}:${radius}`;
+      const cached = this.tiles.get(id);
+      if (cached) return cached;
+      const data = fontGlyphs[faceKey][code];
+      const k = glyphEm / 2048;
+      let xmin=0, xmax=0, ymin=0, ymax=0;
+      for (let i=1; i<data.length;) {
+        const count = data[i++] === 2 ? 2 : 1;
+        for (let j=0; j<count; j++) {
+          const x=data[i++]*k, y=data[i++]*k;
+          xmin=Math.min(xmin,x); xmax=Math.max(xmax,x);
+          ymin=Math.min(ymin,y); ymax=Math.max(ymax,y);
+        }
+      }
+      // Reserve room for the round joins and a transparent filtering border.
+      const pad = Math.ceil(radius) + 3;
+      const left=Math.floor(xmin)-pad, top=Math.floor(ymin)-pad;
+      const w=Math.ceil(xmax)-left+pad, h=Math.ceil(ymax)-top+pad;
+      const slot=this.atlas.alloc(w,h);
+      if (!slot) return null;
+      const mesh=this.atlas.pages[0].mesh;
+      const ox=slot.x-left, oy=slot.y-top;
+      const white:GlyphColor=[1,1,1,1];
+      // Build a continuous round stroke once, not eight translated copies of
+      // the glyph every frame. Only the stroke path needs subdivision.
+      const contour: Array<{x:number;y:number}> = [];
+      const closeContour = () => {
+        if (contour.length > 1) this.layers.pushPolygonStroke(contour, 2*radius, white);
+        contour.length = 0;
+      };
+      let ax=0, ay=0, px=0, py=0;
+      for (let i=1; i<data.length;) {
+        const op=data[i++], x=ox+data[i++]*k, y=oy+data[i++]*k;
+        if (op===0) { closeContour(); ax=x; ay=y; }
+        else {
+          mesh.pushTri(ax,ay,px,py,x,y,white);
+          if (op===2) {
+            mesh.pushVert(px,py,white,0,0);
+            const cx=ox+data[i++]*k, cy=oy+data[i++]*k;
+            mesh.pushVert(cx,cy,white,0.5,0);
+            if (radius) {
+              // Quadratic chord error is |P0 - 2P1 + P2| / (4*n²).
+              const n=Math.ceil(Math.sqrt(Math.hypot(px-2*cx+x,py-2*cy+y)));
+              for (let j=1;j<n;j++) {
+                const t=j/n, u=1-t;
+                contour.push({x:u*u*px+2*u*t*cx+t*t*x, y:u*u*py+2*u*t*cy+t*t*y});
+              }
+            }
+            mesh.pushVert(x,y,white,1,1);
+          }
+        }
+        if (radius) contour.push({x,y});
+        px=x; py=y;
+      }
+      closeContour();
+      const tile={x:slot.x,y:slot.y,w,h,left,top,advance:data[0]*k};
+      this.tiles.set(id,tile);
+      return tile;
+    }
+    flush(vbo:WebGLBuffer,m:GraphCameraMapping) {
+      const page=this.atlas.pages[0];
+      if (!page || (!page.mesh.len && !this.layers.len)) return;
+      const gl=this.gl;
+      // White on transparent black: D' = 1-D for each covered sample.
+      gl.blendFunc(gl.ONE_MINUS_DST_ALPHA,gl.ZERO);
+      try {
+        this.atlas.flush(this.program,vbo,m);
+        if (this.layers.len) {
+          // Composite ordered color layers and overlapping stroke joins with source-over.
+          gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+          const fills = page.mesh;
+          page.mesh = this.layers;
+          try { this.atlas.flush(this.program,vbo,m); }
+          finally { page.mesh = fills; }
+        }
+        gl.bindTexture(gl.TEXTURE_2D,page.tex);
+        if (this.pixel) {
+          // Never average neighboring pixel-art cells, even while zooming out.
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        } else {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+        }
+        gl.bindTexture(gl.TEXTURE_2D,null);
+      } finally { gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA); }
+    }
+  }
+
+  type TextTex = {run?:GlyphRun; page?:BrowserPage; uv?:[number,number,number,number];
+    tex:WebGLTexture; w:number; h:number; textW:number; pad:number; fontPx:number};
+  type BrowserPage = {
+    tex: WebGLTexture; width:number; height:number; nearest:boolean;
+    x:number; y:number; row:number; used:number;
+  };
+
+  // Browser shaping is atomic: keep ligatures, bidi, combining marks and color
+  // emoji together. Pack shaped runs, not individual UTF-16 code units.
+  class BrowserTextAtlas {
+    private pages: BrowserPage[] = [];
+    private generation = 0;
+    private bytes = 0;
+    private readonly cache = new Map<string,TextTex>();
+    private readonly limit: number;
+    constructor(private gl:WebGLRenderingContext) {
+      this.limit = Math.min(8192,gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048);
+    }
+    // Never recycle a page while a retained batch still references its UVs.
+    // A large visible scene may exceed the idle-page budget for its lifetime.
+    beginBuild() {
+      const budget = 32*1024*1024;
+      if (this.bytes > budget) {
+        const retired = new Set<WebGLTexture>();
+        this.pages = this.pages.filter(p => {
+          if (p.used === this.generation || this.bytes <= budget) return true;
+          this.bytes -= p.width*p.height*4;
+          retired.add(p.tex);
+          this.gl.deleteTexture(p.tex);
+          return false;
+        });
+        for (const [key,entry] of this.cache) if (retired.has(entry.tex)) this.cache.delete(key);
+      }
+      this.generation++;
+    }
+    clear() {
+      for (const page of this.pages) this.gl.deleteTexture(page.tex);
+      this.pages = [];
+      this.cache.clear();
+      this.bytes = 0;
+    }
+    get size() { return this.cache.size; }
+    get(key:string) {
+      const hit = this.cache.get(key);
+      if (hit?.page) hit.page.used = this.generation;
+      return hit;
+    }
+    upload(canvas:HTMLCanvasElement, key:string, nearest:boolean, textW:number, pad:number, fontPx:number):TextTex|null {
+      const gl = this.gl;
+      const w = canvas.width, h = canvas.height;
+      // Transparent gutters isolate neighboring runs during linear sampling.
+      const width = w+2, height = h+2;
+      if (width > this.limit || height > this.limit) return null;
+      let page = this.pages.find(p => p.nearest === nearest && width <= p.width &&
+        p.y + (p.x+width > p.width ? p.row : 0) + height <= p.height);
+      if (!page) {
+        const tex = gl.createTexture();
+        if (!tex) return null;
+        const side = Math.min(1024,this.limit);
+        page = {tex, nearest, width:Math.max(side,width), height:Math.max(side,height),
+          x:0, y:0, row:0, used:this.generation};
+        gl.bindTexture(gl.TEXTURE_2D,tex);
+        const filter = nearest ? gl.NEAREST : gl.LINEAR;
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,filter);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,filter);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,page.width,page.height,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        this.pages.push(page);
+        this.bytes += page.width*page.height*4;
+      } else gl.bindTexture(gl.TEXTURE_2D,page.tex);
+      if (page.x+width > page.width) {
+        page.x=0; page.y+=page.row; page.row=0;
+      }
+      const x = page.x+1, y = page.y+1;
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,1);
+      try { gl.texSubImage2D(gl.TEXTURE_2D,0,x,y,gl.RGBA,gl.UNSIGNED_BYTE,canvas); }
+      finally {
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,0);
+        gl.bindTexture(gl.TEXTURE_2D,null);
+      }
+      page.x += width;
+      page.row = Math.max(page.row,height);
+      page.used = this.generation;
+      const entry:TextTex = {page,tex:page.tex,w,h,textW,pad,fontPx,
+        uv:[x/page.width,y/page.height,(x+w)/page.width,(y+h)/page.height]};
+      this.cache.set(key,entry);
+      return entry;
+    }
+  }
+
+  class GlTextCache {
+    gl: WebGLRenderingContext;
+    canvas: HTMLCanvasElement | null = null;
+    browser: BrowserTextAtlas;
+    glyphs?: GlyphAtlas;
+    pixelGlyphs?: GlyphAtlas;
+    constructor(gl: WebGLRenderingContext) {
+      this.gl = gl;
+      this.browser = new BrowserTextAtlas(gl);
+      document.fonts?.addEventListener('loadingdone', this.fontsReady);
+    }
+    // A custom webfont may not be decoded when the first label is measured.
+    // Invalidate browser-shaped textures only; keep GPU outline tiles intact.
+    private fontsReady = () => {
+      if (!this.browser.size || graphGl.textCache !== this) return;
+      this.browser.clear();
+      graphGl.lastSceneKey = '';
+      scheduleGraphGlRender();
+    };
+    clear() {
+      document.fonts?.removeEventListener('loadingdone', this.fontsReady);
+      this.glyphs?.clear();
+      this.pixelGlyphs?.clear();
+      this.browser.clear();
+    }
+    make(text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400): TextTex | null {
+
+      const primary = fontFamily.split(',')[0].trim().replace(/^["']|["']$/g,'').toLowerCase();
+      const imported = sessionFonts.get(primary);
+      const runtime = imported?.outlines;
+      const shaped = runtime?.shape(text);
+      const codes = shaped?.indices ?? Array.from(text,ch => ch.codePointAt(0)!);
+      const pixel = imported?.nearest ?? Object.prototype.hasOwnProperty.call(pixelMetrics,primary);
+      const faceKey = runtime?.key ?? (pixel ? primary : String(weight));
+      const inter = /^Inter(?:,|$)/i.test(fontFamily);
+      const foldit = /^Foldit$/i.test(fontFamily);
+      const emoji = /^Noto Color Emoji$/i.test(fontFamily);
+      // Do not split complex sequences into individual emoji. Browser shaping
+      // handles unsupported glyphs, variation selectors and ZWJ sequences.
+      const faceFor = (c:number) => foldit && colorFaces.foldit.glyphs[c] ? 'foldit' as const :
+        (inter || emoji) && colorFaces.emoji.glyphs[c] ? 'emoji' as const : null;
+      if (shaped || (!imported && codes.every(c => faceFor(c) || ((inter || pixel) && fontGlyphs[faceKey][c] && !(c>=768 && c<=879))))) {
+        const glyphs = pixel ? (this.pixelGlyphs ??= new GlyphAtlas(this.gl,true)) : (this.glyphs ??= new GlyphAtlas(this.gl));
+        const tiles = codes.map(c => {
+          const face = faceFor(c);
+          return face ? glyphs.colorTile(face,c) : glyphs.tile(c,faceKey);
+        });
+        const radius = outlineMode === 'outline' ? Math.round(outlineWidthPx*glyphEm/fontPx)/2 : 0;
+        const strokes = radius > 0 && tiles.some(t => !t?.face)
+          ? codes.map((c,i) => tiles[i]?.face ? tiles[i] : glyphs.tile(c,faceKey,radius)) : [];
+        if (tiles.every((t): t is GlyphTile => !!t) && strokes.every((t): t is GlyphTile => !!t)) {
+          const textW = tiles.reduce((sum,t,i) => sum+t.advance+(shaped?.kern[i] ?? 0),0);
+          const run:GlyphRun = { tiles, kern:shaped?.kern, metrics:runtime?.metrics ?? pixelMetrics[faceKey], fill:parseCssColorToRgba(color) };
+          if (strokes.length) {
+            run.outline=parseCssColorToRgba(outlineColor);
+            run.strokes=strokes;
+          }
+          return {run,tex:glyphs.atlas.pages[0].tex,w:textW,h:glyphEm,textW,pad:0,fontPx:glyphEm};
+        }
+      }
+      // Preserve browser shaping for custom fonts and unsupported scripts.
+      this.canvas ??= document.createElement('canvas');
+      const ctx = this.canvas.getContext('2d');
+      if (!ctx) return null;
+      // Let the browser shape the entire run (including ZWJ emoji and COLR
+      // layers). Mixed Inter/emoji labels must use the same face as SVG.
+      // CSS identifiers cannot start with digits (e.g. the 2P in Press Start 2P).
+      // An invalid shorthand silently retains the previous canvas font.
+      const family = imported ? JSON.stringify(imported.family) : fontFamily.replace(/^Inter(?=,|$)/i, 'GraphInter, GraphNoto, Inter')
+        .replace(/^Foldit$/i,'GraphFoldit, Foldit').replace(/^Noto Color Emoji$/i,'GraphNoto, Noto Color Emoji')
+        .split(',').map(name => /(^|\s)\d/.test(name) && !/["']/.test(name)
+          ? JSON.stringify(name.trim()) : name).join(',');
+      const pixelFace = imported?.nearest ?? pixel;
+      // Cache by resolved run and resolution tier, not by camera scale. Small
+      // wheel changes and all camera-only frames reuse the same atlas entry.
+      const ratio = Math.round(outlineWidthPx/fontPx*1024)/1024;
+      const tier = Math.pow(2, Math.ceil(Math.log2(Math.max(1,fontPx))*2)/2);
+      fontPx = Math.ceil(tier * (pixelFace ? 1 : 1.5));
+      // Bound scratch allocations before resizing the canvas.
+      fontPx = Math.min(fontPx,512,Math.max(1,Math.floor(4096/Math.max(1,codes.length))));
+      outlineWidthPx = ratio*fontPx;
+      const key = JSON.stringify([family,weight,text,fontPx,color,outlineMode,outlineColor,ratio,pixelFace]);
+      const cached = this.browser.get(key);
+      if (cached) return cached;
+      const font = `${weight} ${fontPx}px ${family || 'GraphInter, sans-serif'}`;
       ctx.font = font;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
       const metrics = ctx.measureText(text);
       const textW = Math.ceil(Math.max(1, (metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6));
-      const pad = Math.ceil(Math.max(2, outlineWidthPx * 1.5 + fontPx * 0.2));
+      const overhang = Math.max(metrics.actualBoundingBoxLeft || 0, (metrics.actualBoundingBoxRight || 0) - textW);
+      const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
       this.canvas.width = w;
       this.canvas.height = h;
-      const c2 = this.ctx;
+      const c2 = ctx;
       c2.clearRect(0,0,w,h);
       c2.font = font;
       c2.textBaseline = 'middle';
@@ -443,68 +794,60 @@
       }
       c2.fillStyle = color || '#f8fafc';
       c2.fillText(text, x, y);
-      const tex = this.gl.createTexture();
-      if (!tex) return null;
-      const gl = this.gl;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.canvas);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      const entry: TextTex = { tex, w, h, textW, pad, fontPx, key, lastUse: this.tick };
-      this.map.set(key, entry);
-      if (this.map.size > 800) {
-        const entries = [...this.map.values()].sort((a,b) => a.lastUse - b.lastUse);
-        for (let i=0; i<200 && i<entries.length; i++) { try { gl.deleteTexture(entries[i].tex); } catch {} this.map.delete(entries[i].key); }
-      }
-      return entry;
+      return this.browser.upload(this.canvas,key,pixelFace,textW,pad,fontPx);
     }
   }
 
   type ShapeAtlasEntry = { tex: WebGLTexture; page: number; u0:number; v0:number; u1:number; v1:number; w:number; h:number; lastUse:number; key:string; };
   class GlShapeAtlas {
     gl: WebGLRenderingContext;
-    pageSize = 1024;
-    maxPages = 8;
-    pages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture; x: number; y: number; rowH: number; dirty: boolean; }> = [];
+
+    pages: Array<{ fbo: WebGLFramebuffer; mesh: GlMeshBuilder; tex: WebGLTexture; x: number; y: number; rowH: number }> = [];
     map: Map<string, ShapeAtlasEntry> = new Map();
     tick = 0;
     disabled = false;
-    constructor(gl: WebGLRenderingContext) {
+    constructor(gl: WebGLRenderingContext, readonly pageSize = 1024, readonly maxPages = 8) {
       this.gl = gl;
       this.addPage();
     }
     clear() {
-      for (const p of this.pages) { try { this.gl.deleteTexture(p.tex); } catch {} }
+      for (const p of this.pages) {
+        this.gl.deleteFramebuffer(p.fbo);
+        this.gl.deleteTexture(p.tex);
+      }
       this.pages = [];
       this.map.clear();
-      this.addPage();
     }
     private addPage() {
-      const canvas = document.createElement('canvas');
-      canvas.width = this.pageSize; canvas.height = this.pageSize;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) { this.disabled = true; return null; }
-      ctx.clearRect(0,0,canvas.width,canvas.height);
       const tex = this.gl.createTexture();
       if (!tex) { this.disabled = true; return null; }
       const gl = this.gl;
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.pageSize, this.pageSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      const page = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false };
-      this.pages.push(page);
-      return page;
+      const fbo = gl.createFramebuffer();
+      if (fbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const ready = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (ready) {
+          const page = { fbo, mesh: new GlMeshBuilder(), tex, x: 0, y: 0, rowH: 0 };
+          this.pages.push(page);
+          return page;
+        }
+        gl.deleteFramebuffer(fbo);
+      }
+      gl.deleteTexture(tex);
+      this.disabled = !this.pages.length;
+      return null;
     }
-    private alloc(w: number, h: number) {
+    alloc(w: number, h: number) {
       const pad = 2;
       const W = Math.ceil(w) + pad * 2;
       const H = Math.ceil(h) + pad * 2;
@@ -528,41 +871,24 @@
       p.x += W; p.rowH = Math.max(p.rowH, H);
       return { pageIndex: i, x, y, W, H };
     }
-    flush() {
+    flush(prog: GlProg, vbo: WebGLBuffer, m: GraphCameraMapping) {
+      if (!this.pages.some(p => p.mesh.len)) return;
       const gl = this.gl;
-      for (const p of this.pages) {
-        if (!p.dirty) continue;
-        gl.bindTexture(gl.TEXTURE_2D, p.tex);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        p.dirty = false;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.viewport(0, 0, this.pageSize, this.pageSize);
+      try {
+        // Append-only slots: never clear previously rendered tiles or their gutters.
+        for (const p of this.pages) {
+          if (!p.mesh.len) continue;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, p.fbo);
+          glDrawArrays(gl, prog, vbo, p.mesh, m, false, null, this.pageSize);
+          p.mesh.clear();
+        }
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
       }
-    }
-    getOrCreate(key: string, w: number, h: number, draw: (ctx: CanvasRenderingContext2D, pad: number) => void): ShapeAtlasEntry | null {
-      if (this.disabled) return null;
-      this.tick++;
-      const existing = this.map.get(key);
-      if (existing) { existing.lastUse = this.tick; return existing; }
-      const slot = this.alloc(w, h);
-      if (!slot) return null;
-      const p = this.pages[slot.pageIndex];
-      const pad = 2;
-      draw(p.ctx, pad + 0); // draw at slot.x, slot.y
-      p.dirty = true;
-      const entry: ShapeAtlasEntry = {
-        tex: p.tex, page: slot.pageIndex,
-        u0: slot.x / this.pageSize, v0: slot.y / this.pageSize,
-        u1: (slot.x + Math.ceil(w)) / this.pageSize, v1: (slot.y + Math.ceil(h)) / this.pageSize,
-        w: Math.ceil(w), h: Math.ceil(h), lastUse: this.tick, key
-      };
-      this.map.set(key, entry);
-      if (this.map.size > 1200) {
-        // simple eviction: drop old entries (textures stay; atlas fragmentation is acceptable for session)
-        const entries = [...this.map.values()].sort((a,b)=>a.lastUse-b.lastUse);
-        for (let i=0; i<300 && i<entries.length; i++) this.map.delete(entries[i].key);
-      }
-      return entry;
     }
   }
 
@@ -574,56 +900,22 @@
     return shapeAtlas;
   }
 
-  function drawNodeShapePath(ctx: CanvasRenderingContext2D, shape: string, cx: number, cy: number, w: number, h: number) {
-    const hw = w/2, hh = h/2;
-    ctx.beginPath();
-    if (shape === 'circle' || shape === 'ellipse') {
-      if (typeof (ctx as any).ellipse === 'function') {
-        ctx.ellipse(cx, cy, Math.max(0.5,hw), Math.max(0.5,hh), 0, 0, Math.PI*2);
-      } else {
-        // Fallback for environments without ellipse()
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.scale(Math.max(0.5,hw), Math.max(0.5,hh));
-        ctx.arc(0, 0, 1, 0, Math.PI*2);
-        ctx.restore();
-      }
-    } else if (shape === 'diamond') {
-      ctx.moveTo(cx, cy-hh); ctx.lineTo(cx+hw, cy); ctx.lineTo(cx, cy+hh); ctx.lineTo(cx-hw, cy); ctx.closePath();
-    } else if (shape === 'triangleUp') {
-      ctx.moveTo(cx, cy-hh); ctx.lineTo(cx+hw, cy+hh); ctx.lineTo(cx-hw, cy+hh); ctx.closePath();
-    } else if (shape === 'triangleDown') {
-      ctx.moveTo(cx, cy+hh); ctx.lineTo(cx+hw, cy-hh); ctx.lineTo(cx-hw, cy-hh); ctx.closePath();
-    } else if (shape === 'hexagon') {
-      const q=w/4;
-      ctx.moveTo(cx-hw+q, cy-hh); ctx.lineTo(cx+hw-q, cy-hh); ctx.lineTo(cx+hw, cy);
-      ctx.lineTo(cx+hw-q, cy+hh); ctx.lineTo(cx-hw+q, cy+hh); ctx.lineTo(cx-hw, cy); ctx.closePath();
-    } else if (shape === 'square' || shape === 'rect') {
-      ctx.rect(cx-hw, cy-hh, w, h);
-    } else if (shape === 'roundrect' || shape === 'rounded') {
-      const r = Math.min(10, hw, hh);
-      if (typeof (ctx as any).roundRect === 'function') {
-        (ctx as any).roundRect(cx-hw, cy-hh, w, h, r);
-      } else {
-        ctx.moveTo(cx-hw+r, cy-hh);
-        ctx.arcTo(cx+hw, cy-hh, cx+hw, cy+hh, r);
-        ctx.arcTo(cx+hw, cy+hh, cx-hw, cy+hh, r);
-        ctx.arcTo(cx-hw, cy+hh, cx-hw, cy-hh, r);
-        ctx.arcTo(cx-hw, cy-hh, cx+hw, cy-hh, r);
-        ctx.closePath();
-      }
-    } else {
-      // default: ellipse/circle (matches mesh fallback)
-      if (typeof (ctx as any).ellipse === 'function') {
-        ctx.ellipse(cx, cy, Math.max(0.5,hw), Math.max(0.5,hh), 0, 0, Math.PI*2);
-      } else {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.scale(Math.max(0.5,hw), Math.max(0.5,hh));
-        ctx.arc(0, 0, 1, 0, Math.PI*2);
-        ctx.restore();
+  function atlasContour(shape: string, w: number, h: number) {
+    if (['diamond','triangleUp','triangleDown','hexagon','square','rect'].includes(shape)) {
+      return nodeShapePoints(shape, 0, 0, w, h);
+    }
+    const rounded = shape === 'roundrect' || shape === 'rounded';
+    const r = Math.min(10, w/2, h/2);
+    const points = [];
+    for (let corner = 0; corner < 4; corner++) {
+      const x = (corner === 0 || corner === 3 ? 1 : -1) * (w/2 - r);
+      const y = (corner < 2 ? 1 : -1) * (h/2 - r);
+      for (let i = 0; i <= (rounded ? 12 : 11); i++) {
+        const a = (corner + i/12) * Math.PI/2;
+        points.push(rounded ? {x:x+r*Math.cos(a), y:y+r*Math.sin(a)} : {x:w/2*Math.cos(a), y:h/2*Math.sin(a)});
       }
     }
+    return points;
   }
 
   function getShapeAtlasEntry(shape: string, w: number, h: number, fillCss: string, strokeCss: string, strokeW: number, strokeStyle: string, selected: boolean, pixelScale: number): ShapeAtlasEntry | null {
@@ -653,48 +945,27 @@
     bh = Math.max(4, Math.ceil(worldH * rs));
 
     // Allocate space in atlas. alloc() adds its own 2px gutter.
-    const slot = (atlas as any).alloc(bw, bh);
+    const slot = atlas.alloc(bw, bh);
     if (!slot) return null;
     const p = atlas.pages[slot.pageIndex];
     const ox = slot.x; // inner origin (alloc already inset by its pad)
     const oy = slot.y;
-    p.ctx.save();
-    // Clear the full reserved block (including gutter) to avoid edge bleeding.
-    p.ctx.setTransform(1, 0, 0, 1, 0, 0);
-    p.ctx.clearRect(ox - 2, oy - 2, bw + 4, bh + 4);
-    // Draw in world units scaled to bitmap pixels.
-    p.ctx.translate(ox + bw / 2, oy + bh / 2);
-    p.ctx.scale(rs, rs);
-
-    // selection ring
-    if (selected) {
-      p.ctx.save();
-      drawNodeShapePath(p.ctx, shape, 0, 0, qw + 6, qh + 6);
-      p.ctx.strokeStyle = 'rgba(34,211,238,0.95)';
-      p.ctx.lineWidth = 4;
-      p.ctx.setLineDash([]);
-      p.ctx.stroke();
-      p.ctx.restore();
-    }
-    // fill
-    drawNodeShapePath(p.ctx, shape, 0, 0, qw, qh);
-    p.ctx.fillStyle = fillCss || '#0ea5e9';
-    p.ctx.fill();
-    // stroke
+    const mesh = p.mesh;
+    const start = mesh.len;
+    if (selected) mesh.pushPolygonStroke(atlasContour(shape, qw+6, qh+6), 4, [34/255,211/255,238/255,0.95]);
+    const points = atlasContour(shape, qw, qh);
+    mesh.pushPolygon(points, parseCssColorToRgba(fillCss, '#0ea5e9'));
     if (qsw > 0 && strokeStyle !== 'none') {
-      p.ctx.strokeStyle = strokeCss || '#94a3b8';
-      p.ctx.lineWidth = qsw;
+      const stroke = parseCssColorToRgba(strokeCss, '#94a3b8');
       if (strokeStyle && strokeStyle !== 'solid') {
         const dash = edgeDashPatternFor(strokeStyle, qsw) || [4, 2];
-        try { p.ctx.setLineDash(dash.map((v: number) => Math.max(0.5, v * qsw))); } catch {}
-      } else {
-        try { p.ctx.setLineDash([]); } catch {}
-      }
-      p.ctx.stroke();
-      try { p.ctx.setLineDash([]); } catch {}
+        mesh.pushDashedPolyline([...points, points[0]], qsw, stroke, dash.map(v => Math.max(0.5, v*qsw)));
+      } else mesh.pushPolygonStroke(points, qsw, stroke);
     }
-    p.ctx.restore();
-    p.dirty = true;
+    for (let i = start; i < mesh.len; i += 8) {
+      mesh.buf[i] = ox + bw/2 + mesh.buf[i]*rs;
+      mesh.buf[i+1] = oy + bh/2 + mesh.buf[i+1]*rs;
+    }
     const entry: ShapeAtlasEntry = {
       tex: p.tex, page: slot.pageIndex,
       u0: ox / atlas.pageSize, v0: oy / atlas.pageSize,
@@ -823,6 +1094,8 @@
     graphGl.lastSceneKey = '';
     graphGl.lastCameraKey = '';
     graphGl.lastZoomKey = '';
+    clearTimeout(zoomSettleTimer);
+    zoomSettleTimer = lastRasterScale = 0;
     graphGl.lastQuadTexBySlot = [];
     graphGl.lastQuadVisibleBySlot = null;
     graphGl.lastNodeCount = 0;
@@ -1123,7 +1396,7 @@
     return graphGlClipUniform(m, { x: midX, y: midY }, { x: m.tx + midX * m.scale / rs, y: m.ty + midY * m.scale / rs });
   }
 
-  function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null) {
+  function glDrawArrays(gl: WebGLRenderingContext, prog: GlProg, vbo: WebGLBuffer, builder: GlMeshBuilder, m: GraphCameraMapping, useTex: boolean, tex?: WebGLTexture | null, atlasSize = 0) {
     if (!builder.len) return;
     glSegAnchor.set('__immediate__', boundsOfBuilder(builder) || { minX: 0, minY: 0, maxX: 0, maxY: 0 });
     currentSegKey = '__immediate__';
@@ -1139,7 +1412,8 @@
     gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
     gl.enableVertexAttribArray(prog.aUv);
     gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
-    const u = clipUniformForVertexRange(m);
+    // Atlas row zero maps to v=0, unlike the screen-space Y transform.
+    const u = atlasSize ? { sx: 2 / atlasSize, sy: 2 / atlasSize, tx: -1, ty: -1 } : clipUniformForVertexRange(m);
     gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
     gl.uniform1f(prog.uUseTex, useTex ? 1 : 0);
     gl.uniform1f(prog.uPointSize, 1);
@@ -1193,13 +1467,39 @@
     if (baseline === 'middle') y = cy - h/2;
     else if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cy - h/2 - tex.fontPx * 0.15 * scale;
     else if (baseline === 'hanging' || baseline === 'top') y = cy - h/2 + tex.fontPx * 0.15 * scale;
-    const c: [number,number,number,number] = [1,1,1,alpha];
-    builder.pushVert(x, y, c, 0, 0);
-    builder.pushVert(x+w, y, c, 1, 0);
-    builder.pushVert(x+w, y+h, c, 1, 1);
-    builder.pushVert(x, y, c, 0, 0);
-    builder.pushVert(x+w, y+h, c, 1, 1);
-    builder.pushVert(x, y+h, c, 0, 1);
+    if (tex.run) {
+      const run = tex.run;
+      // SVG middle uses half the x-height; hanging uses 80% of ascent.
+      const baselineEm = baseline === 'middle' ? (run.metrics?.middle ?? 1118/4096) : baseline === 'hanging' ? (run.metrics?.hanging ?? 0.8*1984/2048) : 0;
+      const originY = cy + baselineEm*h;
+      const paint = (color:GlyphColor, tiles:GlyphTile[]) => {
+        const a = color[3]*alpha;
+        const ink:GlyphColor = [color[0]*a,color[1]*a,color[2]*a,a];
+        const white:GlyphColor = [alpha,alpha,alpha,alpha];
+        let pen=x;
+        for (let i=0; i<tiles.length; i++) {
+          const t = tiles[i];
+          pen += (run.kern?.[i] ?? 0)*scale;
+          if (t.face && tiles === run.strokes) { pen+=t.advance*scale; continue; }
+          const tint = t.face ? white : ink;
+          const y0 = t.face && baseline==='middle' ? cy+colorFaces[t.face].middle*h : originY;
+          const unit = t.face ? scale/colorDensity : scale;
+          const l=pen+t.left*unit, top=y0+t.top*unit;
+          const r=l+t.w*unit, bottom=top+t.h*unit;
+          const u=t.x/glyphPage, v=t.y/glyphPage, U=(t.x+t.w)/glyphPage, V=(t.y+t.h)/glyphPage;
+          builder.pushVert(l,top,tint,u,v); builder.pushVert(r,top,tint,U,v); builder.pushVert(r,bottom,tint,U,V);
+          builder.pushVert(l,top,tint,u,v); builder.pushVert(r,bottom,tint,U,V); builder.pushVert(l,bottom,tint,u,V);
+          pen+=t.advance*scale;
+        }
+      };
+      if (run.outline && run.strokes) paint(run.outline,run.strokes);
+      paint(run.fill,run.tiles);
+      return;
+    }
+    const c: GlyphColor = [alpha,alpha,alpha,alpha];
+    const [u,v,U,V] = tex.uv!;
+    builder.pushVert(x,y,c,u,v); builder.pushVert(x+w,y,c,U,v); builder.pushVert(x+w,y+h,c,U,V);
+    builder.pushVert(x,y,c,u,v); builder.pushVert(x+w,y+h,c,U,V); builder.pushVert(x,y+h,c,u,V);
   }
 
   function ensureGraphGlReady(): boolean {
@@ -1724,6 +2024,9 @@
     if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null); }
   }
 
+  let zoomSettleTimer = 0;
+  let lastRasterScale = 0;
+
   function graphGlRender(camera: any = currentCamera()) {
     if (requestedRenderBackend() !== 'webgl') return;
     if (!ensureGraphGlReady()) return;
@@ -1763,9 +2066,20 @@
       // Zoomed-out LOD: same threshold family as nodeHitGeometry (shape radius < 3px).
       const nodePointMode = (m.scale * 25) < 3;
       (graphGl as any).lastPointMode = nodePointMode;
-      // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
-      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
-      const textNeedsReraster = !nodePointMode && textZoomBucket > (((graphGl as any).lastTextZoomBucket ?? -999) as number);
+      // Scale retained quads during a gesture. Canvas rasterization and atlas
+      // uploads belong on the settled frame, not every crossed zoom bucket.
+      const rasterScale = m.scale * (graphGl.lastDpr || 1);
+      if (lastRasterScale && rasterScale !== lastRasterScale) {
+        clearTimeout(zoomSettleTimer);
+        zoomSettleTimer = window.setTimeout(() => {
+          zoomSettleTimer = 0;
+          scheduleGraphGlRender();
+        }, 160);
+      }
+      lastRasterScale = rasterScale;
+      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, rasterScale)) * 4);
+      const textNeedsReraster = !zoomSettleTimer && !nodePointMode &&
+        textZoomBucket > ((graphGl as any).lastTextZoomBucket ?? -999);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
@@ -1871,11 +2185,12 @@
       const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selNodeChanged && !selEdgeChanged && !bulkChanged;
       const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && selEdgeChanged && !selNodeChanged && !bulkChanged;
       const selOnly = selOnlyNode || selOnlyEdge;
+      if (!selOnly) graphGl.textCache?.browser.beginBuild();
 
       graphGl.lastSceneKey = sceneKey;
       graphGl.lastCameraKey = cameraKey;
       graphGl.lastZoomKey = zoomKey;
-      (graphGl as any).lastTextZoomBucket = textZoomBucket;
+      if (!selOnly) (graphGl as any).lastTextZoomBucket = textZoomBucket;
       (graphGl as any).lastSelNodeKey = selNodeKey;
       (graphGl as any).lastSelEdgeKey = selEdgeKey;
       (graphGl as any).lastSelNodeIds = new Set(selectedNodes);
@@ -2260,8 +2575,7 @@
             const tx = p.x + lx;
             const ty = p.y + ly;
             if (outlineConf.mode === 'plate') {
-              const key = `t:${n.label}|${fontSizeScreen}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              const tex = graphGl.textCache?.make(n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
               if (tex) {
                 const platePad = Math.max(2 * rs, outlineWRS * 0.8);
                 const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -2373,10 +2687,9 @@
           const pushText = (txt: string, yOff: number) => {
             const dpr = (m as any).dpr || graphGl.lastDpr || 1;
             const fontPxRaster = Math.max(6, Math.round(fontSizeCss * dpr));
-            const outlineWRaster = outlineWScreen * dpr;
+            const outlineWRaster = outlineWScreen * fontPxRaster / fontSizeCss;
             if (outlineConf.mode === 'plate') {
-              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
+              const tex = graphGl.textCache?.make(txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
               if (tex) {
                 const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
                 const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -2386,8 +2699,7 @@
               }
             } else {
               const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
-              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
+              const tex = graphGl.textCache?.make(txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
               if (tex) textQuads.push({ tex, x: lp.x, y: lp.y + yOff, anchor: 'middle', baseline: 'middle', scale: fontSizeRS / tex.fontPx, alpha: 1 });
             }
           };
@@ -2408,7 +2720,7 @@
           const labelColor = v.labelColor || '#f8fafc';
           const outlineConf = labelOutlineConf();
           const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale;
-          const outlineWRaster = outlineWScreen * dpr;
+          const outlineWRaster = outlineWScreen * fontPxRaster / fontSizeScreen;
           let anchor = 'middle', baseline = 'middle';
           let lx = 0, ly = 0;
           const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * rs;
@@ -2419,20 +2731,22 @@
           const tx = p.x + lx;
           const ty = p.y + ly;
           if (outlineConf.mode === 'plate') {
-            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
+            const tex = graphGl.textCache?.make(n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           } else {
             const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
-            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
+            const tex = graphGl.textCache?.make(n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 800);
             if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
           }
         }
       }
 
       // --- Flush retained segments ---
-      if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
+      if (graphGl.vbo) {
+        graphGl.textCache?.glyphs?.flush(graphGl.vbo, m);
+        graphGl.textCache?.pixelGlyphs?.flush(graphGl.vbo, m);
+      }
+      if (shapeAtlas && graphGl.vbo) shapeAtlas.flush(prog, graphGl.vbo, m);
       gl.useProgram(prog.prog);
       // grid
       if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
