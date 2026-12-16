@@ -2126,7 +2126,10 @@
         if(dash !== 'none') setAttr(shape, 'stroke-dasharray', dash);
         else removeAttr(shape, 'stroke-dasharray');
         setAttr(shape, 'stroke-linecap', strokeLineCap(v.strokeStyle));
-        setAttr(shape, 'stroke-linejoin', 'round');
+        // Rect outlines keep sharp (miter) corners — round joins rounded them
+        // (radius scaled with stroke width). Other shapes keep round joins.
+        const rectFamily = v.shape === 'square' || v.shape === 'rect' || v.shape === 'roundedRect';
+        setAttr(shape, 'stroke-linejoin', rectFamily ? 'miter' : 'round');
       }
       // Update label
       let label = g.__text || null;

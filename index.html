@@ -8558,7 +8558,10 @@ function renderNodes() {
             else
                 removeAttr(shape, 'stroke-dasharray');
             setAttr(shape, 'stroke-linecap', strokeLineCap(v.strokeStyle));
-            setAttr(shape, 'stroke-linejoin', 'round');
+            // Rect outlines keep sharp (miter) corners — round joins rounded them
+            // (radius scaled with stroke width). Other shapes keep round joins.
+            const rectFamily = v.shape === 'square' || v.shape === 'rect' || v.shape === 'roundedRect';
+            setAttr(shape, 'stroke-linejoin', rectFamily ? 'miter' : 'round');
         }
         // Update label
         let label = g.__text || null;
@@ -10345,9 +10348,16 @@ class GlMeshBuilder {
         this.pushQuad(x0, y0, x1, y0, x1, y1, x0, y1, c);
     }
     pushRectStroke(cx, cy, w, h, thickness, c) {
+        // Sharp (miter) corners: each edge quad extends thickness/2 past its
+        // endpoints so adjacent quads overlap into a crisp right angle. The old
+        // pushPolyline path dropped a round-join circle on every corner, which
+        // rounded the rect outline (radius grew with stroke width/zoom).
         const x0 = cx - w / 2, y0 = cy - h / 2, x1 = cx + w / 2, y1 = cy + h / 2;
-        const pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
-        this.pushPolyline(pts, thickness, c, true);
+        const e = thickness / 2;
+        this.pushLine(x0 - e, y0, x1 + e, y0, thickness, c);
+        this.pushLine(x1, y0 - e, x1, y1 + e, thickness, c);
+        this.pushLine(x1 + e, y1, x0 - e, y1, thickness, c);
+        this.pushLine(x0, y1 + e, x0, y0 - e, thickness, c);
     }
     pushPolygon(points, c) {
         if (points.length < 3)
