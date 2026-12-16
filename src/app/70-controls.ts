@@ -423,8 +423,10 @@
       if(shapeSel.value !== state.settings.nodeDefaults?.shape) shapeSel.value = state.settings.nodeDefaults?.shape ?? '';
     }
     const fontList = $('#fontList');
-    if(fontList && !fontList.options.length){
-      fontList.innerHTML = FONT_FAMILIES.map(f => `<option value="${f}">`).join('');
+    if(fontList){
+      const families = [...new Set([...FONT_FAMILIES, ...sessionFonts.map(face => face.family)])];
+      const wanted = families.map(f => `<option value="${esc(f)}">`).join('');
+      if(fontList.innerHTML !== wanted) fontList.innerHTML = wanted;
     }
   }
   function updateEdgeWeightModeVisibility(){

@@ -16,6 +16,11 @@ test('generated deliverable is one self-contained HTML document', () => {
   assert.doesNotMatch(html, /\bWebSocket\b/);
 });
 
+test('the generated app ships no font files or embedded font-face data', () => {
+  assert.doesNotMatch(html, /@font-face|data:font\/(?:woff2?|ttf|otf);base64,/i);
+  assert.doesNotMatch(html, /GEP_FONT_CATALOG|@fontsource/i);
+});
+
 test('inlined JavaScript is syntactically valid', () => {
   const match = html.match(/<script>([\s\S]*?)<\/script>/i);
   assert.ok(match, 'inline script is present');
