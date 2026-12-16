@@ -389,6 +389,7 @@
 
   type RuntimeFontRecord = { family: string; weight: number; font: any | null; bytes: ArrayBuffer | null; nearest: boolean; fontFace?: FontFace | null; };
   const sessionFonts: RuntimeFontRecord[] = [];
+  const detectedSystemFontFamilies: string[] = [];
   const runtimeParsedFonts = new Map<string, any | null>();
   const runtimeFontResolution = new Map<string, RuntimeFontRecord | null>();
 
@@ -494,6 +495,32 @@
   function runtimeFontAliasFromParsed(font: any): string {
     return String(font?.names?.fontFamily?.en || font?.names?.preferredFamily?.en || font?.names?.fullName?.en || '').trim().slice(0, 80);
   }
+  function allAvailableFontFamilies(): string[] {
+    return [...new Set([...FONT_FAMILIES, ...detectedSystemFontFamilies, ...sessionFonts.map(face => face.family)])]
+      .filter(name => Boolean(String(name).trim()))
+      .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  }
+  function renderAvailableFontList(): void {
+    const host = document.getElementById('systemFontList');
+    if (!host) return;
+    const fragment = document.createDocumentFragment();
+    const families = [...new Set([...detectedSystemFontFamilies, ...sessionFonts.map(face => face.family)])]
+      .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    for (const family of families) {
+      const row = document.createElement('div');
+      row.className = 'available-font-row';
+      row.setAttribute('role', 'listitem');
+      const name = document.createElement('code');
+      name.textContent = family;
+      const sample = document.createElement('span');
+      sample.className = 'available-font-sample';
+      sample.textContent = I18N.t('system_font_sample');
+      sample.style.fontFamily = `${JSON.stringify(family)}, sans-serif`;
+      row.append(name, sample);
+      fragment.append(row);
+    }
+    host.replaceChildren(fragment);
+  }
   function renderSessionFontList(): void {
     const host = document.getElementById('sessionFontList');
     if (!host) return;
@@ -513,6 +540,7 @@
         if (record.fontFace && document.fonts) document.fonts.delete(record.fontFace);
         runtimeFontResolution.clear(); runtimeParsedFonts.clear();
         renderSessionFontList();
+        renderAvailableFontList();
         if (typeof populateStyleSelects === 'function') populateStyleSelects();
         invalidateRuntimeFontCaches();
       });
@@ -521,6 +549,40 @@
     }
   }
   function wireSessionFontControls(): void {
+    renderAvailableFontList();
+    const scanButton = document.getElementById('scanSystemFonts') as HTMLButtonElement | null;
+    if (scanButton && !scanButton.dataset.fontScanWired) {
+      scanButton.dataset.fontScanWired = '1';
+      scanButton.addEventListener('click', async () => {
+        const status = document.getElementById('systemFontStatus');
+        const queryLocalFonts = (window as any).queryLocalFonts;
+        if (typeof queryLocalFonts !== 'function') {
+          if (status) status.textContent = I18N.t('system_fonts_unsupported');
+          return;
+        }
+        scanButton.disabled = true;
+        if (status) status.textContent = I18N.t('system_fonts_scanning');
+        try {
+          const faces = await queryLocalFonts.call(window);
+          const families = new Map<string, string>();
+          for (const face of faces || []) {
+            const family = String(face?.family || '').trim().slice(0, 120);
+            const key = canonicalFontFamily(family);
+            if (family && key && !families.has(key)) families.set(key, family);
+          }
+          detectedSystemFontFamilies.splice(0, detectedSystemFontFamilies.length, ...families.values());
+          renderAvailableFontList();
+          if (typeof populateStyleSelects === 'function') populateStyleSelects();
+          if (status) status.textContent = families.size
+            ? I18N.t('system_fonts_count', { count: families.size })
+            : I18N.t('system_fonts_none');
+        } catch {
+          if (status) status.textContent = I18N.t('system_fonts_denied');
+        } finally {
+          scanButton.disabled = false;
+        }
+      });
+    }
     const fileInput = document.getElementById('sessionFontFile') as HTMLInputElement | null;
     if (!fileInput || fileInput.dataset.fontWired) return;
     fileInput.dataset.fontWired = '1';
@@ -552,6 +614,7 @@
         sessionFonts.push(record);
         runtimeFontResolution.clear(); runtimeParsedFonts.clear();
         renderSessionFontList();
+        renderAvailableFontList();
         if (typeof populateStyleSelects === 'function') populateStyleSelects();
         if (status) status.textContent = I18N.t('session_font_ready', { family });
         invalidateRuntimeFontCaches();

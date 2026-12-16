@@ -347,7 +347,13 @@
             <details class="section">
               <summary class="section-title"><span data-i18n="session_fonts">Session fonts</span></summary>
               <div class="sec-body">
-                <p class="tiny muted" data-i18n="session_fonts_note">Add local font files for this browser session. Files are not uploaded or saved with the graph.</p>
+                <p class="tiny muted" data-i18n="session_fonts_note">Browsers hide system-font inventories for privacy. Where supported, scan to request access and see exact family names; otherwise, type a name or upload a local font for this session. Fonts are never uploaded or saved with the graph.</p>
+                <div class="field col">
+                  <span data-i18n="system_fonts">Fonts available to this browser</span>
+                  <button id="scanSystemFonts" class="btn small" type="button" data-i18n="scan_system_fonts">Detect installed fonts</button>
+                  <p id="systemFontStatus" class="tiny muted" aria-live="polite"></p>
+                  <div id="systemFontList" class="available-font-list" role="list" aria-label="Available font families"></div>
+                </div>
                 <label class="field col" for="sessionFontFamily"><span data-i18n="session_font_family">Family name (optional)</span>
                   <input id="sessionFontFamily" type="text" maxlength="80" autocomplete="off">
                 </label>

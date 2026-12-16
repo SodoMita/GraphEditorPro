@@ -429,6 +429,39 @@ test('webgl: no fonts are bundled and multilingual labels use browser fallback',
   assert.deepEqual(consoleErrors, []);
 });
 
+test('system font scan lists browser-visible font families and adds them to label suggestions', async t => {
+  const patch = () => {
+    Object.defineProperty(window, 'queryLocalFonts', {
+      configurable: true,
+      value: async () => [
+        { family: 'QA Installed Sans', fullName: 'QA Installed Sans Regular', style: 'Regular' },
+        { family: 'QA Installed Sans', fullName: 'QA Installed Sans Bold', style: 'Bold' },
+        { family: 'QA Installed Serif', fullName: 'QA Installed Serif Regular', style: 'Regular' },
+      ],
+    });
+  };
+  const { page, consoleErrors } = await open(t, { patch });
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#tab-style').click();
+  await page.evaluate(() => { const details = document.querySelector('#panel-style details'); if (details) details.open = true; });
+  const commonOptions = await page.locator('#fontList option').evaluateAll(items => items.map(item => item.value));
+  assert.ok(commonOptions.includes('Arial'), 'common families are available as suggestions');
+  assert.equal(await page.locator('#systemFontList').innerText(), '', 'the detected-font list does not claim suggestions are installed');
+  await page.locator('#scanSystemFonts').click();
+  await page.waitForFunction(() => document.getElementById('systemFontStatus')?.textContent.includes('Found 2 font families'));
+  const listed = await page.locator('#systemFontList').innerText();
+  assert.match(listed, /QA Installed Sans/);
+  assert.match(listed, /QA Installed Serif/);
+  assert.equal((listed.match(/QA Installed Sans/g) || []).length, 1, 'multiple faces of one family appear once');
+  const options = await page.locator('#fontList option').evaluateAll(items => items.map(item => item.value));
+  assert.ok(options.includes('QA Installed Sans'), 'detected family is suggested in label-font fields');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('separate emoji and Unifont node fonts render cleanly with appropriate texture filtering', async t => {
   const graph = structuredClone(GRAPH);
   graph.edges = [];
