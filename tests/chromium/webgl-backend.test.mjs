@@ -7,6 +7,7 @@
 // the shipped index.html in Chromium with a real (SwiftShader) WebGL 1 context,
 // decode the composited PNG of the canvas, and assert on real pixels.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import test from 'node:test';
@@ -234,6 +235,61 @@ test('webgl: node hit-testing/selection agrees with the painted pixels', async t
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: small-node self-loop apex remains hit-testable outside the cheap-reject band', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [{ id: 'tiny', label: '', x: 0, y: 0, order: 0, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 }];
+  graph.edges = [{ id: 'loop', from: 'tiny', to: 'tiny', directed: false, direction: 'undirected', weight: '', label: '', color: '#ff00ff', strokeSize: 3 }];
+  graph.settings.graphDefaults = { ...(graph.settings.graphDefaults || {}), edgeWeightMode: 'none', labelsPolicy: 'on' };
+  const { page, consoleErrors } = await open(t, { graph });
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let apex = null;
+  for (let y = 0; y < shot.height; y++) {
+    for (let x = 0; x < shot.width; x++) {
+      const i = (y * shot.width + x) * shot.channels;
+      const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+      if (r > 150 && b > 150 && g < 100) { apex = { x, y }; break; }
+    }
+    if (apex) break;
+  }
+  assert.ok(apex, 'self-loop renders magenta pixels');
+  await page.mouse.click(box.x + apex.x, box.y + apex.y);
+  await settle(page, 4);
+  const a11y = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y, /Selected: 0 nodes, 1 edges/, `clicking the loop apex selects its edge: ${a11y}`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: distant parallel lanes on tiny nodes remain hit-testable', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [
+    { id: 'left', label: '', x: -20, y: 0, order: 0, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 },
+    { id: 'right', label: '', x: 20, y: 0, order: 1, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 },
+  ];
+  graph.edges = Array.from({ length: 12 }, (_, i) => ({ id: `lane-${i}`, from: 'left', to: 'right', directed: false, direction: 'undirected', weight: '', label: '', color: '#ff00ff', strokeSize: 3 }));
+  graph.settings.graphDefaults = { ...(graph.settings.graphDefaults || {}), edgeWeightMode: 'none', labelsPolicy: 'on' };
+  const { page, consoleErrors } = await open(t, { graph });
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let outerLane = null;
+  for (let y = 0; y < shot.height; y++) {
+    for (let x = 0; x < shot.width; x++) {
+      const i = (y * shot.width + x) * shot.channels;
+      const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+      if (r > 150 && b > 150 && g < 100) { outerLane = { x, y }; break; }
+    }
+    if (outerLane) break;
+  }
+  assert.ok(outerLane, 'parallel lanes render magenta pixels');
+  await page.mouse.click(box.x + outerLane.x, box.y + outerLane.y);
+  await settle(page, 4);
+  const a11y = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y, /Selected: 0 nodes, 1 edges/, `clicking an outer lane selects an edge: ${a11y}`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
   const { page, consoleErrors } = await open(t);
   const box = await page.locator('#canvasWrap').boundingBox();
@@ -412,6 +468,127 @@ test('webgl: large graph paints without GL errors', async t => {
   assert.ok(px.nonEmpty > px.total * 0.03, 'large graph painted');
   assert.ok(px.blobs['#0ea5e9'].count > 50, 'nodes painted');
   assert.match((await backend(page)).a11y, new RegExp(`${N} nodes, ${N} edges`));
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: no fonts are bundled and multilingual labels use browser fallback', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.nodes[0].label = 'Label A';
+  graph.nodes[1].label = 'Ж alpha α';
+  graph.nodes[2].label = 'مرحبا';
+  const { page, consoleErrors } = await open(t, { graph });
+  assert.equal(await page.evaluate(() => Array.from(document.fonts).length), 0, 'app did not register bundled font faces');
+  assert.equal((await glFlags(page)).glError, 0);
+  const px = await pixels(page, '#graphGlCanvas');
+  assert.ok(px.nonEmpty > px.total * 0.02, 'graph and labels paint through browser fallback');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('system font scan lists browser-visible font families and adds them to label suggestions', async t => {
+  const patch = () => {
+    Object.defineProperty(window, 'queryLocalFonts', {
+      configurable: true,
+      value: async () => [
+        { family: 'QA Installed Sans', fullName: 'QA Installed Sans Regular', style: 'Regular' },
+        { family: 'QA Installed Sans', fullName: 'QA Installed Sans Bold', style: 'Bold' },
+        { family: 'QA Installed Serif', fullName: 'QA Installed Serif Regular', style: 'Regular' },
+      ],
+    });
+  };
+  const { page, consoleErrors } = await open(t, { patch });
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#tab-style').click();
+  await page.evaluate(() => { const details = document.querySelector('#panel-style details'); if (details) details.open = true; });
+  const commonOptions = await page.locator('#fontList option').evaluateAll(items => items.map(item => item.value));
+  assert.ok(commonOptions.includes('Arial'), 'common families are available as suggestions');
+  assert.equal(await page.locator('#systemFontList').innerText(), '', 'the detected-font list does not claim suggestions are installed');
+  await page.locator('#scanSystemFonts').click();
+  await page.waitForFunction(() => document.getElementById('systemFontStatus')?.textContent.includes('Found 2 font families'));
+  const listed = await page.locator('#systemFontList').innerText();
+  assert.match(listed, /QA Installed Sans/);
+  assert.match(listed, /QA Installed Serif/);
+  assert.equal((listed.match(/QA Installed Sans/g) || []).length, 1, 'multiple faces of one family appear once');
+  const options = await page.locator('#fontList option').evaluateAll(items => items.map(item => item.value));
+  assert.ok(options.includes('QA Installed Sans'), 'detected family is suggested in label-font fields');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('separate emoji and Unifont node fonts render cleanly with appropriate texture filtering', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.edges = [];
+  graph.settings.canvasBgColor = '#020617';
+  graph.nodes[0] = { ...graph.nodes[0], label: '😀 🎉', labelFont: 'QA Color Emoji', labelColor: '#ffffff', labelPosition: 'right', labelSize: 48, color: '#020617', strokeSize: 0 };
+  graph.nodes[1] = { ...graph.nodes[1], label: 'Unifont 42', labelFont: 'QA Unifont', labelColor: '#ffffff', labelPosition: 'right', labelSize: 42, color: '#020617', strokeSize: 0 };
+  graph.nodes[2] = { ...graph.nodes[2], label: '', color: '#020617', strokeSize: 0 };
+  const trackTextureFilters = () => {
+    const original = WebGLRenderingContext.prototype.texParameteri;
+    WebGLRenderingContext.prototype.texParameteri = function(target, pname, value) {
+      if (pname === this.TEXTURE_MAG_FILTER) (window.__fontMagFilters ||= []).push(value);
+      return original.call(this, target, pname, value);
+    };
+  };
+  const { page, consoleErrors } = await open(t, { graph, patch: trackTextureFilters });
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+    window.__fontMagFilters = [];
+  });
+  await page.locator('#tab-style').click();
+  await page.evaluate(() => { const details = document.querySelector('#panel-style details'); if (details) details.open = true; });
+  const upload = async (family, file, nearest = false) => {
+    await page.locator('#sessionFontFamily').fill(family);
+    const nearestInput = page.locator('#sessionFontNearest');
+    if (nearest) await nearestInput.check(); else await nearestInput.uncheck();
+    await page.locator('#sessionFontFile').setInputFiles(file);
+    await page.waitForFunction(name => document.getElementById('sessionFontStatus')?.textContent.includes(name), family);
+    await page.waitForFunction(name => Array.from(document.fonts).some(face => face.family.replace(/^["']|["']$/g, '') === name && face.status === 'loaded'), family);
+  };
+  await upload('QA Color Emoji', join(process.cwd(), 'node_modules/@fontsource/noto-color-emoji/files/noto-color-emoji-9-400-normal.woff2'));
+  assert.equal(await page.evaluate(() => window.__fontMagFilters.includes(WebGLRenderingContext.prototype.LINEAR)), true, 'smooth color emoji sampling uses linear filtering');
+  await upload('QA Unifont', join(process.cwd(), 'node_modules/@fontsource/unifont/files/unifont-latin-400-normal.woff2'), true);
+  assert.equal(await page.evaluate(() => window.__fontMagFilters.includes(WebGLRenderingContext.prototype.NEAREST)), true, 'pixel-style Unifont sampling uses nearest filtering');
+  assert.equal(await page.evaluate(() => document.fonts.check('400 48px "QA Color Emoji"', '😀 🎉')), true);
+  assert.equal(await page.evaluate(() => document.fonts.check('400 42px "QA Unifont"', 'Unifont 42')), true);
+  await settle(page, 8);
+  const shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let saturatedBrightPixels = 0;
+  for (let i = 0; i < shot.data.length; i += shot.channels) {
+    const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+    if (Math.max(r, g, b) > 150 && Math.max(r, g, b) - Math.min(r, g, b) > 55) saturatedBrightPixels++;
+  }
+  assert.ok(saturatedBrightPixels > 20, `color emoji adds saturated glyph pixels (${saturatedBrightPixels})`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('session font upload accepts a local TTF face and offers it to label controls', async t => {
+  const fontPath = join(process.env.BROWSER_DIR || '', 'fonts/fonts/Open_Sans/OpenSans-Regular.ttf');
+  if (!process.env.BROWSER_DIR || !existsSync(fontPath)) {
+    t.skip('requires the Open Sans test font installed by scripts/browser-setup.sh');
+    return;
+  }
+  const { page, consoleErrors } = await open(t);
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#tab-style').click();
+  await page.evaluate(() => { const details = document.querySelector('#panel-style details'); if (details) details.open = true; });
+  await page.locator('#sessionFontFamily').fill('Session Upload Test');
+  await page.locator('#sessionFontNearest').check();
+  await page.locator('#sessionFontFile').setInputFiles(fontPath);
+  await page.waitForFunction(() => document.querySelector('#sessionFontStatus')?.textContent.includes('Session Upload Test'));
+  await page.waitForFunction(() => Array.from(document.fonts).some(face => face.family.replace(/^["']|["']$/g, '') === 'Session Upload Test' && face.status === 'loaded'));
+  assert.ok(await page.locator('#fontList option').evaluateAll(options => options.some(option => option.value === 'Session Upload Test')));
+  await page.locator('#sessionFontList button').click();
+  assert.equal(await page.locator('#sessionFontList .session-font-row').count(), 0);
+  assert.equal(await page.locator('#fontList option').evaluateAll(options => options.some(option => option.value === 'Session Upload Test')), false);
   assert.deepEqual(consoleErrors, []);
 });
 

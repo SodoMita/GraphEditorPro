@@ -17,9 +17,11 @@ const out=process.env.BROWSER_DIR;
 fs.writeFileSync(out+"/chromium", z.brotliDecompressSync(fs.readFileSync(src+"/chromium.br")));
 fs.writeFileSync("/tmp/al2023.tar", z.brotliDecompressSync(fs.readFileSync(src+"/al2023.tar.br")));
 fs.writeFileSync("/tmp/fonts.tar", z.brotliDecompressSync(fs.readFileSync(src+"/fonts.tar.br")));
+if (fs.existsSync(src+"/swiftshader.tar.br")) fs.writeFileSync("/tmp/swiftshader.tar", z.brotliDecompressSync(fs.readFileSync(src+"/swiftshader.tar.br")));
 '
 tar -xf /tmp/al2023.tar -C "$BROWSER_DIR/lib"
 tar -xf /tmp/fonts.tar -C "$BROWSER_DIR/fonts"
+if [[ -f /tmp/swiftshader.tar ]]; then tar -xf /tmp/swiftshader.tar -C "$BROWSER_DIR"; fi
 chmod +x "$BROWSER_DIR/chromium"
 
 echo "== fetching NSS/NSPR libs (Firefox NSS set) from GitHub =="
