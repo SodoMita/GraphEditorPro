@@ -598,12 +598,13 @@ test('session font upload accepts a local TTF face and offers it to label contro
  * through the DOM avoids depending on the summary's click target.
  */
 async function openBackendSelect(page) {
-  // The picker lives in the tools sidebar, which is hidden until the Settings
-  // tab is active; the rendering-backend <details> is also collapsed by default.
+  // The picker lives in the tools sidebar, which is hidden until its tab is
+  // active; the rendering-backend <details> is also collapsed by default.
   await page.evaluate(() => {
     document.getElementById('btnMenu')?.click();
     const panel = document.getElementById('toolsPanel');
     if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+    document.getElementById('tab-perf')?.click();
   });
   await page.evaluate(() => {
     const sel = document.getElementById('renderBackendSelect');
