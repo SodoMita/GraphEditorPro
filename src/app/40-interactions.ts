@@ -726,6 +726,17 @@
       const a = nodeById(e.from), b = nodeById(e.to);
       if(!a || !b) continue;
       if (typeof edgePath !== 'function') continue;
+      // Reject distant ordinary edges before tessellating. A self-loop needs
+      // its own bound: its fixed world-space bulge can exceed this estimate on
+      // tiny nodes. Parallel-edge lanes also add to the curve's reach.
+      if (a.id !== b.id) {
+        const ax = renderX(a.x), ay = renderY(a.y);
+        const bx = renderX(b.x), by = renderY(b.y);
+        const maxSize = Math.max(Number(a.width) || 50, Number(a.height) || 50, Number(b.width) || 50, Number(b.height) || 50);
+        const laneReach = typeof edgeSiblingOffset === 'function' ? Math.abs(edgeSiblingOffset(e)) * rs : 0;
+        const margin = rThreshold + Math.hypot(bx - ax, by - ay) + (2.5 * maxSize * rs) + laneReach;
+        if (pointToSegDist(prx, pry, ax, ay, bx, by) > margin) continue;
+      }
       const d = edgePath(a, b, e, null, true);
       if (!d) continue;
       let hit = false;
