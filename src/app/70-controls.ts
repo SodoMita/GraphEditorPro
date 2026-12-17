@@ -268,7 +268,10 @@
   function clearMatrixFieldDirty(el: HTMLElement | null){ if(el) matrixDraftFields.delete(el); }
   function isMatrixFieldDirty(el: HTMLElement | null): boolean { return !!el && matrixDraftFields.has(el); }
   function lockAllMatrixInputs(){
-    $$('#matrixHost input').forEach(el => { el.readOnly = true; });
+    // Only the DOM table's cell/label editors — never the canvas matrix
+    // overlay (input.matrix-canvas-editor), which lives inside #matrixHost
+    // too and must stay editable while it is open.
+    $$('#matrixHost input.matrix-input, #matrixHost input.matrix-label-input').forEach(el => { el.readOnly = true; });
   }
   // Re-lock every matrix field after a commit, EXCEPT a different editor that
   // the gesture causing this commit has just opened (clicking a node's column
@@ -278,7 +281,7 @@
   function lockAllMatrixInputsExcept(committed: HTMLElement | null){
     const active = document.activeElement as HTMLInputElement | null;
     const keep = active && active !== committed && !active.readOnly
-      && active.matches && active.matches('#matrixHost input') ? active : null;
+      && active.matches && active.matches('#matrixHost input.matrix-input, #matrixHost input.matrix-label-input') ? active : null;
     lockAllMatrixInputs();
     if(keep) keep.readOnly = false;
   }
@@ -355,7 +358,7 @@
     const edit = matrixEditCell;
     if(!edit) return;
     const active = document.activeElement as HTMLInputElement | null;
-    if(!active || active.readOnly || !active.matches || !active.matches('#matrixHost input')) return;
+    if(!active || active.readOnly || !active.matches || !active.matches('#matrixHost input.matrix-input, #matrixHost input.matrix-label-input')) return;
     const start = active.selectionStart ?? 0, end = active.selectionEnd ?? 0;
     if(edit.type === 'cell'){
       const cell = (active as Element).closest('td.mc[data-c]');
