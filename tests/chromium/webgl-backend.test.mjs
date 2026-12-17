@@ -403,6 +403,73 @@ test('webgl: matrix and edge list use canvas renderers with working cell editing
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: matrix canvas cell editing works with pointer input', async t => {
+  // The keyboard flow is covered above; this guards the MOUSE path. The DOM
+  // table's #matrixHost pointerdown handler used to see the canvas overlay
+  // editor as its own open field and blur + lock it on the very press that
+  // opened it, so typed weights never reached the graph.
+  const { page, consoleErrors } = await open(t);
+  await page.click('[data-view-btn="graph"]'); // hide graph, show matrix+edges
+  await settle(page, 6);
+  // matrixCellSize(): cellW 64, cellH 34, headerW 140, headerH 58; rows/cols
+  // follow node order: n1=0, n2=1, n3=2 (row = from, col = to).
+  const cellPos = (row, col) => page.evaluate(([r, c]) => {
+    const cv = document.querySelector('#matrixHost canvas.matrix-canvas');
+    const rect = cv.getBoundingClientRect();
+    return { x: rect.left + 140 + c * 64 + 32, y: rect.top + 58 + r * 34 + 17 };
+  }, [row, col]);
+  const editorState = () => page.evaluate(() => {
+    const ed = document.querySelector('#matrixHost .matrix-canvas-editor');
+    return ed ? { display: getComputedStyle(ed).display, value: ed.value, focused: document.activeElement === ed } : null;
+  });
+
+  // dblclick an EMPTY cell (n2 -> n1), type a weight, Enter: creates the edge.
+  let pos = await cellPos(1, 0);
+  await page.mouse.dblclick(pos.x, pos.y);
+  await settle(page, 3);
+  assert.equal((await editorState()).focused, true, 'overlay editor focused after dblclick');
+  await page.keyboard.type('41');
+  assert.equal((await editorState()).value, '41', 'typed text reaches the overlay editor');
+  await page.keyboard.press('Enter');
+  await settle(page, 4);
+  let saved = await savedGraph(page, g => (g.edges || []).some(e => e.weight === '41'));
+  assert.ok(saved.edges.some(e => e.from === 'n2' && e.to === 'n1' && e.weight === '41'), 'weight entry created the edge in the clicked cell');
+
+  // click+click a POPULATED cell (n1 -> n2, weight 3), replace with parallel
+  // weights "3;4": creates the second edge between the same node pair.
+  pos = await cellPos(0, 1);
+  await page.mouse.click(pos.x, pos.y);
+  await settle(page, 2);
+  await page.mouse.click(pos.x, pos.y);
+  await settle(page, 3);
+  assert.equal((await editorState()).focused, true, 'overlay editor focused after click+click');
+  await page.keyboard.press('Control+a');
+  await page.keyboard.type('3;4');
+  assert.equal((await editorState()).value, '3;4', 'parallel weight text reaches the overlay editor');
+  await page.keyboard.press('Enter');
+  await settle(page, 4);
+  saved = await savedGraph(page, g => (g.edges || []).filter(e => e.from === 'n1' && e.to === 'n2').length === 2);
+  const pair = saved.edges.filter(e => e.from === 'n1' && e.to === 'n2').map(e => e.weight).sort();
+  assert.deepEqual(pair, ['3', '4'], 'both parallel weights committed');
+
+  // dblclick the parallel cell again: the editor shows every weight, and
+  // editing both of them updates both edges.
+  pos = await cellPos(0, 1);
+  await page.mouse.dblclick(pos.x, pos.y);
+  await settle(page, 3);
+  assert.equal((await editorState()).value, '3;4', 'editor shows all weights of the cell');
+  await page.keyboard.press('Control+a');
+  await page.keyboard.type('5;6');
+  await page.keyboard.press('Enter');
+  await settle(page, 4);
+  saved = await savedGraph(page, g => {
+    const es = (g.edges || []).filter(e => e.from === 'n1' && e.to === 'n2').map(e => e.weight).sort();
+    return es.length === 2 && es[0] === '5' && es[1] === '6';
+  });
+  assert.deepEqual(saved.edges.filter(e => e.from === 'n1' && e.to === 'n2').map(e => e.weight).sort(), ['5', '6'], 'both parallel weights edited');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: context loss falls back to SVG and restores without data loss', async t => {
   const { page } = await open(t);
   const before = await page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));

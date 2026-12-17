@@ -616,10 +616,19 @@
     // the blur fallback needs to tell "text the user typed but the browser
     // will not report" from "stale text the graph has already moved past".
     $('#matrixHost').addEventListener('input', ev => {
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target as HTMLInputElement;
       if(t.matches && t.matches('input') && !t.readOnly) markMatrixFieldDirty(t);
     });
     $('#matrixHost').addEventListener('pointerdown', ev => {
+      // The canvas matrix renderer owns all pointer input while active. Its
+      // overlay editor is an <input> inside #matrixHost, so this DOM-table
+      // handler used to see it as "an open matrix editor" and blur + lock it
+      // on the very press that opened it (the canvas handler runs first in
+      // target phase) — and on every later press. Mouse edits in the canvas
+      // matrix went nowhere, so weights could not create edges and parallel
+      // weights could not be typed.
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target;
       // A press INSIDE the field that is already open for editing belongs to
       // the text editor, not to the select-then-edit state machine: the
@@ -631,7 +640,7 @@
       // so exactly one matrix field is ever open and the grid cannot keep a
       // stale unlocked input from an earlier edit session.
       const open = document.activeElement as HTMLInputElement | null;
-      const openIsEditor = !!open && !!open.matches && open.matches('#matrixHost input') && !open.readOnly;
+      const openIsEditor = !!open && !!open.matches && open.matches('#matrixHost input.matrix-input, #matrixHost input.matrix-label-input') && !open.readOnly;
       if(openIsEditor){
         // The open weight editor's own <td> counts as "inside" it (the input
         // covers the cell's padding box; only its 1px border is the <td>).
@@ -683,6 +692,7 @@
     // promotion the table reflow moved the cell away from the second press,
     // which left the gesture selecting random neighbours instead of editing.
     $('#matrixHost').addEventListener('dblclick', ev => {
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target as HTMLElement;
       if(t.matches && t.matches('[data-node-label]')){
         // Already editing this exact field? Leave it — and the browser's native
@@ -707,6 +717,7 @@
       beginCellEdit(cell, from, to);
     });
     $('#matrixHost').addEventListener('change', ev => {
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target;
       // The blurring gesture (if any) moves the selection right after this
       // event, before the deferred commit runs: snapshot it so the commit does
@@ -780,6 +791,7 @@
     // format) so we only need to add the title explaining the two-click
     // edit interaction.
     $('#matrixHost').addEventListener('focusin', ev => {
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target;
       const cell = (t as Element).closest?.('td.mc[data-c]') as HTMLElement | null;
       if(cell && !cell.title){
@@ -787,6 +799,7 @@
       }
     });
     $('#matrixHost').addEventListener('focusout', ev => {
+      if((ev.currentTarget as HTMLElement).dataset.canvasRenderer === '1') return;
       const t = ev.target;
       const selAtBlur = selectionStamp();
       // Demote when an <input> inside a matrix cell loses focus.

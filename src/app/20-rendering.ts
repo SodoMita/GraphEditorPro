@@ -2761,7 +2761,7 @@
   function matrixEditorOpen(): boolean {
     if(!matrixEditCell) return false;
     const a = document.activeElement as HTMLInputElement | null;
-    return !!a && !a.readOnly && !!a.matches && a.matches('#matrixHost input');
+    return !!a && !a.readOnly && !!a.matches && a.matches('#matrixHost input.matrix-input, #matrixHost input.matrix-label-input');
   }
   // Rewrite one matrix row (and its mirror cells) from live graph state.
   // Returns false when the DOM does not match expectations — the caller then
