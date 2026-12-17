@@ -562,8 +562,10 @@ test('WebGL runtime render error falls back to SVG and repaints all views', asyn
   glCanvas.__fakeGl.drawArrays = () => { throw new Error('test render failure'); };
   glCanvas.__fakeGl.drawElements = () => { throw new Error('test render failure'); };
 
-  // Trigger a rerender.
-  const trigger = document.getElementById('btnZoomReset') || document.getElementById('btnFit');
+  // Trigger a rerender that actually draws: a no-change render call now
+  // legitimately issues no GL commands (retained frame kept), so it cannot
+  // raise a GL error. Zooming is a real camera change and redraws.
+  const trigger = document.getElementById('btnZoomIn') || document.getElementById('btnZoomReset') || document.getElementById('btnFit');
   trigger.click();
   await settle(dom.window);
 

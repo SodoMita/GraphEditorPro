@@ -726,6 +726,17 @@
       const a = nodeById(e.from), b = nodeById(e.to);
       if(!a || !b) continue;
       if (typeof edgePath !== 'function') continue;
+      // Reject distant ordinary edges before tessellating. A self-loop needs
+      // its own bound: its fixed world-space bulge can exceed this estimate on
+      // tiny nodes. Parallel-edge lanes also add to the curve's reach.
+      if (a.id !== b.id) {
+        const ax = renderX(a.x), ay = renderY(a.y);
+        const bx = renderX(b.x), by = renderY(b.y);
+        const maxSize = Math.max(Number(a.width) || 50, Number(a.height) || 50, Number(b.width) || 50, Number(b.height) || 50);
+        const laneReach = typeof edgeSiblingOffset === 'function' ? Math.abs(edgeSiblingOffset(e)) * rs : 0;
+        const margin = rThreshold + Math.hypot(bx - ax, by - ay) + (2.5 * maxSize * rs) + laneReach;
+        if (pointToSegDist(prx, pry, ax, ay, bx, by) > margin) continue;
+      }
       const d = edgePath(a, b, e, null, true);
       if (!d) continue;
       let hit = false;
@@ -870,16 +881,29 @@
   // hit layer is one transparent <svg>, so hovering a node used to look exactly
   // like hovering empty canvas. The classes are toggled only when the hit
   // identity changes, so a plain hover costs one hit test per moved cell.
+  // Coalesced to one hit test per animation frame: pointermove can fire much
+  // faster than frames, and each hit test walks the graph geometry.
   let webglHoverKey = '';
+  let webglHoverPoint = null;
+  let webglHoverFrame = 0;
   function updateWebglHoverCursor(ev){
     if(typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
     if(drag || gizmoDrag || pan || pinch || edgeDraft || selectDraft) return;
-    const hit = graphWebglHitTest(pointFromEvent(ev));
-    const key = hit ? `${hit.type}:${hit.id}` : '';
-    if(key === webglHoverKey) return;
-    webglHoverKey = key;
-    toggleClass(canvasWrap, 'webgl-hover-node', !!hit && hit.type === 'node');
-    toggleClass(canvasWrap, 'webgl-hover-edge', !!hit && hit.type === 'edge');
+    webglHoverPoint = pointFromEvent(ev);
+    if(webglHoverFrame) return;
+    webglHoverFrame = requestAnimationFrame(() => {
+      webglHoverFrame = 0;
+      const p = webglHoverPoint;
+      if(!p) return;
+      // A gesture may have started since the move was queued.
+      if(drag || gizmoDrag || pan || pinch || edgeDraft || selectDraft) return;
+      const hit = graphWebglHitTest(p);
+      const key = hit ? `${hit.type}:${hit.id}` : '';
+      if(key === webglHoverKey) return;
+      webglHoverKey = key;
+      toggleClass(canvasWrap, 'webgl-hover-node', !!hit && hit.type === 'node');
+      toggleClass(canvasWrap, 'webgl-hover-edge', !!hit && hit.type === 'edge');
+    });
   }
   canvasWrap.addEventListener('pointermove', ev => {
     updatePointer(ev);

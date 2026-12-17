@@ -235,6 +235,61 @@ test('webgl: node hit-testing/selection agrees with the painted pixels', async t
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: small-node self-loop apex remains hit-testable outside the cheap-reject band', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [{ id: 'tiny', label: '', x: 0, y: 0, order: 0, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 }];
+  graph.edges = [{ id: 'loop', from: 'tiny', to: 'tiny', directed: false, direction: 'undirected', weight: '', label: '', color: '#ff00ff', strokeSize: 3 }];
+  graph.settings.graphDefaults = { ...(graph.settings.graphDefaults || {}), edgeWeightMode: 'none', labelsPolicy: 'on' };
+  const { page, consoleErrors } = await open(t, { graph });
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let apex = null;
+  for (let y = 0; y < shot.height; y++) {
+    for (let x = 0; x < shot.width; x++) {
+      const i = (y * shot.width + x) * shot.channels;
+      const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+      if (r > 150 && b > 150 && g < 100) { apex = { x, y }; break; }
+    }
+    if (apex) break;
+  }
+  assert.ok(apex, 'self-loop renders magenta pixels');
+  await page.mouse.click(box.x + apex.x, box.y + apex.y);
+  await settle(page, 4);
+  const a11y = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y, /Selected: 0 nodes, 1 edges/, `clicking the loop apex selects its edge: ${a11y}`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: distant parallel lanes on tiny nodes remain hit-testable', async t => {
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [
+    { id: 'left', label: '', x: -20, y: 0, order: 0, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 },
+    { id: 'right', label: '', x: 20, y: 0, order: 1, shape: 'circle', color: '#020617', width: 10, height: 10, strokeSize: 0 },
+  ];
+  graph.edges = Array.from({ length: 12 }, (_, i) => ({ id: `lane-${i}`, from: 'left', to: 'right', directed: false, direction: 'undirected', weight: '', label: '', color: '#ff00ff', strokeSize: 3 }));
+  graph.settings.graphDefaults = { ...(graph.settings.graphDefaults || {}), edgeWeightMode: 'none', labelsPolicy: 'on' };
+  const { page, consoleErrors } = await open(t, { graph });
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let outerLane = null;
+  for (let y = 0; y < shot.height; y++) {
+    for (let x = 0; x < shot.width; x++) {
+      const i = (y * shot.width + x) * shot.channels;
+      const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+      if (r > 150 && b > 150 && g < 100) { outerLane = { x, y }; break; }
+    }
+    if (outerLane) break;
+  }
+  assert.ok(outerLane, 'parallel lanes render magenta pixels');
+  await page.mouse.click(box.x + outerLane.x, box.y + outerLane.y);
+  await settle(page, 4);
+  const a11y = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y, /Selected: 0 nodes, 1 edges/, `clicking an outer lane selects an edge: ${a11y}`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
   const { page, consoleErrors } = await open(t);
   const box = await page.locator('#canvasWrap').boundingBox();
