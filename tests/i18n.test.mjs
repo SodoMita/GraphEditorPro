@@ -202,7 +202,7 @@ test('no Russian panel is left with untranslated English copy', async () => {
   await switchToRussian(document, window);
 
   const leftovers = [];
-  for (const selector of ['#panel-edit', '#panel-style', '#panel-algo', '#panel-data', '#panel-help', '#selectionPanel']) {
+  for (const selector of ['#panel-edit', '#panel-style', '#panel-algo', '#panel-data', '#panel-perf', '#panel-help', '#selectionPanel']) {
     const panel = document.querySelector(selector);
     assert.ok(panel, `${selector} exists`);
     for (const text of latinLeafTexts(panel)) {
@@ -210,7 +210,7 @@ test('no Russian panel is left with untranslated English copy', async () => {
     }
   }
   // Selects are filled at runtime too (shape select, weight correlation, ...).
-  for (const select of document.querySelectorAll('#panel-style select, #panel-edit select')) {
+  for (const select of document.querySelectorAll('#panel-style select, #panel-edit select, #panel-perf select')) {
     for (const option of select.options) {
       const label = option.textContent.trim();
       if (!label || !/[A-Za-z]{2,}/.test(label) || /[А-Яа-яЁё]/.test(label)) continue;

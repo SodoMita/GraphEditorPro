@@ -56,6 +56,7 @@ const I18N: I18nService = {
     'tab_style': { en: 'Style', ru: 'Стиль' },
     'tab_algo': { en: 'Algo', ru: 'Алгоритмы' },
     'tab_data': { en: 'Data', ru: 'Данные' },
+    'tab_perf': { en: 'Performance', ru: 'Производительность' },
     'tab_help': { en: 'Help', ru: 'Справка' },
 
     // --- Navigation ---
@@ -525,6 +526,10 @@ const I18N: I18nService = {
     'matrix_limit': { en: 'Matrix render limit', ru: 'Лимит отображения матрицы' },
     'edge_list_page_size': { en: 'Edge rows per page', ru: 'Строк рёбер на страницу' },
     'performance_limits_desc': { en: 'Raise these limits on faster computers. Large editable tables can temporarily block the browser.', ru: 'Увеличьте лимиты на быстрых компьютерах. Большие редактируемые таблицы могут временно заблокировать браузер.' },
+
+    // --- Performance tab ---
+    'text_rendering': { en: 'Text rendering', ru: 'Отрисовка текста' },
+    'perf_limits': { en: 'Performance limits', ru: 'Лимиты производительности' },
 
     // --- Help tab ---
     'quick_help': { en: 'Quick help', ru: 'Краткая справка' },

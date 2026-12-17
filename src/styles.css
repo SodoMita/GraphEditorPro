@@ -296,7 +296,7 @@
       content:""; width:44px; height:4px; border-radius:999px; background:#41536f; display:block;
     }
     .sheet-nav-row{display:flex;align-items:center;gap:4px;flex:0 0 auto;padding:2px 8px 6px;border-bottom:1px solid rgba(51,65,85,.4)}
-    .tabs{flex:1 1 auto; min-width:0; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px}
+    .tabs{flex:1 1 auto; min-width:0; display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:4px}
     .sheet-close{flex:0 0 40px;width:40px;min-height:40px;color:var(--muted)}
     .tab-panels{
       flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain;
