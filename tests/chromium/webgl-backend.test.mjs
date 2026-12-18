@@ -1327,7 +1327,7 @@ test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replaci
 // raster parity, and endpoint type re-anchoring + unlabeled-node repaints.
 // ---------------------------------------------------------------------------
 
-test.skip('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
+test('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
   const patch = () => {
     window.__deletedTex = new Set();
     window.__badBinds = 0;
@@ -1396,7 +1396,7 @@ test.skip('webgl: >800-label off/on churn rebinds from the atlas without deleted
   assert.deepEqual(consoleErrors, []);
 });
 
-test.skip('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
+test('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
   const graph = structuredClone(GRAPH);
   // The weight-colour ramp's low end defaults to #22d3ee — the halo probe
   // colour — so weight-tinted edges would masquerade as halo pixels. Steer
