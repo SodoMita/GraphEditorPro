@@ -954,9 +954,10 @@
       if(dst.label === undefined){ dst.label = ''; kc++; bytes += 16; }
       if(dst.type === undefined){ dst.type = ''; kc++; bytes += 14; }
       if(dst.direction === undefined){
+        const hadDirected = dst.directed !== undefined;
         const dir = normalizeDirection(dst.directed);
         dst.direction = dir; dst.directed = dir !== 'undirected';
-        kc += 2; bytes += 44;
+        kc += hadDirected ? 1 : 2; bytes += hadDirected ? 24 : 44;
       }
     }
     // Negative key count flags presence of an extra/non-standard key so equality

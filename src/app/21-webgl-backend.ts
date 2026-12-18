@@ -42,7 +42,7 @@
 
   function graphCanvasDpr(): number {
     const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    return clamp(Number.isFinite(dpr) ? dpr : 1, 1, 2);
+    return clamp(Number.isFinite(dpr) ? dpr : 1, 1, 4);
   }
 
   // --- Shared camera mapping (matches SVG camera + reference viewBox) ---
@@ -970,6 +970,7 @@
           this.map.delete(old[i].key);
           this.standaloneCount--;
         }
+        if (drop > 0) this.generation++;
       }
       return entry;
     }
@@ -1014,8 +1015,8 @@
       if (!tex) { this.disabled = true; return null; }
       const gl = this.gl;
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       // Premultiplied upload to match the premultiplied shader/blend path
@@ -1034,10 +1035,11 @@
       if (W > this.pageSize || H > this.pageSize) return null;
       for (let i = 0; i < this.pages.length; i++) {
         const p = this.pages[i];
-        if (p.x + W > this.pageSize) { p.x = 0; p.y += p.rowH; p.rowH = 0; }
-        if (p.y + H > this.pageSize) continue;
-        const x = p.x + pad, y = p.y + pad;
-        p.x += W; p.rowH = Math.max(p.rowH, H);
+        let nx = p.x, ny = p.y, nrowH = p.rowH;
+        if (nx + W > this.pageSize) { nx = 0; ny += nrowH; nrowH = 0; }
+        if (ny + H > this.pageSize) continue;
+        const x = nx + pad, y = ny + pad;
+        p.x = nx + W; p.y = ny; p.rowH = Math.max(nrowH, H);
         return { pageIndex: i, x, y, W, H };
       }
       // Add a new page if we haven't exceeded the cap.
@@ -1071,7 +1073,7 @@
         const x1 = Math.min(this.pageSize, Math.ceil(p.dirtyX1));
         const y1 = Math.min(this.pageSize, Math.ceil(p.dirtyY1));
         const dw = x1 - x0, dh = y1 - y0;
-        if (dw > 0 && dh > 0 && (dw < this.pageSize || dh < this.pageSize)) {
+        if (typeof gl.texSubImage2D === 'function' && dw > 0 && dh > 0 && (dw < this.pageSize || dh < this.pageSize)) {
           // Upload just the dirty rectangle: crop through a scratch canvas and
           // texSubImage it. A full-page texImage2D re-uploads 4MB per page.
           const tmp = this.tmpCanvas || (this.tmpCanvas = document.createElement('canvas'));
@@ -1154,15 +1156,25 @@
     }
   }
 
+  const SHAPE_ATLAS_VECTOR_PS = 999;
+  function quantizeShapePs(pixelScale: number): number {
+    if (pixelScale <= 0.5) return 0.5;
+    // Round up so atlas bitmaps never drop below native device resolution.
+    if (pixelScale <= 4) return Math.ceil(pixelScale * 4) / 4;
+    if (pixelScale <= 8) return Math.ceil(pixelScale * 2) / 2;
+    return SHAPE_ATLAS_VECTOR_PS;
+  }
+
   function getShapeAtlasEntry(shape: string, w: number, h: number, fillCss: string, strokeCss: string, strokeW: number, strokeStyle: string, selected: boolean, pixelScale: number): ShapeAtlasEntry | null {
+    const ps = quantizeShapePs(pixelScale);
+    if (ps > 8) return null;
     const atlas = getShapeAtlas();
     if (!atlas || atlas.disabled) return null;
     // Quantize to reduce atlas explosion (nodes often share sizes/styles).
     const qw = Math.max(4, Math.round(w * 2) / 2);
     const qh = Math.max(4, Math.round(h * 2) / 2);
     const qsw = Math.round(strokeW * 10) / 10;
-    // Rasterize at screen resolution (quantized) so shapes stay crisp when zoomed.
-    const ps = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
+    // Rasterize at or above screen resolution (quantized) so shapes stay crisp when zoomed.
     const key = `s:${shape}|${qw}x${qh}|f:${fillCss}|st:${strokeCss}|sw:${qsw}|ss:${strokeStyle||'solid'}|sel:${selected?1:0}|ps:${ps}`;
     const existing = atlas.map.get(key);
     if (existing) { existing.lastUse = ++atlas.tick; return existing; }
@@ -1173,8 +1185,10 @@
     const worldH = qh + padW * 2;
     let bw = Math.max(4, Math.ceil(worldW * ps));
     let bh = Math.max(4, Math.ceil(worldH * ps));
-    // Cap bitmap size to keep atlas stable.
+    // Fall back to GPU vector geometry instead of downscaling oversized bitmaps.
     const MAX_TEX = 512;
+    const hasVectorFallback = shape !== 'roundrect' && shape !== 'rounded';
+    if (hasVectorFallback && (bw > MAX_TEX || bh > MAX_TEX)) return null;
     const cap = Math.min(1, MAX_TEX / Math.max(bw, bh));
     const rs = ps * cap;
     bw = Math.max(4, Math.ceil(worldW * rs));
@@ -1459,8 +1473,8 @@
     if (!canvas) return false;
     const { width, height } = graphViewportSize();
     const dpr = graphCanvasDpr();
-    const w = Math.max(1, Math.floor(width * dpr));
-    const h = Math.max(1, Math.floor(height * dpr));
+    const w = Math.max(1, Math.round(width * dpr));
+    const h = Math.max(1, Math.round(height * dpr));
     let changed = false;
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w; canvas.height = h;
@@ -1545,6 +1559,8 @@
 
   function drawNodeShape(builder: GlMeshBuilder, _m: GraphCameraMapping, shape: string, cx: number, cy: number, w: number, h: number, fill: [number,number,number,number], stroke: [number,number,number,number] | null, strokeW: number, strokeStyle: string, selected: boolean) {
     const hw = w/2, hh = h/2;
+    const screenR = Math.max(hw, hh) * (_m.scale * (_m.dpr || 1)) / Math.max(1e-9, glRs());
+    const ellipseSegs = Math.max(48, Math.min(128, Math.ceil(Math.PI * Math.sqrt(Math.max(1, screenR)))));
     const pushFillStroke = (drawFill: () => void, drawStroke: () => void) => {
       if (selected) {
         // selection ring behind shape
@@ -1553,7 +1569,7 @@
         // draw ring scaled
         const drawRing = () => {
           if (shape === 'circle' || shape === 'ellipse') {
-            builder.pushEllipse(cx,cy,hw*rs,hh*rs, ringColor, 32);
+            builder.pushEllipse(cx,cy,hw*rs,hh*rs, ringColor, ellipseSegs);
           } else if (shape === 'square' || shape === 'rect') {
             builder.pushRect(cx,cy,w*rs,h*rs, ringColor);
           } else {
@@ -1571,7 +1587,15 @@
     if (shape === 'square' || shape === 'rect') {
       pushFillStroke(
         () => builder.pushRect(cx,cy,w,h,fill),
-        () => { if (stroke) builder.pushRectStroke(cx,cy,w,h,strokeW,stroke); }
+        () => {
+          if (!stroke) return;
+          if (strokeStyle && strokeStyle !== 'solid') {
+            const pts = [{x:cx-hw,y:cy-hh},{x:cx+hw,y:cy-hh},{x:cx+hw,y:cy+hh},{x:cx-hw,y:cy+hh},{x:cx-hw,y:cy-hh}];
+            builder.pushDashedPolyline(pts, strokeW, stroke, (edgeDashPatternFor(strokeStyle, strokeW) || [4,2]).map(v=>Math.max(0.5,v*strokeW)));
+          } else {
+            builder.pushRectStroke(cx,cy,w,h,strokeW,stroke);
+          }
+        }
       );
     } else if (shape === 'diamond' || shape === 'triangleUp' || shape === 'triangleDown' || shape === 'hexagon') {
       const pts = nodeShapePoints(shape, cx, cy, w, h);
@@ -1582,12 +1606,12 @@
     } else {
       // circle/ellipse
       pushFillStroke(
-        () => builder.pushEllipse(cx,cy,hw,hh,fill,32),
+        () => builder.pushEllipse(cx,cy,hw,hh,fill,ellipseSegs),
         () => { if (stroke) { if (strokeStyle && strokeStyle !== 'solid') { // approximate dashed ellipse by polyline
             const pts: Array<{x:number;y:number}> = [];
-            for (let i=0;i<=48;i++){ const a=i/48*Math.PI*2; pts.push({x:cx+Math.cos(a)*hw,y:cy+Math.sin(a)*hh}); }
+            for (let i=0;i<=ellipseSegs;i++){ const a=i/ellipseSegs*Math.PI*2; pts.push({x:cx+Math.cos(a)*hw,y:cy+Math.sin(a)*hh}); }
             builder.pushDashedPolyline(pts, strokeW, stroke, (edgeDashPatternFor(strokeStyle, strokeW) || [4,2]).map(v=>Math.max(0.5,v*strokeW)));
-          } else builder.pushEllipseStroke(cx,cy,hw,hh,strokeW,stroke,48); } }
+          } else builder.pushEllipseStroke(cx,cy,hw,hh,strokeW,stroke,ellipseSegs); } }
       );
     }
   }
@@ -2160,9 +2184,18 @@
     const g: any = graphGl as any;
     try {
     const margin = graphGlSceneFboMargin();
-    const fboW = Math.ceil(m.vpW * m.dpr * margin);
-    const fboH = Math.ceil(m.vpH * m.dpr * margin);
+    const vpPxW = Math.max(1, Math.round(m.vpW * m.dpr));
+    const vpPxH = Math.max(1, Math.round(m.vpH * m.dpr));
+    const maxTex = Math.min(8192, (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096);
+    if (vpPxW > maxTex || vpPxH > maxTex) { g.sceneValid = false; return false; }
+    // Keep FBO padding symmetric in device pixels so (fboW - vpPxW) is even and
+    // pure-pan LINEAR blits land on exact texel centers (no 0.5-texel blur).
+    const padPxW = Math.min((maxTex - vpPxW) >> 1, Math.ceil(vpPxW * (margin - 1) * 0.5));
+    const padPxH = Math.min((maxTex - vpPxH) >> 1, Math.ceil(vpPxH * (margin - 1) * 0.5));
+    const fboW = vpPxW + padPxW * 2;
+    const fboH = vpPxH + padPxH * 2;
     if (!graphGlEnsureSceneFbo(gl, fboW, fboH)) return false;
+    if (g.sceneFboW < vpPxW || g.sceneFboH < vpPxH) { g.sceneValid = false; return false; }
     const fboM = graphGlMakeFboMapping(m, g.sceneFboW, g.sceneFboH);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, g.sceneFbo);
@@ -2195,7 +2228,7 @@
     }
     if (pointMode) {
       if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
-        const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (graphGl.lastDpr || 1))));
+        const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (fboM.dpr || graphGl.lastDpr || 1))));
         currentSegKey = 'nodes-points';
         glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null, 0, gl.POINTS, psize);
       }
@@ -2269,7 +2302,7 @@
     const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
     const minU = Math.min(u0, u1), maxU = Math.max(u0, u1);
     const minV = Math.min(vTop, vBot), maxV = Math.max(vTop, vBot);
-    const eps = 0.001;
+    const eps = 1e-5;
     return !(minU < -eps || maxU > 1 + eps || minV < -eps || maxV > 1 + eps);
   }
 
@@ -2355,7 +2388,7 @@
     if (pointMode) {
       // nodes as GL_POINTS (no textured quads / no thick node meshes)
       if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
-        const psize = Math.max(1, Math.min(64, Math.round(m.scale * 50 * (graphGl.lastDpr || 1)))); // ~node diameter in device px
+        const psize = Math.max(1, Math.min(64, Math.round(m.scale * 50 * (m.dpr || graphGl.lastDpr || 1)))); // ~node diameter in device px
         currentSegKey = 'nodes-points';
         glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null, 0, gl.POINTS, psize);
       }
@@ -3170,9 +3203,17 @@
       const prevPointMode = gAny.lastPointMode;
       const nodePointMode = (m.scale * 25) < 3;
       gAny.lastPointMode = nodePointMode;
-      // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
-      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
-      const textNeedsReraster = !nodePointMode && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
+      // Re-rasterize text and atlas shapes when zooming IN or raising DPR past a
+      // bucket (zooming out keeps the higher-res downscale without rebuilding).
+      const pixelScale = m.scale * (m.dpr || graphGl.lastDpr || 1);
+      const psBucket = quantizeShapePs(pixelScale);
+      const textZoomBucket = Math.ceil(Math.log2(Math.max(0.01, pixelScale)) * 4);
+      const textNeedsReraster = showLabels && !nodePointMode && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
+      const atlasObj = nodePointMode ? null : getShapeAtlas();
+      const shapeNeedsReraster = !nodePointMode && state.nodes.length > 0
+        && Boolean(atlasObj && !atlasObj.disabled)
+        && psBucket > (Number(gAny.lastNodePsBucket) || 0);
+      const anyNeedsReraster = textNeedsReraster || shapeNeedsReraster;
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
@@ -3266,7 +3307,7 @@
           wasCleanAppend = cleanAppend;
           const settingsMatch = fpNodeSettingsKey === prevNodeSettingsKey && fpEdgeSettingsKey === prevEdgeSettingsKey;
           const canDeferToInc = !nodePointMode && prevPointMode === false && !!gAny.incValid
-            && !rangeActive && !gAny.incRangeActive && !bulkChanged && !textNeedsReraster && settingsMatch;
+            && !rangeActive && !gAny.incRangeActive && !bulkChanged && !anyNeedsReraster && settingsMatch;
           if (cleanAppend) {
             prevNodePrefixSame = (fpNodeSettingsKey === prevNodeSettingsKey);
             if (prevFpHashValid) {
@@ -3322,7 +3363,7 @@
       const dataSame = sceneKey === graphGl.lastSceneKey;
       const cameraSame = cameraKey === graphGl.lastCameraKey;
 
-      const repaintOnly = dataSame && !draftChanged && !selChanged && !textNeedsReraster && cameraSame;
+      const repaintOnly = dataSame && !draftChanged && !selChanged && !anyNeedsReraster && cameraSame;
       if (repaintOnly && !gAny.screenDirty) {
         // Nothing changed and the canvas already shows this exact frame: issue
         // no GL commands. The drawing buffer is not preserved, so any draw
@@ -3339,7 +3380,7 @@
         graphGlDrawRetained(m);
         return;
       }
-      if (dataSame && draftChanged && !selChanged && !textNeedsReraster) {
+      if (dataSame && draftChanged && !selChanged && !anyNeedsReraster) {
         // Draft-only change: rebuild just the overlay segment and redraw the
         // retained scene. Camera may also have moved (drag out a rubber band
         // while panning): retained buffers are camera-independent, so the
@@ -3354,7 +3395,7 @@
         graphGlDrawRetained(m);
         return;
       }
-      if (dataSame && !draftChanged && !selChanged && !textNeedsReraster && !cameraSame) {
+      if (dataSame && !draftChanged && !selChanged && !anyNeedsReraster && !cameraSame) {
         // Camera moved (pan/zoom) but scene data unchanged.
         // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
         const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
@@ -3391,7 +3432,7 @@
         if (purePan) {
           // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
           // Vertex buffers unchanged.
-          if (graphGlRenderSceneToFbo(m)) {
+          if (graphGlRenderSceneToFbo(m) && graphGlCanBlitSceneFbo(m)) {
             if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
             graphGlBlitSceneFbo(m);
             return;
@@ -3424,14 +3465,11 @@
       const prevSelEdges: Set<string> | null = gAny.lastSelEdgeIds || null;
       const prevTextCacheGen = (typeof gAny.lastTextCacheGen === 'number') ? gAny.lastTextCacheGen : -1;
       const prevN = prevFpNodeCount;
-      const pixelScale = m.scale * (graphGl.lastDpr || 1);
-      const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
 
-      const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
-      const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selEdgeChanged && !selNodeChanged && !bulkChanged;
-      const selOnlyCombined = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && selEdgeChanged && !bulkChanged && !bulk;
+      const selOnlyNode = dataSame && cameraSame && !anyNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
+      const selOnlyEdge = dataSame && cameraSame && !anyNeedsReraster && !nodePointMode && !draftChanged && selEdgeChanged && !selNodeChanged && !bulkChanged;
+      const selOnlyCombined = dataSame && cameraSame && !anyNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && selEdgeChanged && !bulkChanged && !bulk;
       const selOnly = selOnlyNode || selOnlyEdge || selOnlyCombined;
-      const atlasObj = getShapeAtlas();
       const atlasGen = atlasObj ? atlasObj.generation : -1;
       const canAppendLod = nodePointMode && fpComputed && prevNodePrefixSame && prevN > 0
         && !rangeActive && !bulkChanged && !posOnlyChange && prevPointMode === true
@@ -3460,7 +3498,8 @@
       graphGl.lastSceneKey = sceneKey;
       graphGl.lastCameraKey = cameraKey;
       graphGl.lastZoomKey = zoomKey;
-      if (!nodePointMode) gAny.lastTextZoomBucket = textZoomBucket;
+      const prevTextZoomBucket = gAny.lastTextZoomBucket;
+      if (showLabels && !nodePointMode) gAny.lastTextZoomBucket = textZoomBucket;
       gAny.lastSelNodeKey = selNodeKey;
       gAny.lastSelEdgeKey = selEdgeKey;
       gAny.lastSelNodeIds = new Set(selectedNodes);
@@ -4401,12 +4440,60 @@
         graphGl.lastSceneKey = sceneKey;
         gAny.lastSceneKeyFull = sceneKey;
       }
+      const canRerasterOnly = dataSame && !selChanged && !draftChanged && !prevPointMode && !bulkChanged
+        && prevIncValid && !rangeActive && !prevIncRangeActive && atlasGen === prevAtlasGen
+        && gAny.incEdgeMap instanceof Map;
       // Also handles zoom-in text-only reraster frames by reusing retained edges & nodes.
-      const textRerasterOnly = dataSame && !selChanged && !draftChanged && !prevPointMode && !bulkChanged
-        && prevIncValid && !rangeActive && !prevIncRangeActive && psBucket === prevNodePsBucket
-        && atlasGen === prevAtlasGen && !plateMode && gAny.incEdgeMap instanceof Map;
-      if (textRerasterOnly) {
+      if (canRerasterOnly && psBucket === prevNodePsBucket && !plateMode) {
         rebuildAllTextIntoPool(gAny.incEdgeMap, false);
+        finishRetainedFrame();
+        return;
+      }
+      // Handles zoom-in / DPR-increase shape reraster without rebuilding retained edges.
+      if (canRerasterOnly && psBucket !== prevNodePsBucket
+        && (graphGl.nodeQuadSeg as any)._atlas === atlasObj
+        && graphGl.nodeQuadSeg.data && graphGl.lastQuadVisibleBySlot && Array.isArray(graphGl.lastQuadTexBySlot)
+        && Array.isArray(gAny.incNodeArr) && gAny.incNodeArr.length === nodeCount
+        && gAny.solidRectRingOff instanceof Map) {
+        const qd = graphGl.nodeQuadSeg.data;
+        const qv = graphGl.lastQuadVisibleBySlot;
+        const qt = graphGl.lastQuadTexBySlot;
+        const ringOffMap: Map<string, number> = gAny.solidRectRingOff;
+        ringOffMap.clear();
+        solidPool.beginBulk(graphGl.nodeSolidSeg);
+        const beganShapeTextFull = Boolean(showLabels && textNeedsReraster && graphGl.textCache);
+        if (beganShapeTextFull) graphGl.textCache!.beginFullFrame();
+        const incArr: GlIncNodeRec[] = gAny.incNodeArr;
+        for (let i = 0; i < incArr.length; i++) {
+          const rec = incArr[i];
+          const n = getNode(rec.id);
+          if (!n) continue;
+          const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+          const usedAtlas = emitNodeQuad(rec.slot, n, v, qd, qt, qv);
+          emitNodeSolid(rec.id, n, v, usedAtlas, ringOffMap);
+        }
+        solidPool.endBulk();
+        solidPool.flush(graphGl.nodeSolidSeg, gl);
+        const slotCount = graphGl.lastQuadSlotCount;
+        if (slotCount > 0) {
+          const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          if (graphGl.nodeQuadSeg.gpuBytes < qd.byteLength) {
+            gl.bufferData(gl.ARRAY_BUFFER, qd, gl.DYNAMIC_DRAW);
+            graphGl.nodeQuadSeg.gpuBytes = qd.byteLength;
+          } else {
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, qd.subarray(0, slotCount * quadFloatsPerNode));
+          }
+        }
+        gAny.lastNodePsBucket = psBucket;
+        if (showLabels) {
+          if (textNeedsReraster || (graphGl.textCache?.generation ?? 0) !== prevTextCacheGen) {
+            rebuildAllTextIntoPool(gAny.incEdgeMap, false, beganShapeTextFull);
+          } else {
+            gAny.lastTextZoomBucket = prevTextZoomBucket;
+            if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+          }
+        }
         finishRetainedFrame();
         return;
       }
@@ -4687,6 +4774,8 @@
         if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
         if (typeof invalidateViewportRect === 'function') invalidateViewportRect();
         try { syncGraphGlCanvasSize(); graphGlRender(); } catch (err) { console.warn('graph GL resize render failed', err); handleGraphGlRuntimeError(err); }
+        if (matrixCanvas.layout && isDataPaneVisible('v-matrix')) scheduleMatrixCanvasRedraw();
+        if (edgeListCanvas.layout && isDataPaneVisible('v-edges')) scheduleEdgeListCanvasRedraw();
       });
     };
     window.addEventListener('resize', handler);
@@ -4963,8 +5052,8 @@
     // Viewport-sized canvas (sticky) — avoids huge canvases that are slow/blank.
     const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || Math.min(totalW, 1200))));
     const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || Math.min(totalH, 600))));
-    const pxW = Math.max(1, Math.floor(viewW * dpr));
-    const pxH = Math.max(1, Math.floor(viewH * dpr));
+    const pxW = Math.max(1, Math.round(viewW * dpr));
+    const pxH = Math.max(1, Math.round(viewH * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }
     canvas.style.width = viewW + 'px';
     canvas.style.height = viewH + 'px';
@@ -5782,8 +5871,8 @@
     const dpr = graphCanvasDpr();
     const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || Math.min(totalW, 1200))));
     const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || Math.min(totalH, 600))));
-    const pxW = Math.max(1, Math.floor(viewW * dpr));
-    const pxH = Math.max(1, Math.floor(viewH * dpr));
+    const pxW = Math.max(1, Math.round(viewW * dpr));
+    const pxH = Math.max(1, Math.round(viewH * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }
     canvas.style.width = viewW + 'px';
     canvas.style.height = viewH + 'px';
