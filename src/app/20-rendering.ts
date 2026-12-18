@@ -985,9 +985,9 @@
     // Reuse the ResizeObserver-validated svg box so unrelated DOM writes (e.g.
     // rebuilding the selection panel) do not force synchronous layout in rAF.
     // In jsdom ResizeObserver is absent, so viewportObserverActive stays false.
-    const canObserve = !fresh && typeof viewportObserverActive !== 'undefined' && viewportObserverActive;
+    const observe = typeof viewportObserverActive !== 'undefined' && viewportObserverActive;
     let sig = '';
-    if(canObserve){
+    if(observe && !fresh){
       sig = viewportLayoutSig();
       if(observedViewportRect && observedViewportSig === sig) return observedViewportRect;
     }
@@ -998,12 +998,20 @@
     // fallback for jsdom, which lays nothing out.
     const sr = svg.getBoundingClientRect();
     if(sr.width && sr.height){
-      if(canObserve){
-        observedViewportRect = { x: sr.x, y: sr.y, left: sr.left, top: sr.top, width: sr.width, height: sr.height, right: sr.right, bottom: sr.bottom };
-        observedViewportSig = sig;
+      if(observe){
+        // Write back even when fresh=true so callers later in the same tick (or
+        // after a position-only shift that never triggers ResizeObserver) do
+        // not keep reading the pre-shift observedViewportRect.
+        const snap = { x: sr.x, y: sr.y, left: sr.left, top: sr.top, width: sr.width, height: sr.height, right: sr.right, bottom: sr.bottom };
+        observedViewportRect = snap;
+        observedViewportSig = sig || viewportLayoutSig();
+        if(fresh && passViewportRect) passViewportRect = snap;
+      } else if(fresh && passViewportRect){
+        passViewportRect = sr;
       }
       return sr;
     }
+    if(fresh) invalidateViewportRect();
     if(gridLayer){
       const gr = gridLayer.getBoundingClientRect();
       if(gr.width && gr.height) return gr;

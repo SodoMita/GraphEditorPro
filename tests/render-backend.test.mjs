@@ -1479,3 +1479,59 @@ test('WebGL combined replacing clicks (edge <-> node) and addNode with selected 
   dom.window.close();
 });
 
+test('canvasViewportRect(null, true) refreshes observed cache on pointerdown and wheel start when ResizeObserver does not fire', async () => {
+  const graph = {
+    version: 2,
+    title: 'fresh-viewport-cache',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [
+      { id: 'n1', label: 'A', x: -200, y: 0, order: 0, shape: 'circle', color: '#f97316', width: 64, height: 64 },
+      { id: 'n2', label: 'B', x: 200, y: 0, order: 1, shape: 'circle', color: '#22c55e', width: 64, height: 64 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', color: '#ef4444' }],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  let curRect = { x: 0, y: 0, left: 0, top: 0, width: 1000, height: 660, right: 1000, bottom: 660 };
+  const makeRect = () => ({ ...curRect, toJSON() { return { ...curRect }; } });
+  let roInstalled = false;
+  const { dom } = createEditorDom(graph, {}, (window) => {
+    installWebGLMock(window);
+    // Silent ResizeObserver enables viewportObserverActive without emitting notifications.
+    window.ResizeObserver = class {
+      observe() { roInstalled = true; }
+      unobserve() {}
+      disconnect() {}
+    };
+  });
+  const { document } = dom.window;
+  const svg = document.getElementById('graphCanvas');
+  const wrap = document.getElementById('canvasWrap');
+  const glCanvas = document.getElementById('graphGlCanvas');
+  svg.getBoundingClientRect = makeRect;
+  wrap.getBoundingClientRect = makeRect;
+  await settle(dom.window, 2);
+  assert.equal(roInstalled, true, 'ResizeObserver should be attached during boot');
+  assert.equal(glCanvas.width, 1000);
+  assert.equal(glCanvas.height, 660);
+
+  // Shift/resize svg without changing class/style, firing window.resize, or triggering ResizeObserver.
+  curRect = { x: 0, y: 200, left: 0, top: 200, width: 800, height: 400, right: 800, bottom: 600 };
+  // Click e1's new midpoint (400, 400). registerPointer calls canvasViewportRect(null, true).
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: 400, clientY: 400, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: 400, clientY: 400, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window, 2);
+  assert.match(document.getElementById('graphA11yLayer')?.textContent || '', /Selected: 0 nodes, 1 edges/, 'hit-test uses fresh shifted rect');
+  assert.equal(glCanvas.width, 800, 'fresh pointerdown updated observedViewportRect for subsequent graphGlRender');
+  assert.equal(glCanvas.height, 400, 'fresh pointerdown updated observedViewportRect height');
+
+  // Shift again without RO and start a wheel zoom centered on the new box (300, 250) -> world (0, 0).
+  curRect = { x: 0, y: 100, left: 0, top: 100, width: 600, height: 300, right: 600, bottom: 400 };
+  wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 300, clientY: 250, deltaY: -120 }));
+  await settle(dom.window, 2);
+  assert.equal(glCanvas.width, 600, 'zoomAt burst start refreshed observedViewportRect width');
+  assert.equal(glCanvas.height, 300, 'zoomAt burst start refreshed observedViewportRect height');
+
+  dom.window.close();
+});
+

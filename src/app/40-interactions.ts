@@ -692,7 +692,7 @@
     // per-edge loops (nodeHitGeometry() otherwise re-measures getBoundingClientRect
     // and nodeVisualC() allocates a fresh visual object on every element when
     // passVisuals is inactive).
-    const rect = canvasViewportRect();
+    const rect = canvasViewportRect(pointerRect);
     const cam = currentCamera();
     const hasRect = !!(rect.width && rect.height);
     const ppu = hasRect ? Math.min(rect.width / cam.w, rect.height / cam.h) : 1;
@@ -1270,7 +1270,7 @@
       gestureActive = false;
     }
     const cur = currentCamera();
-    const r = zoomPreview ? zoomPreview.rect : canvasViewportRect();
+    const r = zoomPreview ? zoomPreview.rect : canvasViewportRect(null, true);
     const anchor = clientToWorld(clientX, clientY, cur, r);
     const nw = clamp(cur.w * factor, 120, maxCameraWidth()), nh = clamp(cur.h * factor, 90, maxCameraHeight());
     // Preserve the exact world point under the cursor, including the centered
@@ -1323,7 +1323,7 @@
     cancelZoomPreview();
     if(pan){ state.viewBox = {...pan.previewViewBox}; pan = null; $('#canvasWrap').classList.remove('panning'); gestureActive = false; }
     if(pinch){ state.viewBox = {...pinch.previewViewBox}; pinch = null; $('#canvasWrap').classList.remove('panning'); gestureActive = false; }
-    const rect = canvasViewportRect();
+    const rect = canvasViewportRect(null, true);
     updateCameraViewportAspect(rect);
     const aspect = (rect.width > 0 && rect.height > 0) ? rect.width / rect.height : 1000 / 660;
     const w = 1000, h = w / aspect;
@@ -1354,7 +1354,7 @@
     // state.viewBox keeps the exact world viewport.
     const rawW = maxX - minX, rawH = maxY - minY;
     let w = Math.max(260, rawW + 240), h = Math.max(220, rawH + 240);
-    const rect = canvasViewportRect();
+    const rect = canvasViewportRect(null, true);
     updateCameraViewportAspect(rect);
     const pitch = (rect.width && rect.height) ? Math.min(rect.width / w, rect.height / h) : 0;
     const pad = pitch > 0 ? Math.max(120, 16 / pitch) : 120;

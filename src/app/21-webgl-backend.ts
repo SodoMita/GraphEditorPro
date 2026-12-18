@@ -3429,7 +3429,8 @@
 
       const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
       const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selEdgeChanged && !selNodeChanged && !bulkChanged;
-      const selOnly = selOnlyNode || selOnlyEdge;
+      const selOnlyCombined = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && selEdgeChanged && !bulkChanged && !bulk;
+      const selOnly = selOnlyNode || selOnlyEdge || selOnlyCombined;
       const atlasObj = getShapeAtlas();
       const atlasGen = atlasObj ? atlasObj.generation : -1;
       const canAppendLod = nodePointMode && fpComputed && prevNodePrefixSame && prevN > 0
@@ -3885,8 +3886,6 @@
 
         // B1: node-selection-only, or combined non-bulk node+edge replacing click
         // (O(|nodeDelta| + |selectedEdges|)).
-        const selOnlyCombined = dataSame && cameraSame && !textNeedsReraster && !nodePointMode
-          && !draftChanged && selNodeChanged && selEdgeChanged && !bulkChanged && !bulk;
         if ((selOnlyNode || selOnlyCombined) && (bulk || selAffectedNodes !== null)) {
           if (!bulk && selAffectedNodes && selAffectedNodes.size > 0) {
             const dirtyQuadSlots: number[] = [];
@@ -4686,6 +4685,7 @@
       raf = requestAnimationFrame(() => {
         raf = 0;
         if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
+        if (typeof invalidateViewportRect === 'function') invalidateViewportRect();
         try { syncGraphGlCanvasSize(); graphGlRender(); } catch (err) { console.warn('graph GL resize render failed', err); handleGraphGlRuntimeError(err); }
       });
     };
