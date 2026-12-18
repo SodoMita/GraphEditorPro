@@ -92,7 +92,7 @@
     if(selectDraft) finishSelectionDraft(true);
     pendingEdgeFrom = null; pendingNodeTap = null; singleSweep = null;
     const c = centerClient(a,b);
-    pinch = { startDistance:distClient(a,b), startViewBox:{...state.viewBox}, startWorld:null, rect:canvasViewportRect(), previewViewBox:{...state.viewBox}, frame:false };
+    pinch = { startDistance:distClient(a,b), startViewBox:{...state.viewBox}, startWorld:null, rect:canvasViewportRect(null, true), previewViewBox:{...state.viewBox}, frame:false };
     pinch.startWorld = clientToWorld(c.clientX, c.clientY, state.viewBox, pinch.rect);
     $('#canvasWrap').classList.add('panning');
     $('#canvasWrap').classList.add('fast-interaction');
@@ -684,6 +684,8 @@
     return Math.hypot(px-(ax+t*dx), py-(ay+t*dy));
   }
 
+  const _hitDefBox: { width: any; height: any; shape: any } = { width: undefined, height: undefined, shape: undefined };
+  const _hitBox: { width: any; height: any; shape: any } = { width: undefined, height: undefined, shape: undefined };
   function graphWebglHitTest(p, nodeOnly = false): { type: 'node' | 'edge'; id: string } | null {
     if(!p) return null;
     // Hoist viewport/camera/default-style lookups out of the per-node and
@@ -706,28 +708,32 @@
     const coordLim = typeof renderCoordLimit === 'function' ? renderCoordLimit() : 1e7;
     const dotRadius = Math.min(coordLim / 2, 7 / pScale);
     const dotRadiusSq = dotRadius * dotRadius;
-    const nodeDefs = (state.settings && state.settings.nodeDefaults) || ({} as any);
     const nodeTypeStyles = state.settings && state.settings.nodeTypeStyles;
-    const defType = nodeDefs.type || '';
-    const defTs = (defType && typeof getTypeStyle === 'function') ? (getTypeStyle(nodeTypeStyles, defType) || null) : null;
-    const defW = (defTs && defTs.width != null) ? Number(defTs.width) : (nodeDefs.width != null ? Number(nodeDefs.width) : 100);
-    const defH = (defTs && defTs.height != null) ? Number(defTs.height) : (nodeDefs.height != null ? Number(nodeDefs.height) : 60);
-    const defShape = String((defTs && defTs.shape) ? defTs.shape : (nodeDefs.shape || 'rect'));
+    const defBox = typeof nodeVisualBoxDefaults === 'function'
+      ? nodeVisualBoxDefaults(state.settings, _hitDefBox)
+      : (() => {
+          const d = (state.settings && state.settings.nodeDefaults) || ({} as any);
+          _hitDefBox.width = d.width; _hitDefBox.height = d.height; _hitDefBox.shape = d.shape;
+          return _hitDefBox;
+        })();
+    defBox.width = defBox.width != null ? Number(defBox.width) : 100;
+    defBox.height = defBox.height != null ? Number(defBox.height) : 60;
+    defBox.shape = String(defBox.shape || 'rect');
     const px = p.x, py = p.y;
     const nodes = state.nodes;
     // Nodes on top (rendered last -> check from end)
     for(let i = nodes.length - 1; i >= 0; i--){
       const n = nodes[i];
       if(!n || (n as any).hidden) continue;
-      let w = n.width != null ? n.width : defW;
-      let h = n.height != null ? n.height : defH;
-      if (n.type && (n.width == null || n.height == null)) {
-        const ts = typeof getTypeStyle === 'function' ? getTypeStyle(nodeTypeStyles, n.type) : null;
-        if (ts) {
-          if (n.width == null && ts.width != null) w = ts.width;
-          if (n.height == null && ts.height != null) h = ts.height;
-        }
+      let ts: any = null;
+      if (n.type && (n.width == null || n.height == null || !n.shape) && typeof getTypeStyle === 'function') {
+        ts = getTypeStyle(nodeTypeStyles, n.type) || null;
       }
+      const box = typeof applyNodeBoxFromStyles === 'function'
+        ? applyNodeBoxFromStyles(n, ts, defBox, null, _hitBox)
+        : ((_hitBox.width = n.width != null ? n.width : defBox.width, _hitBox.height = n.height != null ? n.height : defBox.height, _hitBox.shape = n.shape || defBox.shape, _hitBox));
+      const w = box.width;
+      const h = box.height;
       const hw = w > 2 ? w * 0.5 : 1;
       const hh = h > 2 ? h * 0.5 : 1;
       const dx = px - n.x, dy = py - n.y;
@@ -738,11 +744,7 @@
         continue;
       }
       if (dx < -hw || dx > hw || dy < -hh || dy > hh) continue;
-      let shape = n.shape || defShape;
-      if (n.type && !n.shape) {
-        const ts = typeof getTypeStyle === 'function' ? getTypeStyle(nodeTypeStyles, n.type) : null;
-        if (ts && ts.shape) shape = ts.shape;
-      }
+      const shape = String(box.shape || 'rect');
       let inside = true;
       if (shape === 'circle' || shape === 'ellipse' || shape === 'database' || shape === 'cylinder') {
         inside = ((dx*dx)/(hw*hw) + (dy*dy)/(hh*hh)) <= 1;
@@ -765,7 +767,7 @@
     const prx = (typeof renderX === 'function') ? renderX(px) : (px - ox) * rs;
     const pry = (typeof renderY === 'function') ? renderY(py) : (py - oy) * rs;
     const rThreshold = thresholdWorld * rs;
-    let baseMaxSize = Math.max(50, defW, defH);
+    let baseMaxSize = Math.max(50, defBox.width, defBox.height);
     if (nodeTypeStyles) {
       for (const k in nodeTypeStyles) {
         const ts = nodeTypeStyles[k];

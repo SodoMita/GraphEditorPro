@@ -1284,3 +1284,198 @@ test('WebGL edits (color, label, edge select/add/parallel, drag, delete, undo/re
   dom.window.close();
 });
 
+test('WebGL hit-test matches nodeVisual precedence across defaults, type styles, inline overrides, legacy w/h, shapes, and enlarged dots', async () => {
+  const graph = {
+    version: 2,
+    title: 'hit-parity',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes: [
+      { id: 'nDef', label: 'Def', x: 200, y: 150, order: 0 },
+      { id: 'nType', label: 'Typed', x: 500, y: 150, order: 1, type: 'wideDiamond' },
+      { id: 'nInline', label: 'Inline', x: 800, y: 150, order: 2, type: 'wideDiamond', width: 80, height: 80, shape: 'circle' },
+      { id: 'nLegacy', label: 'Legacy', x: 200, y: 400, order: 3, w: 300, h: 300 },
+    ],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: true,
+      graphDefaults: { labelsPolicy: 'off' },
+      nodeDefaults: { width: 40, height: 40, shape: 'rect', type: 'baseType' },
+      nodeTypeStyles: {
+        baseType: { width: 120, height: 60, shape: 'rect' },
+        wideDiamond: { width: 160, height: 80, shape: 'diamond' },
+      },
+    },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+  const wrap = document.getElementById('canvasWrap');
+  const saved = () => JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2'));
+  const toClient = (wx, wy) => {
+    const vb = saved().viewBox;
+    const rect = wrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    return { x: ox + (wx - vb.x) * s, y: oy + (wy - vb.y) * s };
+  };
+  const clickWorld = async (wx, wy) => {
+    const p = toClient(wx, wy);
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window, 2);
+  };
+  const selLabel = () => document.getElementById('selNodeLabel')?.value ?? null;
+
+  // nDef inherits nodeDefaults.type (baseType: 120x60 rect, not nodeDefaults 40x40).
+  await clickWorld(250, 150);
+  assert.equal(selLabel(), 'Def', 'hits inside default-type-style width');
+  await clickWorld(265, 150);
+  assert.equal(selLabel(), null, 'misses outside default-type-style width');
+
+  // nType inherits wideDiamond (160x80 diamond): (560,150) inside, corner (560,180) outside.
+  await clickWorld(560, 150);
+  assert.equal(selLabel(), 'Typed', 'hits inside per-node type-style diamond');
+  await clickWorld(560, 180);
+  assert.equal(selLabel(), null, 'misses diamond bounding-box corner');
+
+  // nInline overrides wideDiamond with 80x80 circle: (835,150) inside, corner (830,180) outside.
+  await clickWorld(835, 150);
+  assert.equal(selLabel(), 'Inline', 'hits inside inline circle override');
+  await clickWorld(830, 180);
+  assert.equal(selLabel(), null, 'misses circle bounding-box corner');
+
+  // nLegacy sets only w/h: nodeVisual ignores legacy w/h, so hit-test matches baseType 120x60.
+  await clickWorld(250, 400);
+  assert.equal(selLabel(), 'Legacy', 'hits inside baseType fallback for w/h-only node');
+  await clickWorld(310, 400);
+  assert.equal(selLabel(), null, 'does not read legacy w/h outside nodeVisual bounds');
+  dom.window.close();
+
+  // Zoomed-out enlarged-dot parity: 40x40 node at pScale=0.05 has radius 1px < 3px -> 7px dot (140 world units).
+  const dotGraph = {
+    version: 2,
+    title: 'hit-dot',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 20000, h: 13200 },
+    nodes: [{ id: 'nDot', label: 'Dot', x: 5000, y: 5000, order: 0, width: 40, height: 40, shape: 'circle' }],
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const dotDom = createEditorDom(dotGraph, {}, (window) => { installWebGLMock(window); });
+  const dDoc = dotDom.dom.window.document;
+  await settle(dotDom.dom.window);
+  const dWrap = dDoc.getElementById('canvasWrap');
+  const dClick = async (wx, wy) => {
+    const vb = JSON.parse(dotDom.dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+    const rect = dWrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    dispatchPointer(dotDom.dom.window, dWrap, 'pointerdown', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dotDom.dom.window, dWrap, 'pointerup', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dotDom.dom.window, 2);
+  };
+  await dClick(5100, 5000);
+  assert.equal(dDoc.getElementById('selNodeLabel')?.value ?? null, 'Dot', 'hits inside enlarged 7px dot');
+  await dClick(5240, 5000);
+  assert.equal(dDoc.getElementById('selNodeLabel')?.value ?? null, null, 'misses outside enlarged 7px dot');
+  dotDom.dom.window.close();
+});
+
+test('WebGL combined replacing clicks (edge <-> node) and addNode with selected edge stay incremental with zero VBO reallocs', async () => {
+  const nodes = [
+    { id: 'n1', label: 'Alpha', x: 180, y: 200, order: 0, shape: 'circle', color: '#f97316', width: 60, height: 60 },
+    { id: 'n2', label: 'Beta', x: 460, y: 200, order: 1, shape: 'circle', color: '#f97316', width: 60, height: 60 },
+    { id: 'n3', label: 'Gamma', x: 740, y: 200, order: 2, shape: 'square', color: '#f97316', width: 60, height: 60 },
+  ];
+  for (let i = 3; i < 80; i++) {
+    nodes.push({ id: `n${i + 1}`, label: `N${i + 1}`, x: 1200 + (i % 10) * 120, y: Math.floor(i / 10) * 120, order: i, shape: 'circle', color: '#f97316', width: 50, height: 50 });
+  }
+  const edges = [
+    { id: 'e1', from: 'n1', to: 'n2', direction: 'directed', color: '#94a3b8' },
+    { id: 'e2', from: 'n2', to: 'n3', direction: 'directed', color: '#94a3b8' },
+  ];
+  for (let i = 2; i < 120; i++) {
+    edges.push({ id: `e${i + 1}`, from: `n${(i % 76) + 4}`, to: `n${((i * 7 + 5) % 76) + 4}`, direction: 'directed', color: '#94a3b8' });
+  }
+  const graph = {
+    version: 2,
+    title: 'replace-click',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes,
+    edges,
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+  const wrap = document.getElementById('canvasWrap');
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const snap = () => ({ ...gl.__calls });
+  const diff = (a, b) => ({ bufferData: b.bufferData - a.bufferData, subDataBytes: b.subDataBytes - a.subDataBytes });
+  const a11y = () => document.getElementById('graphA11yLayer')?.textContent || '';
+  const clickWorld = async (wx, wy) => {
+    const vb = JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+    const rect = wrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window, 2);
+  };
+
+  // Warm edge selection segment once, then measure replacing clicks.
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+
+  // edge e1 -> atlas circle n1
+  let b = snap();
+  await clickWorld(180, 200);
+  let d = diff(b, snap());
+  assert.match(a11y(), /Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `e1->n1 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `e1->n1 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // atlas circle n1 -> edge e2
+  b = snap();
+  await clickWorld(600, 200);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  assert.equal(d.bufferData, 0, `n1->e2 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 8192, `n1->e2 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // edge e2 -> solid square n3
+  b = snap();
+  await clickWorld(740, 200);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `e2->n3 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `e2->n3 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // solid square n3 -> edge e1, then clear via empty click (Fast Path A with 0 selected edges)
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  b = snap();
+  await clickWorld(40, 40);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 0 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `edge deselect must not reallocate VBOs (${JSON.stringify(d)})`);
+
+  // Select e1 again, then switch to node mode and addNode (B2 with selEdgeChanged & 0 selected edges).
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  document.getElementById('modeNode').click();
+  b = snap();
+  await clickWorld(300, 440);
+  d = diff(b, snap());
+  assert.match(a11y(), /81 nodes.*Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `addNode with selected edge must not reallocate VBOs (${JSON.stringify(d)})`);
+
+  dom.window.close();
+});
+

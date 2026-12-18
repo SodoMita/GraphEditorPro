@@ -296,18 +296,40 @@
   // callers must get the same answer to "what does this element look like", and
   // that answer has to be drawable, so validity is enforced here, once.
   const drawableColor = (value) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : '';
+  // Shared zero-alloc size/shape resolver so nodeVisual() and graphWebglHitTest()
+  // stay on the exact same precedence ladder (node -> nodeTypeStyles[n.type] ->
+  // nodeTypeStyles[d.type] -> nodeDefaults). Neither reads legacy n.w/n.h.
+  type NodeVisualBox = { width: any; height: any; shape: any };
+  const _nvBox: NodeVisualBox = { width: undefined, height: undefined, shape: undefined };
+  function applyNodeBoxFromStyles(n: any, ts: any, d: any, dts: any, out: NodeVisualBox): NodeVisualBox {
+    const hasDefType = Boolean(d && d.type);
+    const defW = (hasDefType && dts && dts.width != null) ? dts.width : (d ? d.width : undefined);
+    const defH = (hasDefType && dts && dts.height != null) ? dts.height : (d ? d.height : undefined);
+    const defShape = (hasDefType && dts && dts.shape) ? dts.shape : (d ? d.shape : undefined);
+    out.width = n && n.width != null ? n.width : (ts && ts.width != null ? ts.width : defW);
+    out.height = n && n.height != null ? n.height : (ts && ts.height != null ? ts.height : defH);
+    out.shape = (n && n.shape) || (ts && ts.shape) || defShape;
+    return out;
+  }
+  function nodeVisualBoxDefaults(settings = state.settings, out: NodeVisualBox = { width: undefined, height: undefined, shape: undefined }): NodeVisualBox {
+    const s = settings || {};
+    const d = s.nodeDefaults || {};
+    const dts = d.type ? (getTypeStyle(s.nodeTypeStyles, d.type) || null) : null;
+    return applyNodeBoxFromStyles(null, null, d, dts, out);
+  }
   function nodeVisual(n, settings = state.settings){
     const s = settings || {};
     const d = s.nodeDefaults || {};
     const effectiveType = n.type || d.type || '';
     const ts = getTypeStyle(s.nodeTypeStyles, n.type) || {};
     const dts = getTypeStyle(s.nodeTypeStyles, d.type) || {};
+    const box = applyNodeBoxFromStyles(n, ts, d, dts, _nvBox);
     return {
-      shape: n.shape || ts.shape || (d.type ? (dts.shape || d.shape) : d.shape),
+      shape: box.shape,
       color: drawableColor(n.color) || drawableColor(ts.color) || (d.type ? (drawableColor(dts.color) || drawableColor(d.color)) : drawableColor(d.color)),
       type: effectiveType,
-      width: n.width != null ? n.width : (ts.width != null ? ts.width : (d.type && dts.width != null ? dts.width : d.width)),
-      height: n.height != null ? n.height : (ts.height != null ? ts.height : (d.type && dts.height != null ? dts.height : d.height)),
+      width: box.width,
+      height: box.height,
       strokeColor: n.strokeColor || ts.strokeColor || (d.type ? (dts.strokeColor || d.strokeColor) : d.strokeColor),
       strokeSize: n.strokeSize != null ? n.strokeSize : (ts.strokeSize != null ? ts.strokeSize : (d.type && dts.strokeSize != null ? dts.strokeSize : d.strokeSize)),
       strokeStyle: n.strokeStyle || ts.strokeStyle || (d.type ? (dts.strokeStyle || d.strokeStyle) : d.strokeStyle),

@@ -1069,3 +1069,103 @@ test('webgl: ResizeObserver-cached viewport updates on pane toggle and flip keep
   assert.deepEqual(consoleErrors, []);
 });
 
+test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replacing clicks toggle edge/node selection pixels', async (t) => {
+  const g = {
+    version: 2,
+    title: 'shift-replace',
+    mode: 'select',
+    nodes: [
+      { id: 'n1', label: 'A', x: -200, y: 0, order: 0, shape: 'circle', color: '#f97316', width: 64, height: 64 },
+      { id: 'n2', label: 'B', x: 200, y: 0, order: 1, shape: 'square', color: '#22c55e', width: 64, height: 64 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', color: '#ef4444', strokeSize: 4, label: '', weight: '' },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      autosave: false,
+      graphDefaults: { labelsPolicy: 'off' },
+    },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  };
+  const { page, consoleErrors } = await open(t, { graph: g });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+
+  const countCyan = async (cx, cy, half) => {
+    const buf = await page.locator('#graphGlCanvas').screenshot();
+    const { width, height, channels, data } = decodePng(buf);
+    const box = await page.locator('#graphGlCanvas').boundingBox();
+    const lx = Math.round(cx - box.x);
+    const ly = Math.round(cy - box.y);
+    let hits = 0;
+    for (let y = Math.max(0, ly - half); y <= Math.min(height - 1, ly + half); y++) {
+      for (let x = Math.max(0, lx - half); x <= Math.min(width - 1, lx + half); x++) {
+        const i = (y * width + x) * channels;
+        if (data[i] < 100 && data[i + 1] > 180 && data[i + 2] > 200) hits++;
+      }
+    }
+    return hits;
+  };
+
+  // Shift #canvasWrap downward without changing class/inline-style on .main/#canvasWrap/#graphCanvas
+  // or firing window resize, and immediately click e1's shifted midpoint in the same tick.
+  const coords = await page.evaluate(() => {
+    const banner = document.createElement('div');
+    banner.id = 'testShiftBanner';
+    banner.style.height = '96px';
+    banner.style.flexShrink = '0';
+    const main = document.querySelector('.main');
+    main.parentNode.insertBefore(banner, main);
+    const svg = document.getElementById('graphCanvas');
+    const r = svg.getBoundingClientRect();
+    const midX = r.left + r.width / 2;
+    const midY = r.top + r.height / 2;
+    const wrap = document.getElementById('canvasWrap');
+    for (const type of ['pointerdown', 'pointerup']) {
+      wrap.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', clientX: midX, clientY: midY }));
+    }
+    // n1 is at world (-200, 0) with radius 32 inside the 1000x660 viewBox centered at (0, 0).
+    // Probe n1's selection ring on its far-left side (opposite e1) so e1's halo never overlaps.
+    const s = Math.min(r.width / 1000, r.height / 660);
+    return { midX, midY, n1X: midX - 200 * s, n1Y: midY, n1RingX: midX - 236 * s, ringHalf: Math.max(8, Math.round(8 * s)) };
+  });
+  await settle(page, 6);
+  const a11y1 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y1 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected after unkeyed layout shift, got: ${a11y1}`);
+  const edgeCyanSelected = await countCyan(coords.midX, coords.midY, 18);
+  assert.ok(edgeCyanSelected > 10, `expected cyan edge halo after selecting e1 (hits=${edgeCyanSelected})`);
+
+  // Replacing click: e1 -> atlas circle n1. Edge halo must clear and node ring must appear.
+  await page.mouse.click(coords.n1X, coords.n1Y);
+  await settle(page, 6);
+  const a11y2 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y2 || '', /Selected: 1 nodes, 0 edges/, `expected n1 selected after replacing click, got: ${a11y2}`);
+  const edgeCyanCleared = await countCyan(coords.midX, coords.midY, 18);
+  const nodeCyanSelected = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  assert.equal(edgeCyanCleared, 0, `expected e1 cyan halo cleared on replacing click (hits=${edgeCyanCleared})`);
+  assert.ok(nodeCyanSelected > 10, `expected n1 cyan selection ring on replacing click (hits=${nodeCyanSelected})`);
+
+  // Replacing click back: n1 -> e1. Node ring must clear and edge halo must return.
+  await page.mouse.click(coords.midX, coords.midY);
+  await settle(page, 6);
+  const a11y3 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y3 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected on reverse replacing click, got: ${a11y3}`);
+  const nodeCyanCleared = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  const edgeCyanReturned = await countCyan(coords.midX, coords.midY, 18);
+  assert.equal(nodeCyanCleared, 0, `expected n1 cyan ring cleared on reverse replacing click (hits=${nodeCyanCleared})`);
+  assert.ok(edgeCyanReturned > 10, `expected e1 cyan halo returned on reverse replacing click (hits=${edgeCyanReturned})`);
+
+  const glErr = await page.evaluate(() => {
+    const c = document.getElementById('graphGlCanvas');
+    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    return gl ? gl.getError() : -1;
+  });
+  assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+

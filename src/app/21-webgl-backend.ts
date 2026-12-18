@@ -706,6 +706,13 @@
     // Separate shelf-packed atlas pools for linear and nearest-filtered fonts
     // so all ordinary labels batch into a single draw call and never thrash
     // past an 800-texture cap, while pixel fonts keep NEAREST sampling.
+    // Memory ceiling: maxTexSize is clamped to 2048 (not raw MAX_TEXTURE_SIZE),
+    // page 0 starts at min(1024, maxTexSize) (4 MiB RGBA), and pages 1..7 are
+    // 2048x2048 (16 MiB RGBA) -> worst-case 116 MiB of GL texture per pool
+    // (232 MiB if both linear and nearest pools fill all 8 pages), plus a
+    // matching 2D backing <canvas> per page for dirty-rect flush(). Typical
+    // graphs use a single 1024x1024 page (4 MiB); ~11k unique labels use ~5
+    // linear pages. beginFullFrame() clears once page 8 exceeds 90% height.
     linearPages: TextAtlasPage[] = [];
     nearestPages: TextAtlasPage[] = [];
     maxPagesPerPool = 8;
@@ -2004,10 +2011,15 @@
     return [_fpH1 >>> 0, _fpH2 >>> 0];
   }
 
-  // Tracks clean tail-only node appends (addNode / addNodeFromMatrix) across
-  // pushHistory + queueRender so graphGlRender can extend the previous prefix
-  // hash in O(added) instead of re-hashing all existing nodes and edges. Any
+  // Tracks clean tail-only node appends (currently wired for addNode and
+  // addNodeFromMatrix) across pushHistory + queueRender so graphGlRender can
+  // take B2 (and extend any cached prefix hash) in O(added) instead of scanning
+  // all existing nodes and edges. endGraphGlNodesAppend accepts arbitrary batch
+  // sizes and accumulates across back-to-back calls before a render; any
   // intervening style/document/graph revision or array change invalidates it.
+  // Unbracketed multi-add/paste flows in steady-state incremental mode still
+  // skip the upfront full hash via canDeferToInc (deferredFp = true) and run
+  // B4's direct field diff.
   function beginGraphGlNodesAppend(prevLen: number): boolean {
     if (!isWebglBackendActive()) return false;
     const gAny: any = graphGl as any;
@@ -3803,7 +3815,7 @@
       // Halos live in edgeSelSeg directly beneath edgesSeg, so toggling edge
       // selection never touches edge bodies, nodes, or labels.
       if (selOnlyEdge && prevIncValid && !bulk && gAny.incEdgeMap instanceof Map) {
-        const edgeMap: Map<string, any> | null = (typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
+        const edgeMap: Map<string, any> | null = (selectedEdges.size > 0 && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
         rebuildEdgeSelSeg(selectedEdges, false, gAny.incEdgeMap, edgeMap, m, rs, gl);
         finishRetainedFrame();
         return;
@@ -3871,8 +3883,11 @@
           }
         };
 
-        // B1: node-selection-only (O(|delta|))
-        if (selOnlyNode) {
+        // B1: node-selection-only, or combined non-bulk node+edge replacing click
+        // (O(|nodeDelta| + |selectedEdges|)).
+        const selOnlyCombined = dataSame && cameraSame && !textNeedsReraster && !nodePointMode
+          && !draftChanged && selNodeChanged && selEdgeChanged && !bulkChanged && !bulk;
+        if ((selOnlyNode || selOnlyCombined) && (bulk || selAffectedNodes !== null)) {
           if (!bulk && selAffectedNodes && selAffectedNodes.size > 0) {
             const dirtyQuadSlots: number[] = [];
             const qd = graphGl.nodeQuadSeg.data!;
@@ -3883,6 +3898,10 @@
             }
             flushQuadUpdates(false, dirtyQuadSlots);
             solidPool.flush(graphGl.nodeSolidSeg, gl);
+          }
+          if (selOnlyCombined) {
+            const edgeMap: Map<string, any> | null = (selectedEdges.size > 0 && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
+            rebuildEdgeSelSeg(selectedEdges, false, incEdgeMap, edgeMap, m, rs, gl);
           }
           finishRetainedFrame();
           return;
@@ -3929,7 +3948,7 @@
               }
             }
             if (selEdgeChanged) {
-              const edgeMap: Map<string, any> | null = (typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
+              const edgeMap: Map<string, any> | null = (!bulk && selectedEdges.size > 0 && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
               rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMap, m, rs, gl);
             }
             if (draftChanged || draftKey) {
