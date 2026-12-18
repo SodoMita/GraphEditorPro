@@ -36,6 +36,8 @@
         if(typeof invalidateViewportRect === 'function') invalidateViewportRect();
         applyCameraTransform(currentCamera());
       }
+      if(typeof scheduleMatrixCanvasRedraw === 'function') scheduleMatrixCanvasRedraw();
+      if(typeof scheduleEdgeListCanvasRedraw === 'function') scheduleEdgeListCanvasRedraw();
     };
     let editing = false;
     const sync = () => {
@@ -1161,7 +1163,7 @@
           mainEl.dataset.orient = cur === 'v' ? 'h' : 'v';
           if(syncOrientBtn) syncOrientBtn();
           syncPaneShares();
-          setTimeout(() => { flushZoomPreview(); invalidateGridCache(); applyCamera(); }, 0);
+          setTimeout(() => { flushZoomPreview(); invalidateGridCache(); applyCamera(); renderMatrixAndList(); }, 0);
         });
         if(mainEl.dataset.orient) syncOrientBtn();
       }

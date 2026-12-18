@@ -7,10 +7,15 @@ const html = await readFile('index.html', 'utf8');
 
 function makeFakeGl(canvas) {
   const deletedTextures = new Set();
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, subDataLog: null };
+  const texDims = new WeakMap();
+  let boundTex = null;
+  let boundFbo = null;
+  let useTex = 0;
+  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], subDataLog: null };
   const gl = {
     canvas,
     _lost: false,
+    _maxTextureSize: 4096,
     VERTEX_SHADER: 0x8B31,
     FRAGMENT_SHADER: 0x8B30,
     COMPILE_STATUS: 0x8B81,
@@ -63,7 +68,7 @@ function makeFakeGl(canvas) {
     linkProgram() {},
     getProgramParameter() { return true; },
     getParameter(pname) {
-      if (pname === 0x0D33) return 4096; // MAX_TEXTURE_SIZE
+      if (pname === 0x0D33) return gl._maxTextureSize; // MAX_TEXTURE_SIZE
       return 0;
     },
     getProgramInfoLog() { return ''; },
@@ -93,20 +98,40 @@ function makeFakeGl(canvas) {
     vertexAttribPointer() {},
     uniform4f() {},
     uniform2f() {},
-    uniform1f() {},
+    uniform1f(loc, v) { if (loc && loc._uniform === 'uUseTex') useTex = v; },
     uniform1i() {},
-    drawArrays(_mode, _first, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
+    drawArrays(_mode, _first, count) {
+      const n = count || 0;
+      calls.drawArrays++;
+      calls.drawVerts += n;
+      if (boundFbo) {
+        calls.fboDrawCalls++;
+      } else {
+        calls.screenDrawCalls++;
+        calls.screenDrawVerts += n;
+        if (useTex) calls.screenTexDraws++;
+        else calls.screenSolidDraws++;
+      }
+    },
     drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
     createTexture() { calls.createTexture++; return { _tex: true }; },
-    bindTexture(_t, tex) { if (tex && deletedTextures.has(tex)) calls.bindDeletedTexture++; },
+    bindTexture(_t, tex) { boundTex = tex || null; if (tex && deletedTextures.has(tex)) calls.bindDeletedTexture++; },
     texParameteri() {},
     pixelStorei() {},
-    texImage2D() { calls.texImage2D++; },
+    texImage2D(...args) {
+      calls.texImage2D++;
+      if (boundTex && args.length >= 6 && typeof args[3] === 'number' && typeof args[4] === 'number') {
+        texDims.set(boundTex, { w: args[3], h: args[4] });
+      }
+    },
     deleteTexture(tex) { calls.deleteTexture++; if (tex) deletedTextures.add(tex); },
     activeTexture() {},
     createFramebuffer() { return { _fb: true }; },
-    bindFramebuffer() {},
-    framebufferTexture2D() {},
+    bindFramebuffer(_t, fb) { boundFbo = fb || null; },
+    framebufferTexture2D(_t, _att, _tt, tex) {
+      const d = tex && texDims.get(tex);
+      if (d) calls.fboSizes.push(d);
+    },
     checkFramebufferStatus() { return 0x8CD5; },
     deleteFramebuffer() {},
     getExtension(name) { if (name === 'WEBGL_lose_context') return this.__loseExt; return null; },
@@ -1638,7 +1663,7 @@ test('GlTextCache standalone eviction bumps generation during incremental B4 edi
   dom.window.close();
 });
 
-test('WebGL zoom-in stays camera-only when labels are off and rerasters labels on first frame after DPR increase', async () => {
+test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels off), stays camera-only within the bucket, and rerasters on first frame after DPR increase', async () => {
   const graphOff = {
     version: 2,
     title: 'labels-off-zoom',
@@ -1655,16 +1680,33 @@ test('WebGL zoom-in stays camera-only when labels are off and rerasters labels o
   await settle(domOff.window, 2);
   const glOff = domOff.window.document.getElementById('graphGlCanvas').__fakeGl;
   const beforeOff = { ...glOff.__calls };
-  // Zoom in sharply with labels off in plate mode: must not trigger text reraster or geometry rebuild.
+  // Zoom in sharply with labels off: crosses psBucket so the shape atlas must
+  // re-rasterize (never stay stuck at low-res), while keeping edges untouched.
   domOff.window.document.getElementById('btnZoomIn').click();
   domOff.window.document.getElementById('btnZoomIn').click();
   domOff.window.document.getElementById('btnZoomIn').click();
   await settle(domOff.window, 3);
-  assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom-in with labels off uploads no textures (no text or atlas rebuild)');
-  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom-in with labels off does not reallocate VBOs');
-  // Camera-only zoom only refreshes the screen-width grid VBO (at most 1 subData upload);
-  // a full rebuild in plate mode would also re-upload edges and node buffers.
-  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 1, `zoom-in with labels off only updates grid VBO (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
+  assert.ok(glOff.__calls.texImage2D > beforeOff.texImage2D, 'zoom-in across psBucket with labels off re-rasterizes shape atlas');
+  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'shape-only reraster does not reallocate VBOs');
+  // Shape-only reraster updates at most grid + node quads (no edge VBO rebuild).
+  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 2, `shape-only reraster skips edges (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
+
+  // Zooming out and back in within the already-rasterized psBucket stays strictly camera-only.
+  domOff.window.document.getElementById('btnZoomOut').click();
+  await settle(domOff.window, 2);
+  const beforeInBucket = { ...glOff.__calls };
+  domOff.window.document.getElementById('btnZoomIn').click();
+  await settle(domOff.window, 2);
+  assert.equal(glOff.__calls.texImage2D, beforeInBucket.texImage2D, 'zoom-in within already-rasterized psBucket uploads no textures');
+  assert.equal(glOff.__calls.bufferData, beforeInBucket.bufferData, 'zoom-in within already-rasterized psBucket does not reallocate VBOs');
+  assert.ok(glOff.__calls.bufferSubData - beforeInBucket.bufferSubData <= 1, `zoom-in within psBucket stays camera-only (delta=${glOff.__calls.bufferSubData - beforeInBucket.bufferSubData})`);
+
+  // DPR 1->2 with labels off (even paired with a slight zoom-out so only DPR lifts pixelScale) re-rasterizes shapes.
+  Object.defineProperty(domOff.window, 'devicePixelRatio', { configurable: true, value: 2 });
+  const texBeforeDprOff = glOff.__calls.texImage2D;
+  domOff.window.document.getElementById('btnZoomOut').click();
+  await settle(domOff.window, 2);
+  assert.ok(glOff.__calls.texImage2D > texBeforeDprOff, `DPR 1->2 with labels off must reraster shapes on first frame (before=${texBeforeDprOff}, after=${glOff.__calls.texImage2D})`);
   domOff.window.close();
 
   const graphOn = {
@@ -1688,5 +1730,89 @@ test('WebGL zoom-in stays camera-only when labels are off and rerasters labels o
   await settle(domOn.window, 2);
   assert.ok(glOn.__calls.texImage2D > texBeforeDpr, `DPR 1->2 must reraster labels on first frame (before=${texBeforeDpr}, after=${glOn.__calls.texImage2D})`);
   domOn.window.close();
+});
+
+test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, avoids blanking when MAX_TEXTURE_SIZE clamps FBO, and uses vector fallback on deep zoom', async () => {
+  const graph = {
+    version: 2,
+    title: 'resolution-and-fbo',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [{ id: 'n1', label: 'Solo', x: 0, y: 0, shape: 'circle', order: 0 }],
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+
+  // 1. DPR = 3 and fractional DPR = 1.15 (1000 * 1.15 = 1149.9999999999998 in IEEE-754).
+  {
+    const { dom } = createEditorDom(graph, {}, (window) => {
+      installWebGLMock(window);
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 3 });
+    });
+    const rect = () => ({ x: 0, y: 0, left: 0, top: 0, width: 1000, height: 660, right: 1000, bottom: 660, toJSON() { return this; } });
+    dom.window.document.getElementById('graphCanvas').getBoundingClientRect = rect;
+    dom.window.document.getElementById('canvasWrap').getBoundingClientRect = rect;
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    await settle(dom.window, 2);
+    const canvas = dom.window.document.getElementById('graphGlCanvas');
+    assert.equal(canvas.width, 3000, 'DPR 3 preserves full 3x backing-store width');
+    assert.equal(canvas.height, 1980, 'DPR 3 preserves full 3x backing-store height');
+
+    Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 1.15 });
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    await settle(dom.window, 2);
+    assert.equal(canvas.width, 1150, 'fractional DPR 1.15 rounds to 1150 instead of truncating to 1149');
+    assert.equal(canvas.height, 759, 'fractional DPR 1.15 rounds height to 759');
+    dom.window.close();
+  }
+
+  // 2. Odd viewport (1001x661, DPR 1): FBO padding stays even so pure-pan blits stay texel-aligned.
+  //    And when MAX_TEXTURE_SIZE < viewport, pure pan falls back to direct draw (never blank).
+  {
+    const { dom } = createEditorDom(graph, {}, (window) => {
+      installWebGLMock(window);
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1 });
+    });
+    const svg = dom.window.document.getElementById('graphCanvas');
+    const wrap = dom.window.document.getElementById('canvasWrap');
+    const oddRect = () => ({ x: 0, y: 0, left: 0, top: 0, width: 1001, height: 661, right: 1001, bottom: 661, toJSON() { return this; } });
+    svg.getBoundingClientRect = oddRect;
+    wrap.getBoundingClientRect = oddRect;
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    await settle(dom.window, 2);
+    const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+    const panOnce = async (dx) => {
+      // Middle-button pan triggers pure-pan camera updates without selecting nodes.
+      dispatchPointer(dom.window, wrap, 'pointerdown', { button: 1, pointerId: 1, pointerType: 'mouse', clientX: 500, clientY: 330 });
+      dispatchPointer(dom.window, wrap, 'pointermove', { button: 1, pointerId: 1, pointerType: 'mouse', clientX: 500 + dx, clientY: 330 });
+      dispatchPointer(dom.window, wrap, 'pointerup', { button: 1, pointerId: 1, pointerType: 'mouse', clientX: 500 + dx, clientY: 330 });
+      await settle(dom.window, 2);
+    };
+    await panOnce(40);
+    assert.ok(gl.__calls.fboSizes.length > 0, 'pure pan allocates scene FBO on odd viewport');
+    const lastFbo = gl.__calls.fboSizes[gl.__calls.fboSizes.length - 1];
+    assert.equal((lastFbo.w - 1001) % 2, 0, `FBO width delta is even (fboW=${lastFbo.w}, vpW=1001)`);
+    assert.equal((lastFbo.h - 661) % 2, 0, `FBO height delta is even (fboH=${lastFbo.h}, vpH=661)`);
+
+    // Shrink MAX_TEXTURE_SIZE below viewport and force a fresh FBO allocation by panning past margin.
+    gl._maxTextureSize = 512;
+    gl.__calls.fboSizes.length = 0;
+    const beforePan = { ...gl.__calls };
+    await panOnce(900);
+    assert.equal(gl.__calls.fboSizes.length, 0, 'undersized MAX_TEXTURE_SIZE does not allocate scene FBO');
+    assert.equal(gl.__calls.fboDrawCalls, beforePan.fboDrawCalls, 'undersized MAX_TEXTURE_SIZE does not render into FBO');
+    assert.ok(gl.__calls.screenTexDraws > beforePan.screenTexDraws, 'pure pan falls back to direct draw of the textured node quad');
+
+    // 3. Deep zoom (pixelScale > 8 via max zoom at DPR 2) switches circle node to crisp GPU vector geometry (no 6-vert atlas quad).
+    Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 2 });
+    for (let i = 0; i < 14; i++) dom.window.document.getElementById('btnZoomIn').click();
+    dom.window.dispatchEvent(new dom.window.Event('blur'));
+    await settle(dom.window, 2);
+    const beforeDeep = { ...gl.__calls };
+    await panOnce(10);
+    assert.equal(gl.__calls.screenTexDraws, beforeDeep.screenTexDraws, 'deep zoom (>8x) bypasses shape atlas quads');
+    assert.ok(gl.__calls.screenDrawVerts - beforeDeep.screenDrawVerts >= 48 * 3, `deep zoom renders tessellated vector circle (verts=${gl.__calls.screenDrawVerts - beforeDeep.screenDrawVerts})`);
+    dom.window.close();
+  }
 });
 
