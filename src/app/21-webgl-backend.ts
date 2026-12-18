@@ -168,11 +168,40 @@
     };
   }
 
+  const cssColorCache = new Map<string, [number,number,number,number]>();
+  const cssVarColorCache = new Map<string, [number,number,number,number]>();
+  function hexByteAt(s: string, i: number): number {
+    const hi = s.charCodeAt(i), lo = s.charCodeAt(i + 1);
+    const a = (hi >= 48 && hi <= 57) ? hi - 48 : (hi >= 65 && hi <= 70) ? hi - 55 : (hi >= 97 && hi <= 102) ? hi - 87 : -1;
+    const b = (lo >= 48 && lo <= 57) ? lo - 48 : (lo >= 65 && lo <= 70) ? lo - 55 : (lo >= 97 && lo <= 102) ? lo - 87 : -1;
+    if (a < 0 || b < 0) return -1;
+    return (a << 4) | b;
+  }
   function parseCssColorToRgba(input: string, fallback = '#94a3b8'): [number,number,number,number] {
-    let s = String(input || '').trim();
+    let s = typeof input === 'string' ? input.trim() : String(input || '').trim();
     if (!s) s = fallback;
+    const isVar = s.charCodeAt(0) === 118 && s.startsWith('var('); // 'v'
+    const cache = isVar ? cssVarColorCache : cssColorCache;
+    const cached = cache.get(s);
+    if (cached) return cached;
+    const cacheKey = s;
+    // Fast path for #rrggbb (avoids 2D canvas fillStyle write/read round-trip).
+    if (!isVar && s.charCodeAt(0) === 35 && s.length === 7) {
+      const r = hexByteAt(s, 1), g = hexByteAt(s, 3), b = hexByteAt(s, 5);
+      if (r >= 0 && g >= 0 && b >= 0) {
+        const out: [number,number,number,number] = [r / 255, g / 255, b / 255, 1];
+        if (cache.size >= 512) cache.clear();
+        cache.set(cacheKey, out);
+        return out;
+      }
+    }
+    const store = (out: [number,number,number,number]) => {
+      if (cache.size >= 512) cache.clear();
+      cache.set(cacheKey, out);
+      return out;
+    };
     // var(...) not resolved here; resolve from computed style when possible
-    if (s.startsWith('var(')) {
+    if (isVar) {
       const m = s.match(/var\((--[^,)]+)(?:,\s*([^)]+))?\)/);
       if (m) {
         try {
@@ -180,6 +209,10 @@
           if (v) s = v;
           else if (m[2]) s = m[2].trim();
         } catch { if (m[2]) s = m[2].trim(); }
+      }
+      if (s.charCodeAt(0) === 35 && s.length === 7) {
+        const r = hexByteAt(s, 1), g = hexByteAt(s, 3), b = hexByteAt(s, 5);
+        if (r >= 0 && g >= 0 && b >= 0) return store([r / 255, g / 255, b / 255, 1]);
       }
     }
     const ctx = (parseCssColorToRgba as any)._ctx || ((parseCssColorToRgba as any)._ctx = (() => {
@@ -194,23 +227,23 @@
         const hex = v.slice(1);
         if (hex.length === 6) {
           const r = parseInt(hex.slice(0,2),16)/255, g = parseInt(hex.slice(2,4),16)/255, b = parseInt(hex.slice(4,6),16)/255;
-          return [r,g,b,1];
+          return store([r,g,b,1]);
         }
         if (hex.length === 8) {
           const r = parseInt(hex.slice(0,2),16)/255, g = parseInt(hex.slice(2,4),16)/255, b = parseInt(hex.slice(4,6),16)/255, a = parseInt(hex.slice(6,8),16)/255;
-          return [r,g,b,a];
+          return store([r,g,b,a]);
         }
       }
       const m = v.match(/rgba?\(([^)]+)\)/);
       if (m) {
         const parts = m[1].split(',').map(x => parseFloat(x.trim()));
-        if (parts.length >= 3) return [parts[0]/255, parts[1]/255, parts[2]/255, (parts[3] ?? 1)];
+        if (parts.length >= 3) return store([parts[0]/255, parts[1]/255, parts[2]/255, (parts[3] ?? 1)]);
       }
     }
     // hex fallback
     const hex = s.startsWith('#') ? s.slice(1) : '';
-    if (hex.length === 6) return [parseInt(hex.slice(0,2),16)/255, parseInt(hex.slice(2,4),16)/255, parseInt(hex.slice(4,6),16)/255, 1];
-    return [0.58,0.64,0.72,1];
+    if (hex.length === 6) return store([parseInt(hex.slice(0,2),16)/255, parseInt(hex.slice(2,4),16)/255, parseInt(hex.slice(4,6),16)/255, 1]);
+    return store([0.58,0.64,0.72,1]);
   }
   (parseCssColorToRgba as any)._ctx = null as CanvasRenderingContext2D | null;
 
@@ -489,6 +522,13 @@
     const cache = graphGl.textCache;
     if (cache) cache.clear();
     graphGl.lastSceneKey = '';
+    const gAny: any = graphGl as any;
+    gAny.lastFpNodeCount = -1;
+    gAny.fpCleanAppendCount = 0;
+    gAny.lastCheapSceneKey = '';
+    gAny.lastSceneKeyFull = '';
+    gAny.incValid = false;
+    gAny.fpHashValid = false;
     if (typeof queueRender === 'function') queueRender(true);
     scheduleGraphGlRender();
   }
@@ -650,16 +690,39 @@
     return endX - x;
   }
 
-  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; key: string; lastUse: number; };
+  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; u0: number; v0: number; u1: number; v1: number; key: string; lastUse: number; standalone?: boolean; };
+  type TextAtlasPage = {
+    canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture;
+    size: number; x: number; y: number; rowH: number; dirty: boolean;
+    dirtyX0: number; dirtyY0: number; dirtyX1: number; dirtyY1: number;
+  };
   class GlTextCache {
     gl: WebGLRenderingContext;
     canvas: HTMLCanvasElement | null;
     ctx: CanvasRenderingContext2D | null;
+    private tmpCanvas: HTMLCanvasElement | null = null;
+    private standaloneCanvas: HTMLCanvasElement | null = null;
     map: Map<string, TextTex> = new Map();
+    // Separate shelf-packed atlas pools for linear and nearest-filtered fonts
+    // so all ordinary labels batch into a single draw call and never thrash
+    // past an 800-texture cap, while pixel fonts keep NEAREST sampling.
+    linearPages: TextAtlasPage[] = [];
+    nearestPages: TextAtlasPage[] = [];
+    maxPagesPerPool = 8;
+    maxTexSize = 1024;
+    standaloneCount = 0;
+    generation = 0;
+    frameTick = 0;
     tick = 0;
     disabled = false;
     constructor(gl: WebGLRenderingContext) {
       this.gl = gl;
+      try {
+        const mt = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 1024;
+        this.maxTexSize = Math.max(256, Math.min(2048, mt));
+      } catch {
+        this.maxTexSize = 1024;
+      }
       this.canvas = document.createElement('canvas');
       this.canvas.width = 256; this.canvas.height = 64;
       const ctx = this.canvas.getContext('2d');
@@ -677,15 +740,122 @@
     private onFontsLoaded = () => {
       if (this.map.size) invalidateRuntimeFontCaches();
     };
+    beginFullFrame() {
+      // Reclaim atlas memory only between full rebuilds if a pool is saturated
+      // (e.g. after many zoom-bucket changes), never mid-frame while labels are
+      // still being collected.
+      const poolFull = (pool: TextAtlasPage[]) => {
+        if (pool.length < this.maxPagesPerPool) return false;
+        const last = pool[pool.length - 1];
+        return (last.y + last.rowH) > last.size * 0.9;
+      };
+      if (poolFull(this.linearPages) || poolFull(this.nearestPages)) this.clear();
+      this.frameTick = this.tick;
+    }
     clear() {
-      for (const v of this.map.values()) { try { this.gl.deleteTexture(v.tex); } catch {} }
+      for (const p of this.linearPages) { try { this.gl.deleteTexture(p.tex); } catch {} }
+      for (const p of this.nearestPages) { try { this.gl.deleteTexture(p.tex); } catch {} }
+      for (const v of this.map.values()) { if (v.standalone) { try { this.gl.deleteTexture(v.tex); } catch {} } }
+      this.linearPages = [];
+      this.nearestPages = [];
       this.map.clear();
+      this.standaloneCount = 0;
+      this.generation++;
     }
     dispose() {
       this.clear();
       if (typeof document.fonts !== 'undefined') document.fonts.removeEventListener('loadingdone', this.onFontsLoaded);
     }
     get(key: string): TextTex | null { return this.map.get(key) || null; }
+    private addPage(pool: TextAtlasPage[], nearest: boolean): TextAtlasPage | null {
+      // Keep the first page compact (1024px) for fast startup on small graphs;
+      // grow subsequent pages up to 2048px so large graphs fit easily.
+      const size = pool.length === 0 ? Math.min(1024, this.maxTexSize) : this.maxTexSize;
+      const canvas = document.createElement('canvas');
+      canvas.width = size; canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.clearRect(0, 0, size, size);
+      const gl = this.gl;
+      const tex = gl.createTexture();
+      if (!tex) return null;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      const page: TextAtlasPage = { canvas, ctx, tex, size, x: 0, y: 0, rowH: 0, dirty: false, dirtyX0: 1e9, dirtyY0: 1e9, dirtyX1: -1e9, dirtyY1: -1e9 };
+      pool.push(page);
+      return page;
+    }
+    private alloc(w: number, h: number, nearest: boolean): { page: TextAtlasPage; x: number; y: number } | null {
+      const gutter = 2;
+      const W = w + gutter * 2;
+      const H = h + gutter * 2;
+      if (W > this.maxTexSize || H > this.maxTexSize) return null;
+      const pool = nearest ? this.nearestPages : this.linearPages;
+      for (let i = 0; i < pool.length; i++) {
+        const p = pool[i];
+        if (W > p.size || H > p.size) continue;
+        let nx = p.x, ny = p.y, nrowH = p.rowH;
+        if (nx + W > p.size) { nx = 0; ny += nrowH; nrowH = 0; }
+        if (ny + H > p.size) continue;
+        const x = nx + gutter, y = ny + gutter;
+        p.x = nx + W; p.y = ny; p.rowH = H > nrowH ? H : nrowH;
+        return { page: p, x, y };
+      }
+      if (pool.length >= this.maxPagesPerPool) return null;
+      const p = this.addPage(pool, nearest);
+      if (!p || W > p.size || H > p.size) return null;
+      const x = gutter, y = gutter;
+      p.x = W; p.rowH = H;
+      return { page: p, x, y };
+    }
+    private markDirty(p: TextAtlasPage, x: number, y: number, w: number, h: number) {
+      p.dirty = true;
+      if (x < p.dirtyX0) p.dirtyX0 = x;
+      if (y < p.dirtyY0) p.dirtyY0 = y;
+      if (x + w > p.dirtyX1) p.dirtyX1 = x + w;
+      if (y + h > p.dirtyY1) p.dirtyY1 = y + h;
+    }
+    flush() {
+      const gl = this.gl;
+      const flushPool = (pool: TextAtlasPage[]) => {
+        for (const p of pool) {
+          if (!p.dirty) continue;
+          gl.bindTexture(gl.TEXTURE_2D, p.tex);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+          const x0 = Math.max(0, Math.floor(p.dirtyX0));
+          const y0 = Math.max(0, Math.floor(p.dirtyY0));
+          const x1 = Math.min(p.size, Math.ceil(p.dirtyX1));
+          const y1 = Math.min(p.size, Math.ceil(p.dirtyY1));
+          const dw = x1 - x0, dh = y1 - y0;
+          if (typeof gl.texSubImage2D === 'function' && dw > 0 && dh > 0 && (dw < p.size || dh < p.size)) {
+            const tmp = this.tmpCanvas || (this.tmpCanvas = document.createElement('canvas'));
+            if (tmp.width !== dw) tmp.width = dw;
+            if (tmp.height !== dh) tmp.height = dh;
+            const tctx = tmp.getContext('2d');
+            if (tctx) {
+              tctx.clearRect(0, 0, dw, dh);
+              tctx.drawImage(p.canvas, x0, y0, dw, dh, 0, 0, dw, dh);
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, gl.RGBA, gl.UNSIGNED_BYTE, tmp);
+            } else {
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+            }
+          } else {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+          }
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          p.dirty = false;
+          p.dirtyX0 = 1e9; p.dirtyY0 = 1e9; p.dirtyX1 = -1e9; p.dirtyY1 = -1e9;
+        }
+      };
+      flushPool(this.linearPages);
+      flushPool(this.nearestPages);
+    }
     make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400): TextTex | null {
       if (this.disabled || !this.ctx || !this.canvas) return null;
       const cacheKey = `${key}|weight:${weight}`;
@@ -708,34 +878,65 @@
       const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
-      this.canvas.width = w;
-      this.canvas.height = h;
-      const c2 = this.ctx;
-      c2.clearRect(0,0,w,h);
-      c2.font = font;
-      c2.textBaseline = 'middle';
-      c2.textAlign = 'left';
-      const x = pad;
-      const y = h/2;
-      if (outlineMode === 'plate') {
-        // plate drawn as geometry behind text
-      } else if (outlineMode === 'outline' && outlineWidthPx > 0) {
-        c2.lineJoin = 'round';
-        c2.miterLimit = 2;
-        c2.strokeStyle = outlineColor || '#020617';
-        c2.lineWidth = outlineWidthPx;
-        if (!vectorFastPath) c2.strokeText(text, x, y);
-      }
-      c2.fillStyle = color || '#f8fafc';
-      if (vectorFastPath) {
-        const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
-        try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
-        catch { c2.fillText(text, x, y); }
-      } else c2.fillText(text, x, y);
-      const tex = this.gl.createTexture();
-      if (!tex) return null;
-      const gl = this.gl;
       const nearest = Boolean(record?.nearest);
+
+      const paintGlyph = (c2: CanvasRenderingContext2D) => {
+        c2.font = font;
+        c2.textBaseline = 'middle';
+        c2.textAlign = 'left';
+        const x = pad;
+        const y = h / 2;
+        if (outlineMode === 'plate') {
+          // plate drawn as geometry behind text
+        } else if (outlineMode === 'outline' && outlineWidthPx > 0) {
+          c2.lineJoin = 'round';
+          c2.miterLimit = 2;
+          c2.strokeStyle = outlineColor || '#020617';
+          c2.lineWidth = outlineWidthPx;
+          if (!vectorFastPath) c2.strokeText(text, x, y);
+        }
+        c2.fillStyle = color || '#f8fafc';
+        if (vectorFastPath) {
+          const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
+          try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
+          catch { c2.fillText(text, x, y); }
+        } else c2.fillText(text, x, y);
+      };
+
+      const slot = (w <= 512 && h <= 256) ? this.alloc(w, h, nearest) : null;
+      if (slot) {
+        const { page: p, x: ox, y: oy } = slot;
+        p.ctx.save();
+        p.ctx.setTransform(1, 0, 0, 1, 0, 0);
+        p.ctx.clearRect(ox - 2, oy - 2, w + 4, h + 4);
+        p.ctx.beginPath();
+        p.ctx.rect(ox, oy, w, h);
+        p.ctx.clip();
+        p.ctx.translate(ox, oy);
+        paintGlyph(p.ctx);
+        p.ctx.restore();
+        this.markDirty(p, ox - 2, oy - 2, w + 4, h + 4);
+        const entry: TextTex = {
+          tex: p.tex, w, h, textW, pad, fontPx,
+          u0: ox / p.size, v0: oy / p.size,
+          u1: (ox + w) / p.size, v1: (oy + h) / p.size,
+          key: cacheKey, lastUse: this.tick, standalone: false,
+        };
+        this.map.set(cacheKey, entry);
+        return entry;
+      }
+
+      // Fallback for oversized labels or when the atlas pool is full.
+      const sc = this.standaloneCanvas || (this.standaloneCanvas = document.createElement('canvas'));
+      if (sc.width !== w) sc.width = w;
+      if (sc.height !== h) sc.height = h;
+      const c2 = sc.getContext('2d');
+      if (!c2) return null;
+      c2.clearRect(0, 0, w, h);
+      paintGlyph(c2);
+      const gl = this.gl;
+      const tex = gl.createTexture();
+      if (!tex) return null;
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
@@ -746,13 +947,22 @@
       // ONE, ONE_MINUS_SRC_ALPHA. Un-premultiplying here (flag 0) made every
       // partial-alpha texel blend at full brightness (halo fringes).
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.canvas);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sc);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      const entry: TextTex = { tex, w, h, textW, pad, fontPx, key: cacheKey, lastUse: this.tick };
+      const entry: TextTex = { tex, w, h, textW, pad, fontPx, u0: 0, v0: 0, u1: 1, v1: 1, key: cacheKey, lastUse: this.tick, standalone: true };
       this.map.set(cacheKey, entry);
-      if (this.map.size > 800) {
-        const entries = [...this.map.values()].sort((a,b) => a.lastUse - b.lastUse);
-        for (let i=0; i<200 && i<entries.length; i++) { try { gl.deleteTexture(entries[i].tex); } catch {} this.map.delete(entries[i].key); }
+      this.standaloneCount++;
+      const standaloneCap = Math.max(800, (typeof state !== 'undefined' ? (state.nodes.length + state.edges.length) * 2 : 0));
+      if (this.standaloneCount > standaloneCap) {
+        const old: TextTex[] = [];
+        for (const v of this.map.values()) { if (v.standalone && v.lastUse <= this.frameTick) old.push(v); }
+        old.sort((a, b) => a.lastUse - b.lastUse);
+        const drop = Math.min(200, old.length);
+        for (let i = 0; i < drop; i++) {
+          try { gl.deleteTexture(old[i].tex); } catch {}
+          this.map.delete(old[i].key);
+          this.standaloneCount--;
+        }
       }
       return entry;
     }
@@ -773,6 +983,7 @@
     pages: ShapeAtlasPage[] = [];
     map: Map<string, ShapeAtlasEntry> = new Map();
     tick = 0;
+    generation = 0;
     disabled = false;
     private tmpCanvas: HTMLCanvasElement | null = null;
     constructor(gl: WebGLRenderingContext) {
@@ -780,6 +991,7 @@
       this.addPage();
     }
     clear() {
+      this.generation++;
       for (const p of this.pages) { try { this.gl.deleteTexture(p.tex); } catch {} }
       this.pages = [];
       this.map.clear();
@@ -1073,6 +1285,7 @@
     // retained geometry buffers (edited by range when possible)
     gridSeg: GlBufSeg;
     edgesSeg: GlBufSeg;
+    edgeSelSeg: GlBufSeg;
     nodeSolidSeg: GlBufSeg;
     overlaySeg: GlBufSeg;
     nodeQuadSeg: GlNodeQuadSeg;
@@ -1082,13 +1295,14 @@
   function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'' }; }
   function makeGlNodeQuadSeg(): GlNodeQuadSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', nodeSlot:new Map(), slots:0, itemCount:0 }; }
 
-  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number}>; } = {
+  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number}>; } = {
     canvas: null, gl: null, prog: null, vbo: null, textCache: null,
     textBuilder: new GlMeshBuilder(), shapeBuilder: new GlMeshBuilder(),
     ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
     onLost: null, onRestored: null,
     gridSeg: makeGlSeg(),
     edgesSeg: makeGlSeg(),
+    edgeSelSeg: makeGlSeg(),
     nodeSolidSeg: makeGlSeg(),
     overlaySeg: makeGlSeg(),
     nodeQuadSeg: makeGlNodeQuadSeg(),
@@ -1099,9 +1313,14 @@
     lastQuadTexBySlot: [],
     lastQuadVisibleBySlot: null,
     lastNodeCount: 0,
+    lastQuadSlotCount: 0,
     lastTextBatches: [],
   };
 
+  let graphGlRaf = 0;
+  function cancelScheduledGraphGlRender() {
+    if (graphGlRaf) { cancelAnimationFrame(graphGlRaf); graphGlRaf = 0; }
+  }
   function resetGlSeg(seg: GlBufSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; }
   function resetGlNodeQuadSeg(seg: GlNodeQuadSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; seg.nodeSlot = new Map(); seg.slots = 0; seg.itemCount = 0; }
   function disposeGraphGl() {
@@ -1111,7 +1330,7 @@
       try { if (shapeAtlas) shapeAtlas.clear(); } catch {}
       try { if (graphGl.vbo) gl.deleteBuffer(graphGl.vbo); } catch {}
       const extra: any = (graphGl as any).textPlateSeg;
-      for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
+      for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
         try { if ((seg as any).vbo) gl.deleteBuffer((seg as any).vbo); } catch {}
       }
       try { if ((graphGl as any).sceneTex) gl.deleteTexture((graphGl as any).sceneTex); } catch {}
@@ -1126,7 +1345,7 @@
     (graphGl as any).sceneValid = false;
     (graphGl as any).sceneCamKey = '';
     graphGl.gl = null; graphGl.prog = null; graphGl.vbo = null; graphGl.textCache = null;
-    resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
+    resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.edgeSelSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
     if ((graphGl as any).textPlateSeg) resetGlSeg((graphGl as any).textPlateSeg);
     graphGl.lastSceneKey = '';
@@ -1135,9 +1354,33 @@
     graphGl.lastQuadTexBySlot = [];
     graphGl.lastQuadVisibleBySlot = null;
     graphGl.lastNodeCount = 0;
+    graphGl.lastQuadSlotCount = 0;
     graphGl.lastTextBatches = [];
+    const gAny: any = graphGl as any;
+    cancelScheduledGraphGlRender();
+    gAny.lastFpNodeCount = -1; gAny.lastFpNodeH1 = 0; gAny.lastFpNodeH2 = 0;
+    gAny.lastFpEdgeCount = -1; gAny.lastFpEdgeH1 = 0; gAny.lastFpEdgeH2 = 0;
+    gAny.lastNodeSettingsKey = ''; gAny.lastEdgeSettingsKey = '';
+    gAny.lastNodePsBucket = -1; gAny.lastTextScale = -1; gAny.lastTextDpr = -1; gAny.lastTextCacheGen = -1;
+    gAny.lastEdgeData = null; gAny.lastEdgeDataKey = '';
+    gAny.solidNodeIds = null; gAny.solidRectRingOff = null; gAny.pointNodeSlot = null;
+    gAny.lastCheapSceneKey = ''; gAny.lastCheapBaseKey = ''; gAny.lastSceneKeyFull = '';
+    gAny.lastSelNodeKey = undefined; gAny.lastSelEdgeKey = undefined;
+    gAny.lastSelNodeIds = null; gAny.lastSelEdgeIds = null;
+    gAny.lastGridBuildKey = ''; gAny.lastDraftKey = undefined;
+    gAny.lastPointMode = undefined; gAny.lastTextZoomBucket = -999; gAny.lastBulk = false;
+    gAny.lastNodeIdsH1 = undefined; gAny.lastNodeIdsH2 = undefined;
+    gAny.fpNodesRef = null; gAny.fpEdgesRef = null; gAny.fpTailNode = null; gAny.fpHeadEdge = null;
+    gAny.fpCleanAppendCount = 0; gAny.fpDocRev = -1; gAny.fpStyleRev = -1; gAny.fpGraphRev = -1;
+    gAny.fpPrefixGeomHash = 0;
+    gAny.fpHashValid = false;
+    gAny.incValid = false; gAny.incRangeActive = false; gAny.incAtlasGen = -1; gAny.incSceneGen = 0;
+    gAny.incNodeMap = null; gAny.incEdgeMap = null; gAny.incNodeArr = null; gAny.incEdgeArr = null; gAny.incEdgesByNode = null;
+    gAny.edgesPool = null; gAny.solidPool = null; gAny.textPlatePool = null; gAny.textPool = null;
+    gAny.deadQuadSlots = 0; gAny.lastA11yText = '';
+    glSegAnchor.clear();
     graphGl.ready = false; graphGl.contextLost = false;
-    (graphGl as any).screenDirty = true;
+    gAny.screenDirty = true;
   }
 
   function initGraphGl(): boolean {
@@ -1398,6 +1641,18 @@
     if (!bounds) { glSegAnchor.delete(key); return; }
     glSegAnchor.set(key, bounds);
   }
+  function expandGlSegBounds(key: string, data: Float32Array, len: number): void {
+    if (!len) return;
+    const b = glSegAnchor.get(key);
+    let minX = b ? b.minX : Infinity, minY = b ? b.minY : Infinity;
+    let maxX = b ? b.maxX : -Infinity, maxY = b ? b.maxY : -Infinity;
+    for (let i = 0; i < len; i += 8) {
+      const x = data[i], y = data[i + 1];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    glSegAnchor.set(key, { minX, minY, maxX, maxY });
+  }
   // Pick the anchor for `currentSegKey`. Text segments are sub-ranged per-glyph
   // batch, so the anchor is approximate there; it only has to be close.
   let currentSegKey = '';
@@ -1456,12 +1711,13 @@
     // rgb and alpha alike. A straight (1,1,1,a) tint leaves rgb at full
     // brightness when alpha < 1.
     const c: [number,number,number,number] = [alpha,alpha,alpha,alpha];
-    builder.pushVert(x, y, c, 0, 0);
-    builder.pushVert(x+w, y, c, 1, 0);
-    builder.pushVert(x+w, y+h, c, 1, 1);
-    builder.pushVert(x, y, c, 0, 0);
-    builder.pushVert(x+w, y+h, c, 1, 1);
-    builder.pushVert(x, y+h, c, 0, 1);
+    const u0 = tex.u0, v0 = tex.v0, u1 = tex.u1, v1 = tex.v1;
+    builder.pushVert(x, y, c, u0, v0);
+    builder.pushVert(x+w, y, c, u1, v0);
+    builder.pushVert(x+w, y+h, c, u1, v1);
+    builder.pushVert(x, y, c, u0, v0);
+    builder.pushVert(x+w, y+h, c, u1, v1);
+    builder.pushVert(x, y+h, c, u0, v1);
   }
 
   function ensureGraphGlReady(): boolean {
@@ -1487,14 +1743,16 @@
   function glRenderTexturedQuads(m: GraphCameraMapping, quads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>) {
     if (!graphGl.gl || !graphGl.prog || !quads.length) {
       // keep retained segment empty
-      if (graphGl.textSeg.data && graphGl.textSeg.data.length > 0) {
-        const b = new GlMeshBuilder();
-        glUploadSeg(graphGl.textSeg, graphGl.gl!, b, 'text-empty');
+      if (graphGl.textSeg.vertCount > 0) {
+        graphGl.textSeg.vertCount = 0;
+        graphGl.textSeg.key = 'text-empty';
+        glSegAnchor.delete('text');
       }
       graphGl.lastTextBatches = [];
       return;
     }
-    // Batch by texture but upload as one retained buffer (content-diffed / range-updated).
+    if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+    // Batch by texture and upload as one retained buffer (content-diffed / range-updated).
     const byTex = new Map<WebGLTexture, Array<any>>();
     const order: WebGLTexture[] = [];
     for (const q of quads) {
@@ -1502,7 +1760,8 @@
       if (!arr) { arr = []; byTex.set(q.tex.tex, arr); order.push(q.tex.tex); }
       arr.push(q);
     }
-    const b = new GlMeshBuilder();
+    const b = graphGl.textBuilder;
+    b.clear();
     const batches: Array<{tex: WebGLTexture; startVert: number; vertCount: number}> = [];
     for (const tex of order) {
       const arr = byTex.get(tex)!;
@@ -1514,44 +1773,85 @@
     glUploadSeg(graphGl.textSeg, graphGl.gl, b, 'text');
     graphGl.lastTextBatches = batches;
     if (!graphGl.textSeg.vbo || graphGl.textSeg.vertCount <= 0) return;
+    currentSegKey = 'text';
     for (const batch of batches) {
       glDrawPrepared(graphGl.gl, graphGl.prog!, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
     }
   }
 
   function glUploadSeg(seg: GlBufSeg, gl: WebGLRenderingContext, builder: GlMeshBuilder, key: string): boolean {
+    const view = builder.view();
+    const len = view.length;
+    if (len === 0) {
+      if (seg.key && seg.key !== key) glSegAnchor.delete(seg.key);
+      glSegAnchor.delete(key);
+      seg.vertCount = 0;
+      seg.key = key;
+      return false;
+    }
     noteGlSegBounds(key, builder);
-    const data = builder.toFloat32Array();
+    const dataBytes = view.byteLength;
+    const prevLen = seg.vertCount * 8;
     if (!seg.vbo) seg.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
-    if (seg.data && seg.gpuBytes >= data.byteLength && seg.data.length === data.length) {
+    if (seg.data && seg.data.length >= len && seg.gpuBytes >= dataBytes && prevLen === len) {
       // Retained buffer: find changed range and upload only that range.
       let first = -1;
       let last = -1;
       const prev = seg.data;
-      for (let i = 0; i < data.length; i++) {
-        if (data[i] !== prev[i]) { if (first === -1) first = i; last = i; }
+      for (let i = 0; i < len; i++) {
+        if (view[i] !== prev[i]) { if (first === -1) first = i; last = i; }
       }
       if (first === -1) {
         // Content identical - skip GPU upload, keep retained buffer.
         seg.key = key;
-        seg.vertCount = data.length / 8;
         return false;
       }
-      // Update only the changed float range.
-      gl.bufferSubData(gl.ARRAY_BUFFER, first * 4, data.subarray(first, last + 1));
-    } else if (seg.data && seg.gpuBytes >= data.byteLength) {
-      // Buffer is big enough but vertex count changed: upload used range and draw only vertCount.
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+      // Copy and upload only the changed float range.
+      prev.set(view.subarray(first, last + 1), first);
+      gl.bufferSubData(gl.ARRAY_BUFFER, first * 4, prev.subarray(first, last + 1));
+    } else if (seg.data && seg.data.length >= len && seg.gpuBytes >= dataBytes) {
+      // Buffer is big enough (spare capacity) and vertex count changed: copy and upload used range.
+      seg.data.set(view);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, seg.data.subarray(0, len));
     } else {
-      // Grow/reallocate retained GPU buffer.
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-      seg.gpuBytes = data.byteLength;
+      // Grow/reallocate retained GPU buffer geometrically so subsequent appends use bufferSubData.
+      let cap = Math.max(256, seg.data ? seg.data.length : 0);
+      while (cap < len) cap *= 2;
+      const next = new Float32Array(cap);
+      next.set(view);
+      gl.bufferData(gl.ARRAY_BUFFER, next, gl.DYNAMIC_DRAW);
+      seg.data = next;
+      seg.gpuBytes = next.byteLength;
     }
-    seg.data = data;
-    seg.vertCount = data.length / 8;
+    seg.vertCount = (len / 8) | 0;
     seg.key = key;
     return true;
+  }
+
+  function glAppendFloatsToSeg(seg: GlBufSeg, gl: WebGLRenderingContext, extra: Float32Array, extraLen: number, key: string): void {
+    if (extraLen <= 0) return;
+    const usedFloats = seg.vertCount * 8;
+    const needFloats = usedFloats + extraLen;
+    if (!seg.vbo) seg.vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+    const slice = extra.subarray(0, extraLen);
+    if (!seg.data || seg.data.length < needFloats || seg.gpuBytes < needFloats * 4) {
+      let cap = Math.max(512, seg.data ? seg.data.length : 0);
+      while (cap < needFloats) cap *= 2;
+      const next = new Float32Array(cap);
+      if (seg.data && usedFloats > 0) next.set(seg.data.subarray(0, usedFloats));
+      next.set(slice, usedFloats);
+      gl.bufferData(gl.ARRAY_BUFFER, next, gl.DYNAMIC_DRAW);
+      seg.data = next;
+      seg.gpuBytes = next.byteLength;
+    } else {
+      seg.data.set(slice, usedFloats);
+      gl.bufferSubData(gl.ARRAY_BUFFER, usedFloats * 4, slice);
+    }
+    seg.vertCount = (needFloats / 8) | 0;
+    seg.key = key;
+    expandGlSegBounds(key, extra, extraLen);
   }
 
   function glEnsureVbo(seg: {vbo: WebGLBuffer|null}, gl: WebGLRenderingContext): WebGLBuffer {
@@ -1559,94 +1859,221 @@
     return seg.vbo!;
   }
 
-  function graphGlSceneFingerprint() {
-    // Cheap numeric fingerprint of render-relevant state. Used to skip rebuilds on pan-only frames.
-    let h = 2166136261 >>> 0;
-    const mix = (v: number) => { h ^= (v | 0); h = Math.imul(h, 16777619) >>> 0; };
-    const mixStr = (s: any) => {
-      const str = s == null ? '' : String(s);
-      mix(str.length);
-      for (let i = 0; i < str.length; i++) {
-        h ^= str.charCodeAt(i);
-        h = Math.imul(h, 16777619) >>> 0;
-      }
-    };
-    const s = state.settings || ({} as any);
-    mix(state.nodes.length);
-    mix(state.edges.length);
-    mix((s.visibleRange?.start ?? -9999) | 0);
-    mix((s.visibleRange?.end ?? -9999) | 0);
-    mix(shouldShowLabels() ? 1 : 0);
-    mixStr(s.canvasBgColor || '');
-    mixStr(s.labelOutlineMode || '');
-    mixStr(s.labelOutlineColor || '');
-    mix(Number(s.labelOutlineWidth) || 0);
-    mixStr(s.gridMode || '');
-    mix((Number(s.gridSizeX) || 0) * 10);
-    mix((Number(s.gridSizeY) || 0) * 10);
-    mixStr(s.gridColor || '');
-    // The grid mesh is rebuilt from the geometry the SVG pass measured. On the
-    // first paint that geometry is still empty (the grid layer measures after
-    // the camera is applied), so include grid presence so the empty->ready
-    // transition forces a rebuild. Do NOT include pan-varying extents/line
-    // counts: grid changes every camera move and is rebuilt by the camera-only
-    // path anyway; including it would defeat the camera-only/FBO pan fast path
-    // and recreate point/edge buffers on every pan/zoom.
-    const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-    mix(grid ? 1 : -7);
-    mix((Number(s.edgeArrowScale) || 0) * 1000);
-    mix((renderScale || 1) * 1000);
-    // The floating render origin rebases every vertex into rawRenderX/Y space.
-    // It moves whenever the camera crosses an origin cell (Fit, pan, jump), and
-    // the node/edge world coordinates do NOT change when it does — so without
-    // this the "scene unchanged" fast path treated the rebase as a pure camera
-    // move and redrew stale vertices. At 1e6+ world coordinates those stale
-    // locals are huge and the whole scene vanished until an edit forced a
-    // rebuild (the large-coordinate render loss).
-    mix((Number(renderOriginX) || 0) | 0);
-    mix((Number(renderOriginY) || 0) | 0);
-    // graphDefaults affects node/edge visual resolution (weight viz, defaults, etc.)
-    try { mixStr(JSON.stringify(s.graphDefaults || {})); } catch { mixStr(String(s.graphDefaults || '')); }
-    // Selection is handled separately (fast selection-only path) to avoid full rebuilds.
-    // nodes
-    const nodes = state.nodes;
-    for (let i = 0; i < nodes.length; i++) {
+  const _fpF64 = new Float64Array(1);
+  const _fpU32 = new Uint32Array(_fpF64.buffer);
+  let _fpH1 = 0;
+  let _fpH2 = 0;
+
+  function _fpMixNum(v: any): void {
+    const n = typeof v === 'number' ? v : Number(v);
+    if ((n | 0) === n) {
+      // Tag 1 for 32-bit ints (-0 normalizes to 0); keeps ints disjoint from IEEE-754 pairs.
+      const iv = n | 0;
+      const h1 = Math.imul(_fpH1 ^ 1, 16777619) >>> 0;
+      const h2 = (Math.imul(_fpH2, 33) ^ 1) >>> 0;
+      _fpH1 = Math.imul(h1 ^ iv, 16777619) >>> 0;
+      _fpH2 = (Math.imul(h2, 33) ^ iv) >>> 0;
+      return;
+    }
+    if (!Number.isFinite(n)) {
+      _fpH1 = Math.imul(_fpH1 ^ 0x3c3c3c3c, 16777619) >>> 0;
+      _fpH2 = (Math.imul(_fpH2, 33) ^ 0x3c3c3c3c) >>> 0;
+      return;
+    }
+    _fpF64[0] = n;
+    const lo = _fpU32[0], hi = _fpU32[1];
+    let h1 = Math.imul(_fpH1 ^ 2, 16777619) >>> 0;
+    let h2 = (Math.imul(_fpH2, 33) ^ 2) >>> 0;
+    h1 = Math.imul(h1 ^ lo, 16777619) >>> 0;
+    h2 = (Math.imul(h2, 33) ^ lo) >>> 0;
+    _fpH1 = Math.imul(h1 ^ hi, 16777619) >>> 0;
+    _fpH2 = (Math.imul(h2, 33) ^ hi) >>> 0;
+  }
+
+  function _fpMixStr(s: any): void {
+    const str = typeof s === 'string' ? s : String(s);
+    const len = str.length;
+    let h1 = Math.imul(_fpH1 ^ len, 16777619) >>> 0;
+    let h2 = (Math.imul(_fpH2, 33) ^ len) >>> 0;
+    for (let k = 0; k < len; k++) {
+      const c = str.charCodeAt(k);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+    }
+    _fpH1 = h1;
+    _fpH2 = h2;
+  }
+
+  function graphGlHashNodesRange(nodes: any[], start: number, end: number, seedH1 = 2166136261, seedH2 = 5381): [number, number] {
+    _fpH1 = seedH1 >>> 0;
+    _fpH2 = seedH2 >>> 0;
+    for (let i = start; i < end; i++) {
       const n: any = nodes[i];
-      mixStr(n.id);
-      mix((Number(n.x) * 10) | 0);
-      mix((Number(n.y) * 10) | 0);
-      mix((Number(n.width ?? n.w ?? 50) * 10) | 0);
-      mix((Number(n.height ?? n.h ?? 50) * 10) | 0);
-      mixStr(n.shape); mixStr(n.color); mixStr(n.strokeColor); mixStr(n.strokeStyle);
-      mix((Number(n.strokeSize) || 0) * 10);
-      mixStr(n.label); mixStr(n.labelPosition); mixStr(n.labelColor); mixStr(n.labelFont);
-      mix((Number(n.labelSize) || 0) * 10);
+      let mask = 0;
+      if (n.id != null && n.id !== '') mask |= 1 << 19;
+      if (n.x != null) mask |= 1 << 17;
+      if (n.y != null) mask |= 1 << 18;
+      if (n.width != null) mask |= 1;
+      if (n.w != null) mask |= 2;
+      if (n.height != null) mask |= 4;
+      if (n.h != null) mask |= 8;
+      if (n.type) mask |= 16;
+      if (n.shape) mask |= 32;
+      if (n.color) mask |= 64;
+      if (n.strokeColor) mask |= 128;
+      if (n.strokeStyle) mask |= 256;
+      if (n.strokeSize != null) mask |= 512;
+      if (n.label != null && n.label !== '') mask |= 1024;
+      if (n.labelPosition) mask |= 2048;
+      if (n.labelColor) mask |= 4096;
+      if (n.labelFont) mask |= 8192;
+      if (n.labelSize != null) mask |= 16384;
+      if (n.order != null) mask |= 32768;
+      if (n.hidden) mask |= 65536;
+      _fpH1 = Math.imul(_fpH1 ^ mask, 16777619) >>> 0;
+      _fpH2 = (Math.imul(_fpH2, 33) ^ mask) >>> 0;
+      if (mask & (1 << 19)) _fpMixStr(n.id);
+      if (mask & (1 << 17)) _fpMixNum(n.x);
+      if (mask & (1 << 18)) _fpMixNum(n.y);
+      if (mask & 1023) {
+        if (mask & 1) _fpMixNum(n.width);
+        if (mask & 2) _fpMixNum(n.w);
+        if (mask & 4) _fpMixNum(n.height);
+        if (mask & 8) _fpMixNum(n.h);
+        if (mask & 16) _fpMixStr(n.type);
+        if (mask & 32) _fpMixStr(n.shape);
+        if (mask & 64) _fpMixStr(n.color);
+        if (mask & 128) _fpMixStr(n.strokeColor);
+        if (mask & 256) _fpMixStr(n.strokeStyle);
+        if (mask & 512) _fpMixNum(n.strokeSize);
+      }
+      if (mask & 1024) _fpMixStr(n.label);
+      if (mask & 30720) {
+        if (mask & 2048) _fpMixStr(n.labelPosition);
+        if (mask & 4096) _fpMixStr(n.labelColor);
+        if (mask & 8192) _fpMixStr(n.labelFont);
+        if (mask & 16384) _fpMixNum(n.labelSize);
+      }
+      if (mask & 32768) _fpMixNum(n.order);
     }
-    // edges
-    const edges = state.edges;
-    const fpVC: any = (typeof newVisualCache === 'function') ? newVisualCache() : null;
-    for (let i = 0; i < edges.length; i++) {
+    return [_fpH1 >>> 0, _fpH2 >>> 0];
+  }
+
+  function graphGlHashEdges(edges: any[]): [number, number] {
+    const len = edges.length;
+    _fpH1 = Math.imul((2166136261 >>> 0) ^ len, 16777619) >>> 0;
+    _fpH2 = (Math.imul(5381 >>> 0, 33) ^ len) >>> 0;
+    for (let i = 0; i < len; i++) {
       const e: any = edges[i];
-      // Everything edgeRenderStyle()/edgePath() read for the drawn geometry.
-      // Missing fields here meant a style edit matched the previous fingerprint,
-      // so the retained buffers were reused and the change never reached the
-      // canvas until some unrelated edit forced a rebuild.
-      const v: any = edgeRenderStyleC ? edgeRenderStyleC(e, fpVC) : edgeRenderStyle(e);
-      mixStr(e.id); mixStr(e.from); mixStr(e.to);
-      mixStr(e.direction); mixStr(e.directed ? 1 : 0);
-      mixStr(v.color); mixStr(v.strokeStyle); mix((Number(v.strokeSize) || 0) * 10);
-      mixStr(v.label); mixStr(v.labelColor); mix((Number(v.labelSize) || 0) * 10); mixStr(v.labelFont);
-      mixStr(e.label); mix((Number(e.weight) || 0) * 1000);
-      mix((Number(v.arrowSize) || 0) * 10);
-      mixStr(e.type);
+      let mask = 0;
+      if (e.id != null && e.id !== '') mask |= 1 << 13;
+      if (e.from != null && e.from !== '') mask |= 1 << 14;
+      if (e.to != null && e.to !== '') mask |= 1 << 15;
+      if (e.direction) mask |= 1;
+      if (e.directed) mask |= 2;
+      if (e.type) mask |= 4;
+      if (e.color) mask |= 8;
+      if (e.strokeStyle) mask |= 16;
+      if (e.strokeSize != null && e.strokeSize !== '') mask |= 32;
+      if (e.arrowSize != null && e.arrowSize !== '') mask |= 64;
+      if (e.label != null && e.label !== '') mask |= 128;
+      if (e.labelColor) mask |= 256;
+      if (e.labelSize != null && e.labelSize !== '') mask |= 512;
+      if (e.labelFont) mask |= 1024;
+      if (e.weight != null && e.weight !== '') mask |= 2048;
+      if (e.hidden) mask |= 4096;
+      _fpH1 = Math.imul(_fpH1 ^ mask, 16777619) >>> 0;
+      _fpH2 = (Math.imul(_fpH2, 33) ^ mask) >>> 0;
+      if (mask & (1 << 13)) _fpMixStr(e.id);
+      if (mask & (1 << 14)) _fpMixStr(e.from);
+      if (mask & (1 << 15)) _fpMixStr(e.to);
+      if (mask & 4093) {
+        if (mask & 1) _fpMixStr(e.direction);
+        if (mask & 4) _fpMixStr(e.type);
+        if (mask & 8) _fpMixStr(e.color);
+        if (mask & 16) _fpMixStr(e.strokeStyle);
+        if (mask & 32) _fpMixNum(e.strokeSize);
+        if (mask & 64) _fpMixNum(e.arrowSize);
+        if (mask & 128) _fpMixStr(e.label);
+        if (mask & 256) _fpMixStr(e.labelColor);
+        if (mask & 512) _fpMixNum(e.labelSize);
+        if (mask & 1024) _fpMixStr(e.labelFont);
+        if (mask & 2048) _fpMixStr(e.weight);
+      }
     }
-    // Zoom/pan: camera-only fast path handles uniform+grid; do NOT rebuild scene geometry on zoom.
-    // Draft overlays (edge draft / selection draft) are NOT part of this key:
-    // they only affect the overlay segment, which has a draft-only fast path in
-    // graphGlRender. Mixing them in here forced a full O(N+E) scene rebuild on
-    // every pointermove of a rubber-band/lasso/edge-draft drag.
-    // camera/viewport keys are handled separately (pan fast path)
-        return (h >>> 0).toString(36) + ':' + nodes.length + ':' + edges.length;
+    return [_fpH1 >>> 0, _fpH2 >>> 0];
+  }
+
+  // Tracks clean tail-only node appends (addNode / addNodeFromMatrix) across
+  // pushHistory + queueRender so graphGlRender can extend the previous prefix
+  // hash in O(added) instead of re-hashing all existing nodes and edges. Any
+  // intervening style/document/graph revision or array change invalidates it.
+  function beginGraphGlNodesAppend(prevLen: number): boolean {
+    if (!isWebglBackendActive()) return false;
+    const gAny: any = graphGl as any;
+    const curDocRev = typeof documentRev !== 'undefined' ? documentRev : 0;
+    const curStyleRev = typeof styleRev !== 'undefined' ? styleRev : 0;
+    const baseN = typeof gAny.lastFpNodeCount === 'number' ? gAny.lastFpNodeCount : -1;
+    const pending = gAny.fpCleanAppendCount || 0;
+    if (baseN > 0 && prevLen === baseN + pending
+      && state.nodes === gAny.fpNodesRef && state.edges === gAny.fpEdgesRef
+      && state.edges.length === gAny.lastFpEdgeCount
+      && curDocRev === gAny.fpDocRev && curStyleRev === gAny.fpStyleRev && graphRev === gAny.fpGraphRev) {
+      gAny._appendExpectDoc = curDocRev + 1;
+      gAny._appendExpectStyle = curStyleRev + 1;
+      gAny._appendExpectGraph = graphRev;
+      gAny._appendExpectPrevLen = prevLen;
+      gAny._appendExpectBaseN = baseN;
+      return true;
+    }
+    gAny.fpCleanAppendCount = 0;
+    return false;
+  }
+
+  function endGraphGlNodesAppend(added: number): void {
+    const gAny: any = graphGl as any;
+    const curDocRev = typeof documentRev !== 'undefined' ? documentRev : 0;
+    const curStyleRev = typeof styleRev !== 'undefined' ? styleRev : 0;
+    if (added > 0
+      && gAny.lastFpNodeCount === gAny._appendExpectBaseN
+      && state.nodes === gAny.fpNodesRef && state.edges === gAny.fpEdgesRef
+      && state.nodes.length === gAny._appendExpectPrevLen + added
+      && state.edges.length === gAny.lastFpEdgeCount
+      && curDocRev === gAny._appendExpectDoc && curStyleRev === gAny._appendExpectStyle && graphRev === gAny._appendExpectGraph) {
+      gAny.fpCleanAppendCount = (gAny.fpCleanAppendCount || 0) + added;
+      gAny.fpDocRev = curDocRev;
+      gAny.fpStyleRev = curStyleRev;
+      gAny.fpGraphRev = graphRev;
+    } else {
+      gAny.fpCleanAppendCount = 0;
+    }
+  }
+
+  function graphGlSettingsKeys(showLabels: boolean, nodePointMode: boolean): { nodeSettingsKey: string; edgeSettingsKey: string } {
+    const s = state.settings || ({} as any);
+    const vr = s.visibleRange || { start: -1, end: -1 };
+    // Include grid presence (not pan-varying extents/line counts) so the
+    // initial empty->ready transition triggers a rebuild while pans reuse it.
+    const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+    // Include exact renderOriginX/Y and renderScale so floating-origin rebases
+    // (Fit / pan across 1e6 cells) always invalidate retained meshes.
+    const common = `${vr.start ?? -9999}|${vr.end ?? -9999}|${showLabels ? 1 : 0}|${nodePointMode ? 'P' : 'N'}|${s.canvasBgColor || ''}|${s.labelOutlineMode || ''}|${s.labelOutlineColor || ''}|${Number(s.labelOutlineWidth) || 0}|${s.gridMode || ''}|${(Number(s.gridSizeX) || 0) * 10}|${(Number(s.gridSizeY) || 0) * 10}|${s.gridColor || ''}|${grid ? 1 : -7}|${renderScale || 1}|${Number(renderOriginX) || 0}|${Number(renderOriginY) || 0}`;
+    // styleFingerprint covers graphDefaults (labelsPolicy, labelOutline*,
+    // edgeWeight*), node/edge defaults, and all per-type style maps — so once
+    // settings keys match, raw node/edge fields uniquely determine resolved style.
+    const nodeStyle = typeof styleFingerprint === 'function' ? styleFingerprint('node') : '';
+    const edgeStyle = typeof styleFingerprint === 'function' ? styleFingerprint('edge') : '';
+    return {
+      nodeSettingsKey: `${common}|${nodeStyle}`,
+      edgeSettingsKey: `${common}|${Number(s.edgeArrowScale) || 0}|${edgeStyle}`,
+    };
+  }
+
+  function graphGlSceneFingerprint() {
+    const { nodeSettingsKey, edgeSettingsKey } = graphGlSettingsKeys(shouldShowLabels(), false);
+    const [nh1, nh2] = graphGlHashNodesRange(state.nodes, 0, state.nodes.length);
+    const [eh1, eh2] = graphGlHashEdges(state.edges);
+    return `${nh1.toString(36)}-${nh2.toString(36)}-${eh1.toString(36)}-${eh2.toString(36)}:${state.nodes.length}:${state.edges.length}|${nodeSettingsKey}|${edgeSettingsKey}`;
   }
 
 
@@ -1745,42 +2172,50 @@
     // Draw retained scene into FBO (grid excluded - drawn live on top/below as needed).
     gl.useProgram(prog.prog);
     const pointMode = !!(graphGl as any).lastPointMode;
-    // edges
+    // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
+    if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
+      currentSegKey = 'edges-sel';
+      glDrawPrepared(gl, prog, graphGl.edgeSelSeg.vbo, graphGl.edgeSelSeg.vertCount, fboM, false, null, 0, gl.TRIANGLES, 1);
+    }
     if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
+      currentSegKey = pointMode ? 'edges-lines' : 'edges';
       glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, fboM, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
     }
     if (pointMode) {
       if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
         const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (graphGl.lastDpr || 1))));
+        currentSegKey = 'nodes-points';
         glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null, 0, gl.POINTS, psize);
       }
     } else {
       if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
-        const nodeCount = graphGl.lastNodeCount;
+        const slotCount = graphGl.lastQuadSlotCount;
         const quadTexBySlot = graphGl.lastQuadTexBySlot;
         const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
         let i = 0;
-        while (i < nodeCount) {
+        while (i < slotCount) {
           const tex = quadTexBySlot[i];
           if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
           let j = i + 1;
-          while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
+          while (j < slotCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
           const startVert = i * 6;
           const vertCount = (j - i) * 6;
+          currentSegKey = 'node-quads';
           glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, fboM, true, tex, startVert);
           i = j;
         }
       }
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null);
+      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) { currentSegKey = 'nodes-solid'; glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null); }
       const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
-      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, fboM, false, null);
+      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, fboM, false, null); }
       if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
         for (const batch of graphGl.lastTextBatches) {
+          currentSegKey = 'text';
           glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, fboM, true, batch.tex, batch.startVert);
         }
       }
     }
-    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, fboM, false, null);
+    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, fboM, false, null); }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     // Restore screen viewport (FBO render changed it).
@@ -1896,7 +2331,11 @@
     const pointMode = !!(graphGl as any).lastPointMode;
     // grid
     if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
-    // edges
+    // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
+    if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
+      currentSegKey = 'edges-sel';
+      glDrawPrepared(gl, prog, graphGl.edgeSelSeg.vbo, graphGl.edgeSelSeg.vertCount, m, false, null, 0, gl.TRIANGLES, 1);
+    }
     if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
       currentSegKey = pointMode ? 'edges-lines' : 'edges';
       glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
@@ -1911,15 +2350,15 @@
     } else {
       // node atlas quads
       if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
-        const nodeCount = graphGl.lastNodeCount;
+        const slotCount = graphGl.lastQuadSlotCount;
         const quadTexBySlot = graphGl.lastQuadTexBySlot;
         const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
         let i = 0;
-        while (i < nodeCount) {
+        while (i < slotCount) {
           const tex = quadTexBySlot[i];
           if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
           let j = i + 1;
-          while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
+          while (j < slotCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
           const startVert = i * 6;
           const vertCount = (j - i) * 6;
           currentSegKey = 'node-quads';
@@ -2011,9 +2450,681 @@
     }
   }
 
+  const SOLID_RECT_RING_FLOATS = 48; // 6 verts * 8 floats reserved for plain-rect selection ring
+  function writeRectSelRingFloats(out: Float32Array, off: number, cx: number, cy: number, w: number, h: number, active: boolean): void {
+    if (!active) {
+      // Collapse degenerate vertices onto the node center (not 0,0) so segment
+      // anchor bounds stay accurate at large floating-origin coordinates.
+      let k = off;
+      for (let i = 0; i < 6; i++) {
+        out[k++]=cx; out[k++]=cy; out[k++]=0; out[k++]=0; out[k++]=0; out[k++]=0; out[k++]=0; out[k++]=0;
+      }
+      return;
+    }
+    const c = parseCssColorToRgba('rgba(34,211,238,0.95)', '#22d3ee');
+    const hw = (w * SEL_RING_SCALE) / 2, hh = (h * SEL_RING_SCALE) / 2;
+    const x0 = cx - hw, y0 = cy - hh, x1 = cx + hw, y1 = cy + hh;
+    const r = c[0], g = c[1], b = c[2], a = c[3];
+    let k = off;
+    out[k++]=x0; out[k++]=y0; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+    out[k++]=x1; out[k++]=y0; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+    out[k++]=x1; out[k++]=y1; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+    out[k++]=x0; out[k++]=y0; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+    out[k++]=x1; out[k++]=y1; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+    out[k++]=x0; out[k++]=y1; out[k++]=r; out[k++]=g; out[k++]=b; out[k++]=a; out[k++]=0; out[k++]=0;
+  }
+
+  function nodeLabelPlacement(v: any, p: {x:number;y:number}, rs: number) {
+    let anchor = 'middle', baseline = 'middle';
+    let lx = 0, ly = 0;
+    const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * rs;
+    if (v.labelPosition === 'top') { ly = -offset; baseline = 'auto'; }
+    else if (v.labelPosition === 'bottom') { ly = offset; baseline = 'hanging'; }
+    else if (v.labelPosition === 'left') { lx = -offset; anchor = 'end'; }
+    else if (v.labelPosition === 'right') { lx = offset; anchor = 'start'; }
+    return { tx: p.x + lx, ty: p.y + ly, anchor, baseline };
+  }
+
+  function pushNodeLabelPlate(b: GlMeshBuilder, n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): void {
+    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    const fontSizeRS = fontSizeScreen * inv;
+    const dpr = (m as any).dpr || graphGl.lastDpr || 1;
+    const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
+    const fontFamily = v.labelFont || 'Inter, sans-serif';
+    const labelColor = v.labelColor || '#f8fafc';
+    const outlineWRS = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * inv;
+    const { tx, ty, anchor, baseline } = nodeLabelPlacement(v, p, rs);
+    const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
+    if (!tex) return;
+    const platePad = Math.max(2 * rs, outlineWRS * 0.8);
+    const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
+    const plateH = fontSizeRS * 1.12 + platePad;
+    let px = tx - plateW / 2, py = ty - plateH / 2;
+    if (anchor === 'start') px = tx - platePad;
+    else if (anchor === 'end') px = tx - plateW + platePad;
+    if (baseline === 'auto') py = ty - plateH + fontSizeRS * 0.2;
+    else if (baseline === 'hanging') py = ty - fontSizeRS * 0.2;
+    b.pushRect(px + plateW / 2, py + plateH / 2, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+  }
+
+  // --- Incremental retained-mesh pools (shared by edges, solid nodes, text plates, and labels) ---
+  function glCollapseVerts(data: Float32Array, off: number, floatCount: number, ax: number, ay: number): void {
+    const cx = Number.isFinite(ax) ? ax : 0;
+    const cy = Number.isFinite(ay) ? ay : 0;
+    const end = off + floatCount;
+    for (let k = off; k < end; k += 8) {
+      data[k] = cx; data[k + 1] = cy;
+      data[k + 2] = 0; data[k + 3] = 0; data[k + 4] = 0; data[k + 5] = 0;
+      data[k + 6] = 0; data[k + 7] = 0;
+    }
+  }
+
+  function glUploadCoalescedRanges(gl: WebGLRenderingContext, data: Float32Array, pairs: number[], gapFloats: number): void {
+    const pLen = pairs.length;
+    if (pLen === 0) return;
+    if (pLen === 2) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, pairs[0] * 4, data.subarray(pairs[0], pairs[1]));
+      return;
+    }
+    const count = pLen >> 1;
+    // Insertion sort in place on tiny dirty lists; otherwise index sort.
+    const order = new Int32Array(count);
+    for (let i = 0; i < count; i++) order[i] = i;
+    order.sort((a, b) => pairs[a << 1] - pairs[b << 1]);
+    let rs = pairs[order[0] << 1];
+    let re = pairs[(order[0] << 1) + 1];
+    for (let i = 1; i < count; i++) {
+      const idx = order[i] << 1;
+      const s = pairs[idx], e = pairs[idx + 1];
+      if (s <= re + gapFloats) {
+        if (e > re) re = e;
+      } else {
+        gl.bufferSubData(gl.ARRAY_BUFFER, rs * 4, data.subarray(rs, re));
+        rs = s; re = e;
+      }
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, rs * 4, data.subarray(rs, re));
+  }
+
+  function glUploadCoalescedSlots(gl: WebGLRenderingContext, data: Float32Array, slots: number[], floatsPerSlot: number, gapSlots = 16): void {
+    const n = slots.length;
+    if (n === 0) return;
+    if (n > 1) slots.sort((a, b) => a - b);
+    let rs = slots[0], re = slots[0];
+    for (let i = 1; i < n; i++) {
+      const s = slots[i];
+      if (s <= re + gapSlots) {
+        if (s > re) re = s;
+      } else {
+        const sf = rs * floatsPerSlot, ef = (re + 1) * floatsPerSlot;
+        gl.bufferSubData(gl.ARRAY_BUFFER, sf * 4, data.subarray(sf, ef));
+        rs = s; re = s;
+      }
+    }
+    const sf = rs * floatsPerSlot, ef = (re + 1) * floatsPerSlot;
+    gl.bufferSubData(gl.ARRAY_BUFFER, sf * 4, data.subarray(sf, ef));
+  }
+
+  type GlSlotEntry = { off: number; len: number; cap: number; ax: number; ay: number };
+  class GlSlotPool {
+    entries = new Map<string, GlSlotEntry>();
+    usedFloats = 0;
+    deadFloats = 0;
+    needFullUpload = false;
+    bulkMode = false;
+    dirty: number[] = [];
+    private key: string;
+    constructor(key: string) { this.key = key; }
+    clear(seg: GlBufSeg): void {
+      this.entries.clear();
+      this.usedFloats = 0;
+      this.deadFloats = 0;
+      this.needFullUpload = false;
+      this.bulkMode = false;
+      this.dirty.length = 0;
+      seg.vertCount = 0;
+      glSegAnchor.delete(this.key);
+    }
+    beginBulk(seg: GlBufSeg): void {
+      this.clear(seg);
+      this.bulkMode = true;
+    }
+    endBulk(): void {
+      this.bulkMode = false;
+      this.dirty.length = 0;
+      if (!this.needFullUpload && this.usedFloats > 0) this.dirty.push(0, this.usedFloats);
+    }
+    set(seg: GlBufSeg, id: string, src: Float32Array, len: number, ax: number, ay: number): void {
+      if (len <= 0) { this.remove(seg, id); return; }
+      const cx = Number.isFinite(ax) ? ax : 0;
+      const cy = Number.isFinite(ay) ? ay : 0;
+      if (!seg.data) {
+        let cap = 1024;
+        while (cap < len) cap *= 2;
+        seg.data = new Float32Array(cap);
+        this.needFullUpload = true;
+      }
+      const prev = this.entries.get(id);
+      if (prev && len <= prev.cap) {
+        const d = seg.data;
+        d.set(src.subarray(0, len), prev.off);
+        if (len < prev.cap) glCollapseVerts(d, prev.off + len, prev.cap - len, cx, cy);
+        prev.len = len; prev.ax = cx; prev.ay = cy;
+        if (!this.needFullUpload) this.dirty.push(prev.off, prev.off + prev.cap);
+        expandGlSegBounds(this.key, src, len);
+        return;
+      }
+      if (prev) {
+        glCollapseVerts(seg.data, prev.off, prev.cap, prev.ax, prev.ay);
+        if (!this.needFullUpload) this.dirty.push(prev.off, prev.off + prev.cap);
+        this.deadFloats += prev.cap;
+      }
+      const off = this.usedFloats;
+      const need = off + len;
+      if (seg.data.length < need) {
+        let cap = Math.max(1024, seg.data.length);
+        while (cap < need) cap *= 2;
+        const next = new Float32Array(cap);
+        if (off > 0) next.set(seg.data.subarray(0, off));
+        seg.data = next;
+        this.needFullUpload = true;
+        this.dirty.length = 0;
+      }
+      seg.data.set(src.subarray(0, len), off);
+      this.usedFloats = need;
+      this.entries.set(id, { off, len, cap: len, ax: cx, ay: cy });
+      if (!this.needFullUpload && !this.bulkMode) this.dirty.push(off, need);
+      expandGlSegBounds(this.key, src, len);
+    }
+    remove(seg: GlBufSeg, id: string): void {
+      const prev = this.entries.get(id);
+      if (!prev) return;
+      this.entries.delete(id);
+      if (seg.data) {
+        glCollapseVerts(seg.data, prev.off, prev.cap, prev.ax, prev.ay);
+        if (!this.needFullUpload) this.dirty.push(prev.off, prev.off + prev.cap);
+      }
+      this.deadFloats += prev.cap;
+    }
+    flush(seg: GlBufSeg, gl: WebGLRenderingContext): void {
+      seg.key = this.key;
+      if (this.entries.size === 0 || this.usedFloats === 0) {
+        this.usedFloats = 0; this.deadFloats = 0;
+        this.dirty.length = 0; this.needFullUpload = false;
+        seg.vertCount = 0;
+        glSegAnchor.delete(this.key);
+        return;
+      }
+      seg.vertCount = (this.usedFloats / 8) | 0;
+      const data = seg.data;
+      if (!data) return;
+      if (!seg.vbo) { seg.vbo = gl.createBuffer(); this.needFullUpload = true; }
+      if (seg.gpuBytes < data.byteLength) this.needFullUpload = true;
+      if (this.needFullUpload) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+        seg.gpuBytes = data.byteLength;
+        this.needFullUpload = false;
+        this.dirty.length = 0;
+      } else if (this.dirty.length > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+        glUploadCoalescedRanges(gl, data, this.dirty, 256);
+        this.dirty.length = 0;
+      }
+    }
+    needsCompact(): boolean {
+      return this.deadFloats > 8192 && this.deadFloats * 2 > this.usedFloats;
+    }
+  }
+
+  function writeTextQuadFloats(out: Float32Array, off: number, tex: TextTex, cx: number, cy: number, anchor: string, baseline: string, scale: number, alpha = 1): void {
+    const w = tex.w * scale;
+    const h = tex.h * scale;
+    const pad = tex.pad * scale;
+    let x = cx - w / 2;
+    if (anchor === 'start' || anchor === 'left') x = cx - pad;
+    else if (anchor === 'end' || anchor === 'right') x = cx - w + pad;
+    let y = cy - h / 2;
+    if (baseline === 'auto' || baseline === 'alphabetic' || baseline === 'bottom') y = cy - h / 2 - tex.fontPx * 0.15 * scale;
+    else if (baseline === 'hanging' || baseline === 'top') y = cy - h / 2 + tex.fontPx * 0.15 * scale;
+    const u0 = tex.u0, v0 = tex.v0, u1 = tex.u1, v1 = tex.v1;
+    let k = off;
+    out[k++]=x;   out[k++]=y;   out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u0; out[k++]=v0;
+    out[k++]=x+w; out[k++]=y;   out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u1; out[k++]=v0;
+    out[k++]=x+w; out[k++]=y+h; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u1; out[k++]=v1;
+    out[k++]=x;   out[k++]=y;   out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u0; out[k++]=v0;
+    out[k++]=x+w; out[k++]=y+h; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u1; out[k++]=v1;
+    out[k++]=x;   out[k++]=y+h; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u0; out[k++]=v1;
+  }
+
+  class GlTextPool {
+    keyToSlot = new Map<string, number>();
+    slotTex: Array<WebGLTexture | null> = [];
+    slotCount = 0;
+    deadSlots = 0;
+    dirtySlots: number[] = [];
+    needFullUpload = false;
+    batchesDirty = false;
+    clear(seg: GlBufSeg): void {
+      this.keyToSlot.clear();
+      this.slotTex.length = 0;
+      this.slotCount = 0;
+      this.deadSlots = 0;
+      this.dirtySlots.length = 0;
+      this.needFullUpload = false;
+      this.batchesDirty = true;
+      seg.vertCount = 0;
+      seg.key = 'text-empty';
+      glSegAnchor.delete('text');
+      graphGl.lastTextBatches = [];
+    }
+    set(seg: GlBufSeg, key: string, tex: TextTex, cx: number, cy: number, anchor: string, baseline: string, scale: number, alpha = 1): void {
+      let slot = this.keyToSlot.get(key);
+      if (slot === undefined) {
+        slot = this.slotCount++;
+        this.keyToSlot.set(key, slot);
+        this.slotTex.push(null);
+      }
+      const needFloats = this.slotCount * 48;
+      if (!seg.data || seg.data.length < needFloats) {
+        let cap = Math.max(64 * 48, seg.data ? seg.data.length : 0);
+        while (cap < needFloats) cap *= 2;
+        const next = new Float32Array(cap);
+        if (seg.data && (this.slotCount - 1) > 0) next.set(seg.data.subarray(0, (this.slotCount - 1) * 48));
+        seg.data = next;
+        this.needFullUpload = true;
+        this.dirtySlots.length = 0;
+      }
+      const off = slot * 48;
+      writeTextQuadFloats(seg.data, off, tex, cx, cy, anchor, baseline, scale, alpha);
+      expandGlSegBounds('text', seg.data.subarray(off, off + 48), 48);
+      if (this.slotTex[slot] !== tex.tex) {
+        this.slotTex[slot] = tex.tex;
+        this.batchesDirty = true;
+      }
+      if (!this.needFullUpload) this.dirtySlots.push(slot);
+    }
+    remove(key: string): void {
+      const slot = this.keyToSlot.get(key);
+      if (slot === undefined) return;
+      this.keyToSlot.delete(key);
+      if (this.slotTex[slot] !== null) {
+        this.slotTex[slot] = null;
+        this.batchesDirty = true;
+      }
+      this.deadSlots++;
+    }
+    loadGrouped(seg: GlBufSeg, gl: WebGLRenderingContext, quads: Array<{key: string; tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>): void {
+      this.clear(seg);
+      if (!quads.length) return;
+      const byTex = new Map<WebGLTexture, Array<any>>();
+      const order: WebGLTexture[] = [];
+      for (let i = 0; i < quads.length; i++) {
+        const q = quads[i];
+        let arr = byTex.get(q.tex.tex);
+        if (!arr) { arr = []; byTex.set(q.tex.tex, arr); order.push(q.tex.tex); }
+        arr.push(q);
+      }
+      const total = quads.length;
+      const needFloats = total * 48;
+      if (!seg.data || seg.data.length < needFloats) {
+        let cap = Math.max(64 * 48, seg.data ? seg.data.length : 0);
+        while (cap < needFloats) cap *= 2;
+        seg.data = new Float32Array(cap);
+        this.needFullUpload = true;
+      }
+      const data = seg.data;
+      const batches: Array<{tex: WebGLTexture; startVert: number; vertCount: number}> = [];
+      let slot = 0;
+      for (let oi = 0; oi < order.length; oi++) {
+        const tex = order[oi];
+        const arr = byTex.get(tex)!;
+        const startVert = slot * 6;
+        for (let ai = 0; ai < arr.length; ai++) {
+          const q = arr[ai];
+          const off = slot * 48;
+          writeTextQuadFloats(data, off, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
+          this.keyToSlot.set(q.key, slot);
+          this.slotTex.push(tex);
+          slot++;
+        }
+        batches.push({ tex, startVert, vertCount: arr.length * 6 });
+      }
+      this.slotCount = slot;
+      this.batchesDirty = false;
+      seg.vertCount = slot * 6;
+      seg.key = 'text';
+      expandGlSegBounds('text', data, needFloats);
+      if (!seg.vbo) { seg.vbo = gl.createBuffer(); this.needFullUpload = true; }
+      gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+      if (this.needFullUpload || seg.gpuBytes < data.byteLength) {
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+        seg.gpuBytes = data.byteLength;
+        this.needFullUpload = false;
+      } else {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, needFloats));
+      }
+      this.dirtySlots.length = 0;
+      graphGl.lastTextBatches = batches;
+    }
+    flush(seg: GlBufSeg, gl: WebGLRenderingContext): void {
+      if (this.keyToSlot.size === 0 || this.slotCount === 0) {
+        this.clear(seg);
+        return;
+      }
+      seg.vertCount = this.slotCount * 6;
+      seg.key = 'text';
+      const data = seg.data;
+      if (data) {
+        if (!seg.vbo) { seg.vbo = gl.createBuffer(); this.needFullUpload = true; }
+        if (seg.gpuBytes < data.byteLength) this.needFullUpload = true;
+        if (this.needFullUpload) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+          seg.gpuBytes = data.byteLength;
+          this.needFullUpload = false;
+          this.dirtySlots.length = 0;
+        } else if (this.dirtySlots.length > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo);
+          glUploadCoalescedSlots(gl, data, this.dirtySlots, 48, 16);
+          this.dirtySlots.length = 0;
+        }
+      }
+      if (this.batchesDirty) {
+        const batches: Array<{tex: WebGLTexture; startVert: number; vertCount: number}> = [];
+        const sc = this.slotCount;
+        const st = this.slotTex;
+        let i = 0;
+        while (i < sc) {
+          const tex = st[i];
+          if (!tex) { i++; continue; }
+          let j = i + 1;
+          while (j < sc && st[j] === tex) j++;
+          batches.push({ tex, startVert: i * 6, vertCount: (j - i) * 6 });
+          i = j;
+        }
+        graphGl.lastTextBatches = batches;
+        this.batchesDirty = false;
+      }
+    }
+    needsCompact(): boolean {
+      return (this.deadSlots > 128 && this.deadSlots * 2 > this.slotCount)
+        || (graphGl.lastTextBatches.length > 24 && this.keyToSlot.size > 64);
+    }
+  }
+
+  type GlIncNodeRec = {
+    id: string;
+    slot: number;
+    // Last-painted primitive/string fields for exact, hash-free diffing.
+    x: any; y: any; width: any; w: any; height: any; h: any; shape: any; type: any;
+    selRing: boolean; color: any; strokeColor: any; strokeStyle: any; strokeSize: any;
+    label: any; labelPosition: any; labelColor: any; labelFont: any; labelSize: any;
+    seq: number;
+    seen: number;
+  };
+  type GlIncEdgeRec = {
+    id: string;
+    from: string;
+    to: string;
+    lane: number; directed: any; direction: any; rawFrom: any; rawTo: any;
+    arrowSize: any; strokeSize: any; type: any;
+    selBulk: boolean; color: any; strokeStyle: any;
+    label: any; weight: any; labelColor: any; labelSize: any; labelFont: any;
+    d: any;
+    v: any;
+    seq: number;
+    seen: number;
+  };
+
+  function makeIncNodeRec(id: string, slot: number, n: any, selRing: boolean, seq: number): GlIncNodeRec {
+    return {
+      id, slot,
+      x: n.x, y: n.y, width: n.width, w: n.w, height: n.height, h: n.h, shape: n.shape, type: n.type,
+      selRing, color: n.color, strokeColor: n.strokeColor, strokeStyle: n.strokeStyle, strokeSize: n.strokeSize,
+      label: n.label, labelPosition: n.labelPosition, labelColor: n.labelColor, labelFont: n.labelFont, labelSize: n.labelSize,
+      seq, seen: 0,
+    };
+  }
+  function stampIncNodeRec(rec: GlIncNodeRec, n: any, selRing: boolean): void {
+    rec.x = n.x; rec.y = n.y; rec.width = n.width; rec.w = n.w; rec.height = n.height; rec.h = n.h; rec.shape = n.shape; rec.type = n.type;
+    rec.selRing = selRing; rec.color = n.color; rec.strokeColor = n.strokeColor; rec.strokeStyle = n.strokeStyle; rec.strokeSize = n.strokeSize;
+    rec.label = n.label; rec.labelPosition = n.labelPosition; rec.labelColor = n.labelColor; rec.labelFont = n.labelFont; rec.labelSize = n.labelSize;
+  }
+  function incNodeGeomChanged(rec: GlIncNodeRec, n: any): boolean {
+    return rec.x !== n.x || rec.y !== n.y || rec.width !== n.width || rec.w !== n.w
+      || rec.height !== n.height || rec.h !== n.h || rec.shape !== n.shape || rec.type !== n.type;
+  }
+  function diffIncNodeRec(rec: GlIncNodeRec, n: any, selRing: boolean): number {
+    if (rec.x !== n.x || rec.y !== n.y || rec.width !== n.width || rec.w !== n.w
+      || rec.height !== n.height || rec.h !== n.h || rec.shape !== n.shape || rec.type !== n.type) {
+      return 7;
+    }
+    let flags = 0;
+    if (rec.selRing !== selRing || rec.color !== n.color || rec.strokeColor !== n.strokeColor
+      || rec.strokeStyle !== n.strokeStyle || rec.strokeSize !== n.strokeSize) {
+      flags |= 2;
+    }
+    if (rec.label !== n.label || rec.labelPosition !== n.labelPosition || rec.labelColor !== n.labelColor
+      || rec.labelFont !== n.labelFont || rec.labelSize !== n.labelSize) {
+      flags |= 4;
+    }
+    return flags;
+  }
+  function makeIncEdgeRec(id: string, from: string, to: string, e: any, lane: number, selBulk: boolean, d: any, v: any, seq: number): GlIncEdgeRec {
+    return {
+      id, from, to,
+      lane, directed: e.directed, direction: e.direction, rawFrom: e.from, rawTo: e.to,
+      arrowSize: e.arrowSize, strokeSize: e.strokeSize, type: e.type,
+      selBulk, color: e.color, strokeStyle: e.strokeStyle,
+      label: e.label, weight: e.weight, labelColor: e.labelColor, labelSize: e.labelSize, labelFont: e.labelFont,
+      d, v, seq, seen: 0,
+    };
+  }
+  function stampIncEdgeRec(rec: GlIncEdgeRec, e: any, lane: number, selBulk: boolean): void {
+    rec.lane = lane; rec.directed = e.directed; rec.direction = e.direction; rec.rawFrom = e.from; rec.rawTo = e.to;
+    rec.arrowSize = e.arrowSize; rec.strokeSize = e.strokeSize; rec.type = e.type;
+    rec.selBulk = selBulk; rec.color = e.color; rec.strokeStyle = e.strokeStyle;
+    rec.label = e.label; rec.weight = e.weight; rec.labelColor = e.labelColor; rec.labelSize = e.labelSize; rec.labelFont = e.labelFont;
+  }
+  function diffIncEdgeRec(rec: GlIncEdgeRec, e: any, lane: number, selBulk: boolean): number {
+    let flags = 0;
+    const sharedChanged = rec.directed !== e.directed || rec.direction !== e.direction
+      || rec.arrowSize !== e.arrowSize || rec.strokeSize !== e.strokeSize || rec.type !== e.type;
+    if (sharedChanged) flags |= 3;
+    else {
+      if (rec.lane !== lane || rec.rawFrom !== e.from || rec.rawTo !== e.to) flags |= 1;
+      if (rec.selBulk !== selBulk || rec.color !== e.color || rec.strokeStyle !== e.strokeStyle) flags |= 2;
+    }
+    if (rec.label !== e.label || rec.weight !== e.weight || rec.labelColor !== e.labelColor
+      || rec.labelSize !== e.labelSize || rec.labelFont !== e.labelFont || rec.type !== e.type) {
+      flags |= 4;
+    }
+    return flags;
+  }
+
+  function incAttachEdge(byNode: Map<string, Set<string>>, from: string, to: string, eid: string): void {
+    let sf = byNode.get(from);
+    if (!sf) { sf = new Set(); byNode.set(from, sf); }
+    sf.add(eid);
+    if (to !== from) {
+      let st = byNode.get(to);
+      if (!st) { st = new Set(); byNode.set(to, st); }
+      st.add(eid);
+    }
+  }
+  function incDetachEdge(byNode: Map<string, Set<string>>, from: string, to: string, eid: string): void {
+    const sf = byNode.get(from);
+    if (sf) { sf.delete(eid); if (sf.size === 0) byNode.delete(from); }
+    if (to !== from) {
+      const st = byNode.get(to);
+      if (st) { st.delete(eid); if (st.size === 0) byNode.delete(to); }
+    }
+  }
+
+  function emitEdgeBodyToPool(eid: string, e: any, d: any, v: any, selBulk: boolean, m: GraphCameraMapping, pool: GlSlotPool): void {
+    if (!d || d.kind === 'none' || !v) { pool.remove(graphGl.edgesSeg, eid); return; }
+    const b = graphGl.shapeBuilder;
+    b.clear();
+    const strokeSize = (v.strokeSize ?? 2.4);
+    const color = parseCssColorToRgba(selBulk ? SEL_EDGE_COLOR : v.color, '#94a3b8');
+    if (v.strokeStyle !== 'none') {
+      const dash = edgeDashPatternFor(v.strokeStyle, strokeSize);
+      pushEdgePath(b, m, d, cssLineWidth(m, strokeSize), color, dash);
+    }
+    if (hasEdgeTip(e, d) && d.tipX != null) {
+      drawArrowHead(b, m, d.tipX, d.tipY, d.arrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
+    }
+    if (hasEdgeStartTip(e, d) && d.startTipX != null) {
+      drawArrowHead(b, m, d.startTipX, d.startTipY, d.startArrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
+    }
+    const ax = b.len >= 2 ? b.buf[0] : 0;
+    const ay = b.len >= 2 ? b.buf[1] : 0;
+    pool.set(graphGl.edgesSeg, eid, b.buf, b.len, ax, ay);
+  }
+
+  function rebuildEdgeSelSeg(selectedEdges: Set<string>, bulk: boolean, incEdgeMap: Map<string, GlIncEdgeRec>, edgeMap: Map<string, any> | null, m: GraphCameraMapping, rs: number, gl: WebGLRenderingContext): void {
+    if (bulk || selectedEdges.size === 0) {
+      if (graphGl.edgeSelSeg.vertCount > 0 || graphGl.edgeSelSeg.key !== 'edges-sel-empty') {
+        graphGl.edgeSelSeg.vertCount = 0;
+        graphGl.edgeSelSeg.key = 'edges-sel-empty';
+        glSegAnchor.delete('edges-sel');
+      }
+      return;
+    }
+    const selEdgeColor = parseCssColorToRgba(SEL_EDGE_COLOR, '#22d3ee');
+    const items: Array<{ e: any; rec: GlIncEdgeRec }> = [];
+    for (const eid of selectedEdges) {
+      const rec = incEdgeMap.get(eid);
+      if (!rec || !rec.d || !rec.v) continue;
+      const e = edgeMap ? edgeMap.get(eid) : edgeById(eid);
+      if (e) items.push({ e, rec });
+    }
+    if (items.length > 1) items.sort((a, b) => a.rec.seq - b.rec.seq);
+    const b = graphGl.shapeBuilder;
+    b.clear();
+    for (let i = 0; i < items.length; i++) {
+      const { e, rec } = items[i];
+      const selW = Math.max(SEL_EDGE_MIN, (rec.v.strokeSize || 2) + SEL_EDGE_HALO) * rs;
+      pushEdgePath(b, m, rec.d, selW, selEdgeColor, null);
+      if (hasEdgeTip(e, rec.d) && rec.d.tipX != null) {
+        drawSelectionArrowHead(b, m, rec.d.tipX, rec.d.tipY, rec.d.arrowAngle, rec.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
+      }
+      if (hasEdgeStartTip(e, rec.d) && rec.d.startTipX != null) {
+        drawSelectionArrowHead(b, m, rec.d.startTipX, rec.d.startTipY, rec.d.startArrowAngle, rec.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
+      }
+    }
+    glUploadSeg(graphGl.edgeSelSeg, gl, b, 'edges-sel');
+  }
+
+  function makeEdgeLabelEntry(txt: string, yOff: number, lp: {x:number;y:number}, v: any, m: GraphCameraMapping, _rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; scale: number; plateW: number; plateH: number } | null {
+    const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
+    const fontSizeRS = fontSizeCss * inv;
+    const fontFamily = v.labelFont || 'Inter, sans-serif';
+    const labelColor = v.labelColor || '#dbeafe';
+    const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 12) * m.scale;
+    const dpr = (m as any).dpr || graphGl.lastDpr || 1;
+    const fontPxRaster = Math.max(6, Math.round(fontSizeCss * dpr));
+    const outlineWRaster = outlineWScreen * dpr;
+    if (outlineConf.mode === 'plate') {
+      const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
+      const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
+      if (!tex) return null;
+      const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
+      const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
+      const plateH = fontSizeRS * 1.12 + platePad;
+      return { tex, x: lp.x, y: lp.y + yOff, scale: fontSizeRS / tex.fontPx, plateW, plateH };
+    }
+    const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
+    const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
+    const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
+    if (!tex) return null;
+    return { tex, x: lp.x, y: lp.y + yOff, scale: fontSizeRS / tex.fontPx, plateW: 0, plateH: 0 };
+  }
+
+  function makeNodeLabelEntry(n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; anchor: string; baseline: string; scale: number } | null {
+    if (!n.label) return null;
+    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    const fontSizeRS = fontSizeScreen * inv;
+    const dpr = (m as any).dpr || graphGl.lastDpr || 1;
+    const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
+    const fontFamily = v.labelFont || 'Inter, sans-serif';
+    const labelColor = v.labelColor || '#f8fafc';
+    const outlineWRaster = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * dpr;
+    const { tx, ty, anchor, baseline } = nodeLabelPlacement(v, p, rs);
+    const mode = (outlineConf.mode === 'plate') ? 'none' : ((outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none');
+    const ow = mode === 'outline' ? outlineWRaster : 0;
+    const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${ow}`;
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, ow, 800);
+    if (!tex) return null;
+    return { tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx };
+  }
+
+  function syncEdgeLabelsInPool(eid: string, e: any, d: any, v: any, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any, textPool: GlTextPool, platePool: GlSlotPool, plateSeg: GlBufSeg): void {
+    const lk = 'el:' + eid, wk = 'ew:' + eid;
+    if (!d || d.kind === 'none' || !v) {
+      textPool.remove(lk); textPool.remove(wk);
+      platePool.remove(plateSeg, lk); platePool.remove(plateSeg, wk);
+      return;
+    }
+    const texts = edgeLabelWeightText(e, true);
+    const lp = mapRenderPointToCss(m, d.labelX, d.labelY);
+    const hasBoth = Boolean(texts.labelText && texts.weightText);
+    const labelOffsetY = hasBoth ? -((v.labelSize || 12) * 0.75 + 2) * rs : 0;
+    const isPlate = outlineConf.mode === 'plate';
+    const putOne = (k: string, txt: string, yOff: number) => {
+      if (!txt) { textPool.remove(k); platePool.remove(plateSeg, k); return; }
+      const entry = makeEdgeLabelEntry(txt, yOff, lp, v, m, rs, inv, outlineConf);
+      if (!entry) { textPool.remove(k); platePool.remove(plateSeg, k); return; }
+      textPool.set(graphGl.textSeg, k, entry.tex, entry.x, entry.y, 'middle', 'middle', entry.scale, 1);
+      if (isPlate && entry.plateW > 0) {
+        const pb = graphGl.shapeBuilder; pb.clear();
+        pb.pushRect(entry.x, entry.y, entry.plateW, entry.plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+        platePool.set(plateSeg, k, pb.buf, pb.len, entry.x, entry.y);
+      } else {
+        platePool.remove(plateSeg, k);
+      }
+    };
+    putOne(lk, texts.labelText, labelOffsetY);
+    putOne(wk, texts.weightText, 0);
+  }
+
+  function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, gl: WebGLRenderingContext): void {
+    const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+    const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
+    if (gridBuildKey === (graphGl as any).lastGridBuildKey) return;
+    const b = new GlMeshBuilder();
+    if (grid) {
+      const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+      const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+      const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+      const lineW = Math.max(0.5, 1) * inv;
+      const lineWMajor = Math.max(0.5, 1.25) * inv;
+      for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
+      for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
+      for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
+      for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
+    }
+    glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+    (graphGl as any).lastGridBuildKey = gridBuildKey;
+  }
+
+  function graphGlSetA11y(text: string): void {
+    const gAny: any = graphGl as any;
+    if (gAny.lastA11yText === text) return;
+    gAny.lastA11yText = text;
+    try {
+      const a11y = getGraphA11yLayer();
+      if (a11y) a11y.textContent = text;
+    } catch {}
+  }
+
   function graphGlRender(camera: any = currentCamera()) {
     if (requestedRenderBackend() !== 'webgl') return;
     if (!ensureGraphGlReady()) return;
+    cancelScheduledGraphGlRender();
+    if (cssVarColorCache.size > 0) cssVarColorCache.clear();
     const gl = graphGl.gl!, prog = graphGl.prog!;
     try {
       const m = graphCameraMapping(camera);
@@ -2035,39 +3146,51 @@
       };
       const selNodeKey = hashIdSet(selectedNodes);
       const selEdgeKey = hashIdSet(selectedEdges);
-      const prevBulk = !!(graphGl as any).lastBulk;
-      const bulkChanged = ((graphGl as any).lastSelNodeKey !== undefined) && (bulk !== prevBulk);
+      const gAny: any = graphGl as any;
+      const prevBulk = !!gAny.lastBulk;
+      const bulkChanged = (gAny.lastSelNodeKey !== undefined) && (bulk !== prevBulk);
 
       // Fast path: on camera-only (pan/zoom, scene unchanged) skip geometry rebuilds
       // and redraw retained buffers with the new uniform.
       const cameraKey = `${m.tx.toFixed(3)}|${m.ty.toFixed(3)}|${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
       const zoomKey = `${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
       // Zoomed-out LOD: same threshold family as nodeHitGeometry (shape radius < 3px).
+      const prevPointMode = gAny.lastPointMode;
       const nodePointMode = (m.scale * 25) < 3;
-      (graphGl as any).lastPointMode = nodePointMode;
+      gAny.lastPointMode = nodePointMode;
       // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
       const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
-      const textNeedsReraster = !nodePointMode && textZoomBucket > (((graphGl as any).lastTextZoomBucket ?? -999) as number);
+      const textNeedsReraster = !nodePointMode && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
       // bump graphRev) still invalidate the cached full fingerprint.
       const vrS = (state.settings as any)?.visibleRange;
+      const prevFpNodeCount = (typeof gAny.lastFpNodeCount === 'number') ? gAny.lastFpNodeCount : -1;
       let geomHash = 0;
+      let prefixGeomHash = 0;
       const _nodesForKey: any[] = state.nodes;
-      for (let _ni = 0; _ni < _nodesForKey.length; _ni++) {
+      const _nodesForKeyLen = _nodesForKey.length;
+      for (let _ni = 0; _ni < _nodesForKeyLen; _ni++) {
+        if (_ni === prevFpNodeCount) prefixGeomHash = geomHash;
         const _nd: any = _nodesForKey[_ni];
-        geomHash = (Math.imul(geomHash, 31) + (((_nd.x || 0) * 10) | 0)) | 0;
-        geomHash = (Math.imul(geomHash, 31) + (((_nd.y || 0) * 10) | 0)) | 0;
-        // Node size lives in width/height (or w/h) — an earlier `size` read was
-        // always 0 and silently missed size-only geometry drags.
-        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.width ?? _nd.w) || 0) * 10) | 0)) | 0;
-        geomHash = (Math.imul(geomHash, 31) + (((Number(_nd.height ?? _nd.h) || 0) * 10) | 0)) | 0;
+        const _nx = typeof _nd.x === 'number' ? _nd.x : (Number(_nd.x) || 0);
+        const _ny = typeof _nd.y === 'number' ? _nd.y : (Number(_nd.y) || 0);
+        const _nwRaw = _nd.width !== undefined ? _nd.width : _nd.w;
+        const _nhRaw = _nd.height !== undefined ? _nd.height : _nd.h;
+        const _nw = typeof _nwRaw === 'number' ? _nwRaw : (Number(_nwRaw) || 0);
+        const _nh = typeof _nhRaw === 'number' ? _nhRaw : (Number(_nhRaw) || 0);
+        geomHash = (Math.imul(geomHash, 31) + ((_nx * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + ((_ny * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + ((_nw * 10) | 0)) | 0;
+        geomHash = (Math.imul(geomHash, 31) + ((_nh * 10) | 0)) | 0;
         const _shape = _nd.shape || '';
         geomHash = (Math.imul(geomHash, 31) + _shape.length) | 0;
       }
-      const cheapSceneKey = `${graphRev}|${(typeof styleRev!=='undefined'?styleRev:0)}|${renderScale}|${renderOriginX}|${renderOriginY}|${shouldShowLabels()?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${state.nodes.length}|${state.edges.length}|${geomHash}`;
-      const gAny: any = graphGl as any;
+      if (_nodesForKeyLen === prevFpNodeCount) prefixGeomHash = geomHash;
+      const curDocRev = typeof documentRev !== 'undefined' ? documentRev : 0;
+      const curStyleRev = typeof styleRev !== 'undefined' ? styleRev : 0;
+      const cheapSceneKey = `${graphRev}|${curStyleRev}|${renderScale}|${renderOriginX}|${renderOriginY}|${showLabels?1:0}|${nodePointMode?'P':'N'}|${vrS?.start??-9999}|${vrS?.end??-9999}|${_nodesForKeyLen}|${state.edges.length}|${geomHash}`;
       // Draft overlays are keyed separately from the scene fingerprint: they
       // only rebuild the small overlay segment (draft-only fast path below), so
       // moving a rubber-band/lasso/edge draft no longer rebuilds the world.
@@ -2081,28 +3204,107 @@
               return `S|${d.tool}|${d.start && d.start.x}|${d.start && d.start.y}|${d.end && d.end.x}|${d.end && d.end.y}|${pts.length}|${last && last.x}|${last && last.y}`;
             })()
           : '';
+      const nodeCount = _nodesForKeyLen;
+      const edgeCount = state.edges.length;
       let sceneKey: string;
+      let fpComputed = false;
+      let deferredFp = false;
+      let fpNodeH1 = 0, fpNodeH2 = 0, fpEdgeH1 = 0, fpEdgeH2 = 0;
+      let fpNodeSettingsKey = '', fpEdgeSettingsKey = '';
+      let prevNodePrefixSame = false;
+      let nodesDataSame = false;
+      let edgesRawSame = false;
+      let edgesDataSame = false;
+      let wasCleanAppend = false;
+      let posOnlyChange = false;
+      const prevNodeSettingsKey = gAny.lastNodeSettingsKey || '';
+      const prevEdgeSettingsKey = gAny.lastEdgeSettingsKey || '';
+      const prevFpHashValid = !!gAny.fpHashValid;
       if (cheapSceneKey === gAny.lastCheapSceneKey && gAny.lastSceneKeyFull) {
         sceneKey = gAny.lastSceneKeyFull;
       } else {
         const cheapBaseKey = cheapSceneKey.slice(0, cheapSceneKey.lastIndexOf('|'));
-        const posOnlyChange = !!gAny.lastSceneKeyFull && gAny.lastCheapBaseKey === cheapBaseKey && gAny.lastGeomHash !== geomHash;
+        posOnlyChange = !!gAny.lastSceneKeyFull && gAny.lastCheapBaseKey === cheapBaseKey && gAny.lastGeomHash !== geomHash;
         if (posOnlyChange) {
           // Position/size-only mutation (node drag, gizmo gesture, nudge — these
           // bypass queueRender and touch nothing else): skip the O(N+E)
-          // fingerprint scan; the rebuild below reads live state regardless of
-          // the key, and the next static frame fingerprints normally.
+          // fingerprint scan; the incremental diff below reads live state, and
+          // the next static frame fingerprints normally.
           sceneKey = 'G:' + cheapSceneKey;
+          gAny.lastFpNodeCount = -1;
+          gAny.fpCleanAppendCount = 0;
+          gAny.fpHashValid = false;
         } else {
-          sceneKey = graphGlSceneFingerprint() + '|' + (nodePointMode ? 'P' : 'N');
+          const sk = graphGlSettingsKeys(showLabels, nodePointMode);
+          fpNodeSettingsKey = sk.nodeSettingsKey;
+          fpEdgeSettingsKey = sk.edgeSettingsKey;
+          const cleanAppend = prevFpNodeCount > 0
+            && (gAny.fpCleanAppendCount || 0) > 0
+            && nodeCount === prevFpNodeCount + gAny.fpCleanAppendCount
+            && _nodesForKey === gAny.fpNodesRef
+            && state.edges === gAny.fpEdgesRef
+            && edgeCount === gAny.lastFpEdgeCount
+            && curDocRev === gAny.fpDocRev
+            && curStyleRev === gAny.fpStyleRev
+            && graphRev === gAny.fpGraphRev
+            && prefixGeomHash === gAny.fpPrefixGeomHash
+            && _nodesForKey[prevFpNodeCount - 1] === gAny.fpTailNode
+            && (edgeCount === 0 || state.edges[0] === gAny.fpHeadEdge)
+            && (prevFpHashValid || (!nodePointMode && !!gAny.incValid));
+          wasCleanAppend = cleanAppend;
+          const settingsMatch = fpNodeSettingsKey === prevNodeSettingsKey && fpEdgeSettingsKey === prevEdgeSettingsKey;
+          const canDeferToInc = !nodePointMode && prevPointMode === false && !!gAny.incValid
+            && !rangeActive && !gAny.incRangeActive && !bulkChanged && !textNeedsReraster && settingsMatch;
+          if (cleanAppend) {
+            prevNodePrefixSame = (fpNodeSettingsKey === prevNodeSettingsKey);
+            if (prevFpHashValid) {
+              const [nh1, nh2] = graphGlHashNodesRange(_nodesForKey, prevFpNodeCount, nodeCount, gAny.lastFpNodeH1, gAny.lastFpNodeH2);
+              fpNodeH1 = nh1; fpNodeH2 = nh2;
+              fpEdgeH1 = gAny.lastFpEdgeH1; fpEdgeH2 = gAny.lastFpEdgeH2;
+              fpComputed = true;
+            } else {
+              // Prior frame was an incremental edit that skipped the redundant
+              // full-scene hash; B2 will validate and update incNodeMap directly.
+              deferredFp = true;
+            }
+          } else if (canDeferToInc) {
+            // Skip graphGlHashNodesRange/graphGlHashEdges upfront when the
+            // incremental diff (B4) is about to hash each node and edge once.
+            deferredFp = true;
+          } else {
+            if (prevFpHashValid && prevFpNodeCount > 0 && nodeCount > prevFpNodeCount) {
+              const [prefH1, prefH2] = graphGlHashNodesRange(_nodesForKey, 0, prevFpNodeCount, 2166136261, 5381);
+              prevNodePrefixSame = (prefH1 === gAny.lastFpNodeH1 && prefH2 === gAny.lastFpNodeH2 && fpNodeSettingsKey === prevNodeSettingsKey);
+              const [nh1, nh2] = graphGlHashNodesRange(_nodesForKey, prevFpNodeCount, nodeCount, prefH1, prefH2);
+              fpNodeH1 = nh1; fpNodeH2 = nh2;
+            } else {
+              const [nh1, nh2] = graphGlHashNodesRange(_nodesForKey, 0, nodeCount, 2166136261, 5381);
+              fpNodeH1 = nh1; fpNodeH2 = nh2;
+            }
+            const [eh1, eh2] = graphGlHashEdges(state.edges);
+            fpEdgeH1 = eh1; fpEdgeH2 = eh2;
+            fpComputed = true;
+          }
+          gAny.fpCleanAppendCount = 0;
+          if (fpComputed) {
+            nodesDataSame = prevFpHashValid && prevFpNodeCount === nodeCount && fpNodeH1 === gAny.lastFpNodeH1 && fpNodeH2 === gAny.lastFpNodeH2 && fpNodeSettingsKey === prevNodeSettingsKey;
+            edgesRawSame = prevFpHashValid && fpEdgeSettingsKey === prevEdgeSettingsKey
+              && edgeCount === gAny.lastFpEdgeCount
+              && fpEdgeH1 === gAny.lastFpEdgeH1
+              && fpEdgeH2 === gAny.lastFpEdgeH2;
+            edgesDataSame = (prevNodePrefixSame || nodesDataSame) && edgesRawSame;
+            sceneKey = `${fpNodeH1.toString(36)}-${fpNodeH2.toString(36)}-${fpEdgeH1.toString(36)}-${fpEdgeH2.toString(36)}:${nodeCount}:${edgeCount}|${fpNodeSettingsKey}|${fpEdgeSettingsKey}`;
+          } else {
+            sceneKey = `I:${(gAny.incSceneGen = (gAny.incSceneGen || 0) + 1)}`;
+          }
         }
         gAny.lastCheapSceneKey = cheapSceneKey;
         gAny.lastCheapBaseKey = cheapBaseKey;
         gAny.lastGeomHash = geomHash;
         gAny.lastSceneKeyFull = sceneKey;
       }
-      const selNodeChanged = selNodeKey !== (graphGl as any).lastSelNodeKey;
-      const selEdgeChanged = selEdgeKey !== (graphGl as any).lastSelEdgeKey;
+      const selNodeChanged = selNodeKey !== gAny.lastSelNodeKey;
+      const selEdgeChanged = selEdgeKey !== gAny.lastSelEdgeKey;
       const selChanged = selNodeChanged || selEdgeChanged;
       const draftChanged = draftKey !== gAny.lastDraftKey;
       const dataSame = sceneKey === graphGl.lastSceneKey;
@@ -2206,77 +3408,116 @@
       (graphGl as any).sceneCamTx = m.tx;
       (graphGl as any).sceneCamTy = m.ty;
 
+      const prevSelNodes: Set<string> | null = gAny.lastSelNodeIds || null;
+      const prevSelEdges: Set<string> | null = gAny.lastSelEdgeIds || null;
+      const prevTextCacheGen = (typeof gAny.lastTextCacheGen === 'number') ? gAny.lastTextCacheGen : -1;
+      const prevN = prevFpNodeCount;
+      const pixelScale = m.scale * (graphGl.lastDpr || 1);
+      const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
+
       const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
       const selOnlyEdge = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selEdgeChanged && !selNodeChanged && !bulkChanged;
       const selOnly = selOnlyNode || selOnlyEdge;
+      const atlasObj = getShapeAtlas();
+      const atlasGen = atlasObj ? atlasObj.generation : -1;
+      const canAppendLod = nodePointMode && fpComputed && prevNodePrefixSame && prevN > 0
+        && !rangeActive && !bulkChanged && !posOnlyChange && prevPointMode === true
+        && graphGl.nodeSolidSeg.key === 'nodes-points'
+        && !!graphGl.nodeSolidSeg.vbo && !!graphGl.nodeSolidSeg.data
+        && gAny.pointNodeSlot instanceof Map && gAny.pointNodeSlot.size === prevN
+        && graphGl.nodeSolidSeg.vertCount === prevN;
+
+      const diffIdSets = (cur: Set<string>, prev: Set<string> | null): Set<string> | null => {
+        if (!prev) return null;
+        const out = new Set<string>();
+        for (const id of cur) { if (!prev.has(id)) out.add(id); }
+        for (const id of prev) { if (!cur.has(id)) out.add(id); }
+        return out;
+      };
+      const selAffectedNodes: Set<string> | null = (selNodeChanged || canAppendLod) ? diffIdSets(selectedNodes, prevSelNodes) : null;
+      const selAffectedEdges: Set<string> | null = selEdgeChanged ? diffIdSets(selectedEdges, prevSelEdges) : null;
+
+      const prevIncValid = !!gAny.incValid;
+      const prevIncRangeActive = !!gAny.incRangeActive;
+      const prevAtlasGen = typeof gAny.incAtlasGen === 'number' ? gAny.incAtlasGen : -1;
+      const prevNodePsBucket = typeof gAny.lastNodePsBucket === 'number' ? gAny.lastNodePsBucket : -1;
+      const sameNodeSettings = (fpComputed || deferredFp) ? (fpNodeSettingsKey === prevNodeSettingsKey) : (posOnlyChange || dataSame);
+      const sameEdgeSettings = (fpComputed || deferredFp) ? (fpEdgeSettingsKey === prevEdgeSettingsKey) : (posOnlyChange || dataSame);
 
       graphGl.lastSceneKey = sceneKey;
       graphGl.lastCameraKey = cameraKey;
       graphGl.lastZoomKey = zoomKey;
-      (graphGl as any).lastTextZoomBucket = textZoomBucket;
-      (graphGl as any).lastSelNodeKey = selNodeKey;
-      (graphGl as any).lastSelEdgeKey = selEdgeKey;
-      (graphGl as any).lastSelNodeIds = new Set(selectedNodes);
-      (graphGl as any).lastSelEdgeIds = new Set(selectedEdges);
-      (graphGl as any).lastBulk = bulk;
+      if (!nodePointMode) gAny.lastTextZoomBucket = textZoomBucket;
+      gAny.lastSelNodeKey = selNodeKey;
+      gAny.lastSelEdgeKey = selEdgeKey;
+      gAny.lastSelNodeIds = new Set(selectedNodes);
+      gAny.lastSelEdgeIds = new Set(selectedEdges);
+      gAny.lastBulk = bulk;
       gAny.lastDraftKey = draftKey;
+      if (fpComputed) {
+        gAny.lastFpNodeCount = nodeCount;
+        gAny.lastFpNodeH1 = fpNodeH1;
+        gAny.lastFpNodeH2 = fpNodeH2;
+        gAny.lastFpEdgeCount = edgeCount;
+        gAny.lastFpEdgeH1 = fpEdgeH1;
+        gAny.lastFpEdgeH2 = fpEdgeH2;
+        gAny.lastNodeSettingsKey = fpNodeSettingsKey;
+        gAny.lastEdgeSettingsKey = fpEdgeSettingsKey;
+        gAny.fpDocRev = curDocRev;
+        gAny.fpStyleRev = curStyleRev;
+        gAny.fpGraphRev = graphRev;
+        gAny.fpNodesRef = _nodesForKey;
+        gAny.fpEdgesRef = state.edges;
+        gAny.fpPrefixGeomHash = geomHash;
+        gAny.fpTailNode = nodeCount > 0 ? _nodesForKey[nodeCount - 1] : null;
+        gAny.fpHeadEdge = edgeCount > 0 ? state.edges[0] : null;
+        gAny.fpCleanAppendCount = 0;
+        gAny.fpHashValid = true;
+      } else if (deferredFp) {
+        // Keep clean-append metadata current so an addNode right after an
+        // incremental edit (e.g. addEdge -> addNode) still takes fast path B2.
+        gAny.lastFpNodeCount = nodeCount;
+        gAny.lastFpEdgeCount = edgeCount;
+        gAny.lastNodeSettingsKey = fpNodeSettingsKey;
+        gAny.lastEdgeSettingsKey = fpEdgeSettingsKey;
+        gAny.fpDocRev = curDocRev;
+        gAny.fpStyleRev = curStyleRev;
+        gAny.fpGraphRev = graphRev;
+        gAny.fpNodesRef = _nodesForKey;
+        gAny.fpEdgesRef = state.edges;
+        gAny.fpPrefixGeomHash = geomHash;
+        gAny.fpTailNode = nodeCount > 0 ? _nodesForKey[nodeCount - 1] : null;
+        gAny.fpHeadEdge = edgeCount > 0 ? state.edges[0] : null;
+        gAny.fpCleanAppendCount = 0;
+        gAny.fpHashValid = false;
+      }
 
       const localVC = newVisualCache();
+      const nodeMap: Map<string, any> | null = (typeof indexFor === 'function' && typeof nodeIndex !== 'undefined') ? indexFor(nodeIndex, _nodesForKey) : null;
+      const getNode = (id: any) => nodeMap ? nodeMap.get(id) : nodeById(id);
 
-      // --- Build edge data (needed for labels and edge rendering) ---
-      // Edge geometry is camera-zoom-independent (widths/arrows scale with
-      // renderScale, not the camera), so a zoom-in frame that only re-rasters
-      // text reuses the previous tessellation instead of re-walking O(E).
-      const edgeGeomReusable = dataSame && !selChanged && !draftChanged && !nodePointMode
-        && !(graphGl as any).lastPointMode && Array.isArray(gAny.lastEdgeData) && gAny.lastEdgeDataKey === sceneKey;
-      let edgeData: Array<{e:any; d:any; v:any; selected:boolean}> = [];
-      if (edgeGeomReusable) {
-        edgeData = gAny.lastEdgeData;
-      } else if (!nodePointMode && !selOnlyNode) {
-        for (const e of state.edges) {
-          const a = nodeById(e.from), b = nodeById(e.to);
-          if (!a || !b) continue;
-          if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
-          const d = edgePath(a,b,e, localVC, true);
-          if (!d || d.kind === 'none') continue;
-          const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
-          edgeData.push({ e, d, v, selected: selectedEdges.has(e.id) });
-        }
-        gAny.lastEdgeData = edgeData;
-        gAny.lastEdgeDataKey = sceneKey;
-      }
-
-      // --- GRID (retained GPU buffer; CPU mesh rebuilt small, GPU upload content-diffed/range-only) ---
-      if (!selOnly) {
-        const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
-        if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
-          const b = new GlMeshBuilder();
-          if (grid) {
-            const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-            const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-            const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-            const lineW = Math.max(0.5, 1) * inv;
-            const lineWMajor = Math.max(0.5, 1.25) * inv;
-            for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
-            for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
-            for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
-            for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
-          }
-          glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
-          (graphGl as any).lastGridBuildKey = gridBuildKey;
-        }
-      }
+      // --- GRID (retained GPU buffer) ---
+      if (!selOnly) graphGlSyncGrid(m, inv, gl);
 
       if (nodePointMode) {
         // Zoomed out LOD: draw edges as GL_LINES and nodes as GL_POINTS only.
         // Skips textured node quads + text + triangle overlay passes.
-        {
+        gAny.incValid = false;
+        gAny.lastEdgeData = null;
+        gAny.lastEdgeDataKey = '';
+        gAny.solidNodeIds = null;
+        gAny.solidRectRingOff = null;
+        if (graphGl.edgeSelSeg.vertCount > 0 || graphGl.edgeSelSeg.key !== 'edges-sel-empty') {
+          graphGl.edgeSelSeg.vertCount = 0;
+          graphGl.edgeSelSeg.key = 'edges-sel-empty';
+          glSegAnchor.delete('edges-sel');
+        }
+        if (!(canAppendLod && edgesDataSame && graphGl.edgesSeg.key === 'edges-lines')) {
           const b = new GlMeshBuilder();
           const edges = state.edges;
           for (let i = 0; i < edges.length; i++) {
             const e: any = edges[i];
-            const a = nodeById(e.from), bb = nodeById(e.to);
+            const a = getNode(e.from), bb = getNode(e.to);
             if (!a || !bb) continue;
             if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
             const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
@@ -2289,19 +3530,51 @@
           }
           glUploadSeg(graphGl.edgesSeg, gl, b, 'edges-lines');
         }
-        {
+        if (canAppendLod) {
+          const pSlot: Map<string, number> = gAny.pointNodeSlot;
+          const seg = graphGl.nodeSolidSeg;
+          const data = seg.data!;
+          if (selAffectedNodes && selAffectedNodes.size > 0) {
+            let bound = false;
+            for (const nid of selAffectedNodes) {
+              const slot = pSlot.get(nid);
+              if (slot === undefined || slot >= prevN) continue;
+              const n: any = _nodesForKey[slot];
+              if (!n) continue;
+              const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+              const color = parseCssColorToRgba(selectedNodes.has(nid) ? '#22d3ee' : (v.color || '#0ea5e9'), '#0ea5e9');
+              const cOff = slot * 8 + 2;
+              data[cOff] = color[0]; data[cOff + 1] = color[1]; data[cOff + 2] = color[2]; data[cOff + 3] = color[3];
+              if (!bound) { gl.bindBuffer(gl.ARRAY_BUFFER, seg.vbo!); bound = true; }
+              gl.bufferSubData(gl.ARRAY_BUFFER, cOff * 4, data.subarray(cOff, cOff + 4));
+            }
+          }
+          const pb = graphGl.shapeBuilder;
+          pb.clear();
+          for (let i = prevN; i < nodeCount; i++) {
+            const n: any = _nodesForKey[i];
+            const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+            const color = parseCssColorToRgba(selectedNodes.has(n.id) ? '#22d3ee' : (v.color || '#0ea5e9'), '#0ea5e9');
+            const p = mapWorldToCss(m, n.x, n.y);
+            pb.pushVert(p.x, p.y, color);
+            pSlot.set(n.id, i);
+          }
+          if (pb.len > 0) glAppendFloatsToSeg(seg, gl, pb.buf, pb.len, 'nodes-points');
+        } else {
           const b = new GlMeshBuilder();
-          const nodes = state.nodes;
-          for (let i = 0; i < nodes.length; i++) {
-            const n: any = nodes[i];
+          const pSlot = new Map<string, number>();
+          for (let i = 0; i < nodeCount; i++) {
+            const n: any = _nodesForKey[i];
             if (rangeActive && visIds && !visIds.has(n.id)) continue;
             const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
             const selected = selectedNodes.has(n.id);
             const color = parseCssColorToRgba(selected ? '#22d3ee' : (v.color || '#0ea5e9'), '#0ea5e9');
             const p = mapWorldToCss(m, n.x, n.y);
+            pSlot.set(n.id, b.vertexCount);
             b.pushVert(p.x, p.y, color);
           }
           glUploadSeg(graphGl.nodeSolidSeg, gl, b, 'nodes-points');
+          gAny.pointNodeSlot = pSlot;
         }
         // Clear textured/text/overlay segments so retained draw doesn't show stale normal-mode data.
         if (graphGl.nodeQuadSeg.vertCount > 0 || graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.key) {
@@ -2315,489 +3588,938 @@
           graphGl.lastQuadVisibleBySlot = null;
           graphGl.lastQuadTexBySlot = [];
           graphGl.lastNodeCount = 0;
+          graphGl.lastQuadSlotCount = 0;
+          gAny.lastNodeIdsH1 = undefined;
+          gAny.lastNodeIdsH2 = undefined;
         }
-        if (graphGl.textSeg.vertCount > 0 || graphGl.textSeg.data || graphGl.textSeg.key) {
-          const empty = new GlMeshBuilder();
-          glUploadSeg(graphGl.textSeg, gl, empty, 'text-empty');
+        if (graphGl.textSeg.vertCount > 0 || graphGl.textSeg.key !== 'text-empty') {
+          graphGl.textSeg.vertCount = 0;
+          graphGl.textSeg.key = 'text-empty';
+          glSegAnchor.delete('text');
           graphGl.lastTextBatches = [];
         }
-        const tps: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
-        if (tps && (tps.vertCount > 0 || tps.data || tps.key)) {
-          const empty = new GlMeshBuilder();
-          glUploadSeg(tps, gl, empty, 'text-plates-empty');
+        const tps: GlBufSeg | null = gAny.textPlateSeg || null;
+        if (tps && (tps.vertCount > 0 || tps.key !== 'text-plates-empty')) {
+          tps.vertCount = 0;
+          tps.key = 'text-plates-empty';
+          glSegAnchor.delete('text-plates');
         }
-        if (graphGl.overlaySeg.vertCount > 0 || graphGl.overlaySeg.data || graphGl.overlaySeg.key) {
-          const empty = new GlMeshBuilder();
-          glUploadSeg(graphGl.overlaySeg, gl, empty, 'overlay-empty');
+        if (graphGl.overlaySeg.vertCount > 0 || graphGl.overlaySeg.key !== 'overlay-empty') {
+          graphGl.overlaySeg.vertCount = 0;
+          graphGl.overlaySeg.key = 'overlay-empty';
+          glSegAnchor.delete('overlay');
         }
 
-        graphGl.lastSceneKey = sceneKey;
-        graphGl.lastCameraKey = cameraKey;
-        graphGl.lastZoomKey = zoomKey;
-        (graphGl as any).lastSelNodeKey = selNodeKey;
-        (graphGl as any).lastSelEdgeKey = selEdgeKey;
-        (graphGl as any).lastSelNodeIds = new Set(selectedNodes);
-        (graphGl as any).lastSelEdgeIds = new Set(selectedEdges);
-        (graphGl as any).lastBulk = bulk;
-        graphGlPresentScene(m);
-        try {
-          const a11y = getGraphA11yLayer();
-          if (a11y) a11y.textContent = `Graph (WebGL, zoomed out): ${state.nodes.length} nodes, ${state.edges.length} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`;
-        } catch {}
+        graphGlDrawRetained(m);
+        graphGlSetA11y(`Graph (WebGL, zoomed out): ${nodeCount} nodes, ${edgeCount} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`);
         return;
       }
 
-      // --- EDGES (retained buffer, camera-independent in render-space) ---
-      // Build every frame for correctness (edge endpoints follow nodes), but upload
-      // only the changed range into the retained GPU buffer.
-      // Skip when only node selection changed (edge geometry/style unaffected),
-      // or when a zoom-raster frame reuses the camera-independent tessellation.
-      if (!selOnlyNode && !edgeGeomReusable) {
-        const b = new GlMeshBuilder();
-        const selEdgeColor = parseCssColorToRgba(SEL_EDGE_COLOR, '#22d3ee');
-        for (const ed of edgeData) {
-          if (!ed.selected) continue;
-          if (bulk) continue;
-          const selW = Math.max(SEL_EDGE_MIN, (ed.v.strokeSize || 2) + SEL_EDGE_HALO) * rs;
-          pushEdgePath(b, m, ed.d, selW, selEdgeColor, null);
-          if (hasEdgeTip(ed.e, ed.d) && ed.d.tipX != null) {
-            drawSelectionArrowHead(b, m, ed.d.tipX, ed.d.tipY, ed.d.arrowAngle, ed.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
-          }
-          if (hasEdgeStartTip(ed.e, ed.d) && ed.d.startTipX != null) {
-            drawSelectionArrowHead(b, m, ed.d.startTipX, ed.d.startTipY, ed.d.startArrowAngle, ed.v.arrowSize || DEFAULT_ARROW_SIZE, selEdgeColor);
-          }
-        }
-        for (const ed of edgeData) {
-          const v = ed.v;
-          const strokeSize = (v.strokeSize ?? 2.4);
-          const color = parseCssColorToRgba(ed.selected && bulk ? SEL_EDGE_COLOR : v.color, '#94a3b8');
-          if (v.strokeStyle !== 'none') {
-            const dash = edgeDashPatternFor(v.strokeStyle, strokeSize);
-            pushEdgePath(b, m, ed.d, cssLineWidth(m, strokeSize), color, dash);
-          }
-          if (hasEdgeTip(ed.e, ed.d) && ed.d.tipX != null) {
-            drawArrowHead(b, m, ed.d.tipX, ed.d.tipY, ed.d.arrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
-          }
-          if (hasEdgeStartTip(ed.e, ed.d) && ed.d.startTipX != null) {
-            drawArrowHead(b, m, ed.d.startTipX, ed.d.startTipY, ed.d.startArrowAngle, v.arrowSize || DEFAULT_ARROW_SIZE, color);
-          }
-        }
-        glUploadSeg(graphGl.edgesSeg, gl, b, 'edges');
-      }
+      // Ensure incremental pools exist.
+      const edgesPool: GlSlotPool = (gAny.edgesPool ||= new GlSlotPool('edges'));
+      const solidPool: GlSlotPool = (gAny.solidPool ||= new GlSlotPool('nodes-solid'));
+      const textPlateSeg: GlBufSeg = (gAny.textPlateSeg ||= makeGlSeg());
+      const textPlatePool: GlSlotPool = (gAny.textPlatePool ||= new GlSlotPool('text-plates'));
+      const textPool: GlTextPool = (gAny.textPool ||= new GlTextPool());
+      const outlineConf = showLabels ? labelOutlineConf() : null;
+      const plateMode = Boolean(showLabels && outlineConf && outlineConf.mode === 'plate');
+      const quadFloatsPerNode = 48; // 6 verts * 8 floats
 
-      // --- NODE ATLAS QUADS (retained buffer, per-node changed ranges) ---
-      // Each node gets a fixed 6-vertex slot (48 floats). When a node changes, only
-      // its slot is rewritten via bufferSubData. Full rebuild only on structure/order change.
-      const nodeCount = state.nodes.length;
-      const canReusePrevQuads = (selOnlyEdge || selOnlyNode) && !!graphGl.lastQuadTexBySlot && !!graphGl.lastQuadVisibleBySlot && graphGl.lastNodeCount === nodeCount;
-      const quadTexBySlot: Array<WebGLTexture | null> = canReusePrevQuads
-        ? (graphGl.lastQuadTexBySlot as Array<WebGLTexture | null>)
-        : new Array(nodeCount).fill(null);
-      const quadVisibleBySlot: Uint8Array = canReusePrevQuads
-        ? (graphGl.lastQuadVisibleBySlot as Uint8Array)
-        : new Uint8Array(nodeCount);
-      const prevSelNodes: Set<string> | null = (graphGl as any).lastSelNodeIds || null;
-      const selAffectedNodes: Set<string> | null = (selOnlyNode && prevSelNodes)
-        ? (() => {
-            const out = new Set<string>();
-            for (const id of selectedNodes) { if (!prevSelNodes.has(id)) out.add(id); }
-            for (const id of prevSelNodes) { if (!selectedNodes.has(id)) out.add(id); }
-            return out;
-          })()
-        : null;
-      graphGl.lastQuadTexBySlot = quadTexBySlot;
-      graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
-      graphGl.lastNodeCount = nodeCount;
-      // Hash of the ordered id list — replacing an O(total-ids) string join that
-      // ran on every rebuild frame. Two independent 32-bit hashes keep the
-      // collision risk negligible.
-      const nodeIdsHash = (() => {
-        let h1 = 2166136261 >>> 0, h2 = 5381 >>> 0;
-        for (let i = 0; i < state.nodes.length; i++) {
-          const id = String((state.nodes[i] as any).id);
-          for (let j = 0; j < id.length; j++) {
-            const c = id.charCodeAt(j);
-            h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
-            h2 = (Math.imul(h2, 33) ^ c) >>> 0;
-          }
-          h1 = Math.imul(h1 ^ 44, 16777619) >>> 0; // separator between ids
-          h2 = (Math.imul(h2, 33) ^ 44) >>> 0;
-        }
-        return h1.toString(36) + '-' + h2.toString(36);
-      })();
-      const nodeStructureKey = (canReusePrevQuads && selOnlyNode)
-        ? (graphGl.nodeQuadSeg.key || `nq:${nodeCount}:${nodeIdsHash}`)
-        : `nq:${nodeCount}:${nodeIdsHash}`;
-      const quadFloatsPerNode = 6 * 8; // 6 verts * 8 floats
-      let nodeQuadRebuilt = false;
-      if (!(selOnlyEdge && canReusePrevQuads)) {
-      if (graphGl.nodeQuadSeg.key !== nodeStructureKey || !graphGl.nodeQuadSeg.vbo || !graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.slots !== nodeCount) {
-        // Structure changed: rebuild full atlas quad buffer.
-        const data = new Float32Array(nodeCount * quadFloatsPerNode);
-        const nodeSlot = new Map<string, number>();
-        for (let i = 0; i < nodeCount; i++) nodeSlot.set(String(state.nodes[i].id), i);
-        graphGl.nodeQuadSeg.data = data;
-        graphGl.nodeQuadSeg.nodeSlot = nodeSlot;
-        graphGl.nodeQuadSeg.slots = nodeCount;
-        graphGl.nodeQuadSeg.itemCount = nodeCount;
-        graphGl.nodeQuadSeg.key = nodeStructureKey;
-        graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
-        // mark all dirty by clearing per-node hashes stored on the segment
-        (graphGl.nodeQuadSeg as any)._hashes = new Array(nodeCount).fill('');
-        if (!graphGl.nodeQuadSeg.vbo) graphGl.nodeQuadSeg.vbo = gl.createBuffer();
-        graphGl.nodeQuadSeg.gpuBytes = 0; // force full upload
-        nodeQuadRebuilt = true;
-      }
-      const atlasObj = getShapeAtlas();
-      if ((graphGl.nodeQuadSeg as any)._atlas !== atlasObj) {
-        (graphGl.nodeQuadSeg as any)._atlas = atlasObj;
-        (graphGl.nodeQuadSeg as any)._hashes = new Array(nodeCount).fill('');
-      }
-      const nodeHashes: string[] = (graphGl.nodeQuadSeg as any)._hashes || ((graphGl.nodeQuadSeg as any)._hashes = new Array(nodeCount).fill(''));
-      if (nodeHashes.length !== nodeCount) { (graphGl.nodeQuadSeg as any)._hashes = new Array(nodeCount).fill(''); }
-      const hashes: string[] = (graphGl.nodeQuadSeg as any)._hashes;
-      const quadData = graphGl.nodeQuadSeg.data!;
-      let anyQuadChanged = false;
-      let firstChangedSlot = nodeCount;
-      let lastChangedSlot = -1;
-
-      const processNodeQuad = (i: number, n: any): void => {
-        const visible = !(rangeActive && visIds && !visIds.has(n.id));
-        const selected = selectedNodes.has(n.id);
-        const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+      const emitNodeQuad = (slot: number, n: any, v: any, quadData: Float32Array, quadTexBySlot: Array<WebGLTexture | null>, quadVisibleBySlot: Uint8Array): boolean => {
         const shape = v.shape || 'circle';
-        // Plain rect/square (no rounding) is cheaper/crisper as solid geometry than atlas texture.
         const isPlainRect = (shape === 'rect' || shape === 'square');
-        const fillCss = v.color || '#0ea5e9';
-        const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
-        const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
-        const selRing = selected && !bulk;
-        const pixelScale = m.scale * (graphGl.lastDpr || 1);
-        const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
-        // The slot stores the quad in RENDER space (world − floating origin), so
-        // the hash must carry the same numbers: keying it on raw world x/y made
-        // an origin rebase (Fit / pan across a 1e6-origin cell) look like "node
-        // unchanged" and kept the stale — at 1e6+ coordinates, off-screen —
-        // vertices, so only nodes the rebase happened to leave in place painted.
-        const hash = visible ? `1|${rawRenderX(n.x)}|${rawRenderY(n.y)}|${v.width||50}|${v.height||50}|${shape}|${fillCss}|${strokeCss}|${strokeWWorld}|${v.strokeStyle||'solid'}|${selRing?1:0}|${psBucket}` : '0';
-        if (!nodeQuadRebuilt && hashes[i] === hash) {
-          // unchanged range: keep existing bytes; refresh texture handle (atlas pages can be evicted).
-          if (visible && !isPlainRect) {
-            const atlas = getShapeAtlas();
-            if (atlas && !atlas.disabled) {
-              const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-              if (entry) { quadTexBySlot[i] = entry.tex; quadVisibleBySlot[i] = 1; }
-              else { quadTexBySlot[i] = null; quadVisibleBySlot[i] = 0; }
-            } else { quadTexBySlot[i] = null; quadVisibleBySlot[i] = 0; }
-          } else { quadTexBySlot[i] = null; quadVisibleBySlot[i] = 0; }
-        } else {
-          hashes[i] = hash;
-          anyQuadChanged = true;
-          if (i < firstChangedSlot) firstChangedSlot = i;
-          if (i > lastChangedSlot) lastChangedSlot = i;
-          const off = i * quadFloatsPerNode;
-          if (!visible) {
-            // degenerate quad (zero-size)
-            quadData.fill(0, off, off + quadFloatsPerNode);
-            quadTexBySlot[i] = null;
-            quadVisibleBySlot[i] = 0;
-          } else {
-            const atlas = getShapeAtlas();
-            let entry: any = null;
-            if (!isPlainRect && atlas && !atlas.disabled) {
-              entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-            }
-            if (entry) {
-              const p = mapWorldToCss(m, n.x, n.y); // render-space
-              const qw = entry.w * rs;
-              const qh = entry.h * rs;
-              const x0 = p.x - qw/2, y0 = p.y - qh/2, x1 = p.x + qw/2, y1 = p.y + qh/2;
-              // 6 verts * 8 floats: x,y,r,g,b,a,u,v
-              const d = quadData;
-              let k = off;
-              d[k++]=x0; d[k++]=y0; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u0; d[k++]=entry.v0;
-              d[k++]=x1; d[k++]=y0; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u1; d[k++]=entry.v0;
-              d[k++]=x1; d[k++]=y1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u1; d[k++]=entry.v1;
-              d[k++]=x0; d[k++]=y0; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u0; d[k++]=entry.v0;
-              d[k++]=x1; d[k++]=y1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u1; d[k++]=entry.v1;
-              d[k++]=x0; d[k++]=y1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=1; d[k++]=entry.u0; d[k++]=entry.v1;
-              quadTexBySlot[i] = entry.tex;
-              quadVisibleBySlot[i] = 1;
-            } else {
-              // no atlas entry (fallback will be drawn in solid segment)
-              quadData.fill(0, off, off + quadFloatsPerNode);
-              quadTexBySlot[i] = null;
-              quadVisibleBySlot[i] = 0;
-            }
-          }
+        let entry: any = null;
+        if (!isPlainRect && atlasObj && !atlasObj.disabled) {
+          const fillCss = v.color || '#0ea5e9';
+          const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
+          const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
+          entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selectedNodes.has(n.id) && !bulk, pixelScale);
         }
-
+        const off = slot * quadFloatsPerNode;
+        if (entry) {
+          const p = mapWorldToCss(m, n.x, n.y);
+          const qw = entry.w * rs;
+          const qh = entry.h * rs;
+          const x0 = p.x - qw / 2, y0 = p.y - qh / 2, x1 = p.x + qw / 2, y1 = p.y + qh / 2;
+          let k = off;
+          quadData[k++]=x0; quadData[k++]=y0; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u0; quadData[k++]=entry.v0;
+          quadData[k++]=x1; quadData[k++]=y0; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u1; quadData[k++]=entry.v0;
+          quadData[k++]=x1; quadData[k++]=y1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u1; quadData[k++]=entry.v1;
+          quadData[k++]=x0; quadData[k++]=y0; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u0; quadData[k++]=entry.v0;
+          quadData[k++]=x1; quadData[k++]=y1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u1; quadData[k++]=entry.v1;
+          quadData[k++]=x0; quadData[k++]=y1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=1; quadData[k++]=entry.u0; quadData[k++]=entry.v1;
+          quadTexBySlot[slot] = entry.tex;
+          quadVisibleBySlot[slot] = 1;
+          return true;
+        }
+        quadData.fill(0, off, off + quadFloatsPerNode);
+        quadTexBySlot[slot] = null;
+        quadVisibleBySlot[slot] = 0;
+        return false;
       };
 
-      if (canReusePrevQuads && selOnlyNode && selAffectedNodes) {
-        // O(k) selection-only update: only nodes whose selection membership changed.
-        for (const nid of selAffectedNodes) {
-          const i = graphGl.nodeQuadSeg.nodeSlot.get(nid);
-          if (i === undefined || i < 0 || i >= nodeCount) continue;
-          const n = state.nodes[i];
-          if (!n) continue;
-          processNodeQuad(i, n);
+      const emitNodeSolid = (id: string, n: any, v: any, usedAtlas: boolean, ringOffMap: Map<string, number>): void => {
+        const hasPlate = plateMode && Boolean(n.label);
+        if (usedAtlas && !hasPlate) {
+          solidPool.remove(graphGl.nodeSolidSeg, id);
+          ringOffMap.delete(id);
+          return;
         }
-      } else {
-        for (let i = 0; i < nodeCount; i++) {
-          processNodeQuad(i, state.nodes[i]);
-        }
-      }
-      // Upload changed ranges to retained GPU buffer.
-      if (nodeQuadRebuilt || graphGl.nodeQuadSeg.gpuBytes < quadData.byteLength) {
-        const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.DYNAMIC_DRAW);
-        graphGl.nodeQuadSeg.gpuBytes = quadData.byteLength;
-      } else if (anyQuadChanged && firstChangedSlot <= lastChangedSlot) {
-        // Edit only the changed contiguous range.
-        const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        const startFloat = firstChangedSlot * quadFloatsPerNode;
-        const endFloat = (lastChangedSlot + 1) * quadFloatsPerNode;
-        gl.bufferSubData(gl.ARRAY_BUFFER, startFloat * 4, quadData.subarray(startFloat, endFloat));
-      }
-      graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
-      } else {
-        // Edge-selection-only: keep node quad buffers/textures as-is.
-      }
-
-      // --- NODE SOLID SHAPES (retained buffer) ---
-      // Includes fallback meshes (non-atlas) and label plates. Built for correctness,
-      // but uploaded to the retained GPU buffer only for changed ranges.
-      if (!selOnlyEdge) {
-        const b = new GlMeshBuilder();
-        for (let ni = 0; ni < state.nodes.length; ni++) {
-          const n = state.nodes[ni];
-          if (rangeActive && visIds && !visIds.has(n.id)) continue;
-          const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
-          const p = mapWorldToCss(m, n.x, n.y); // render-space
-          const w = (v.width || 50) * rs;
-          const h = (v.height || 50) * rs;
-          const selected = selectedNodes.has(n.id);
-          const shape = v.shape || 'circle';
-          // Only draw solid fallback if atlas not used.
-          let usedAtlas = false;
-          const quadVis = graphGl.lastQuadVisibleBySlot;
-          const isPlainRect = (shape === 'rect' || shape === 'square');
-          if (quadVis && ni < quadVis.length && quadVis[ni]) {
-            usedAtlas = true;
-          } else if (!isPlainRect) {
-            const atlas = getShapeAtlas();
-            if (atlas && !atlas.disabled) {
-              const fillCss = v.color || '#0ea5e9';
-              const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
-              const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
-              const selRing = selected && !bulk;
-              const pixelScale = m.scale * (graphGl.lastDpr || 1);
-              const entry = getShapeAtlasEntry(shape, (v.width || 50), (v.height || 50), fillCss, strokeCss, strokeWWorld, v.strokeStyle || 'solid', selRing, pixelScale);
-              if (entry) usedAtlas = true;
-            }
-          }
-          if (!usedAtlas) {
-            const fill = parseCssColorToRgba(v.color || '#0ea5e9', '#0ea5e9');
-            const strokeColor = v.strokeStyle === 'none' ? null : parseCssColorToRgba(v.strokeColor || '#e2e8f0', '#e2e8f0');
-            const strokeW = (v.strokeSize ?? 2.2) * rs;
-            drawNodeShape(b, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', selected && !bulk);
-          }
-          // Label plates (solid)
-          if (showLabels && n.label) {
-            // Rasterise at the on-screen size (capped) so labels stay crisp when
-            // zoomed in; the quad is placed in render units from the same value.
-            const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
-            const fontSizeRS = fontSizeScreen * inv;
-            const fontFamily = v.labelFont || 'Inter, sans-serif';
-            const labelColor = v.labelColor || '#f8fafc';
-            const outlineConf = labelOutlineConf();
-            const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale;
-            const outlineWRS = outlineWScreen * inv;
-            let anchor = 'middle', baseline = 'middle';
-            let lx = 0, ly = 0;
-            const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * rs;
-            if (v.labelPosition === 'top') { ly = -offset; baseline = 'auto'; }
-            else if (v.labelPosition === 'bottom') { ly = offset; baseline = 'hanging'; }
-            else if (v.labelPosition === 'left') { lx = -offset; anchor = 'end'; }
-            else if (v.labelPosition === 'right') { lx = offset; anchor = 'start'; }
-            const tx = p.x + lx;
-            const ty = p.y + ly;
-            if (outlineConf.mode === 'plate') {
-              const key = `t:${n.label}|${fontSizeScreen}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, n.label, fontSizeScreen, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
-              if (tex) {
-                const platePad = Math.max(2 * rs, outlineWRS * 0.8);
-                const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
-                const plateH = fontSizeRS * 1.12 + platePad;
-                let px = tx - plateW/2, py = ty - plateH/2;
-                if (anchor === 'start') px = tx - platePad;
-                else if (anchor === 'end') px = tx - plateW + platePad;
-                if (baseline === 'auto') py = ty - plateH + fontSizeRS * 0.2;
-                else if (baseline === 'hanging') py = ty - fontSizeRS * 0.2;
-                b.pushRect(px + plateW/2, py + plateH/2, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
-              }
-            }
+        const b = graphGl.shapeBuilder;
+        b.clear();
+        const p = mapWorldToCss(m, n.x, n.y);
+        const w = (v.width || 50) * rs;
+        const h = (v.height || 50) * rs;
+        const selRing = selectedNodes.has(n.id) && !bulk;
+        const shape = v.shape || 'circle';
+        const isPlainRect = (shape === 'rect' || shape === 'square');
+        if (!usedAtlas) {
+          const fill = parseCssColorToRgba(v.color || '#0ea5e9', '#0ea5e9');
+          const strokeColor = v.strokeStyle === 'none' ? null : parseCssColorToRgba(v.strokeColor || '#e2e8f0', '#e2e8f0');
+          const strokeW = (v.strokeSize ?? 2.2) * rs;
+          if (isPlainRect) {
+            b.ensure(SOLID_RECT_RING_FLOATS);
+            b.len = SOLID_RECT_RING_FLOATS;
+            writeRectSelRingFloats(b.buf, 0, p.x, p.y, w, h, selRing);
+            drawNodeShape(b, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', false);
+          } else {
+            drawNodeShape(b, m, shape, p.x, p.y, w, h, fill, strokeColor, strokeW, v.strokeStyle || 'solid', selRing);
           }
         }
-        glUploadSeg(graphGl.nodeSolidSeg, gl, b, 'nodes-solid');
-      } else {
-        // Edge-selection-only: solid/plates unchanged.
-      }
+        if (hasPlate && outlineConf) {
+          pushNodeLabelPlate(b, n, v, p, m, rs, inv, outlineConf);
+        }
+        solidPool.set(graphGl.nodeSolidSeg, id, b.buf, b.len, p.x, p.y);
+        if (!usedAtlas && isPlainRect) {
+          const entry = solidPool.entries.get(id);
+          if (entry) ringOffMap.set(id, entry.off);
+        } else {
+          ringOffMap.delete(id);
+        }
+      };
 
-      // --- OVERLAY (drag line / selection draft) - small, rebuilt only when active/changed ---
-      if (!selOnly) {
-        const b = new GlMeshBuilder();
-        buildGraphGlOverlay(b, m, rs, inv);
-        glUploadSeg(graphGl.overlaySeg, gl, b, 'overlay');
-      }
-
-      // --- TEXT QUADS (retained CPU build, batched by texture) ---
-      // Built each render (text quads are cheap and depend on camera/zoom/labels),
-      // but VBOs are retained objects and use bufferSubData when possible.
-      const textQuads: Array<{tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}> = [];
-      const textPlateBuilder = new GlMeshBuilder();
-      if (showLabels && !selOnly) {
-        // edge labels
-        for (const ed of edgeData) {
-          const texts = edgeLabelWeightText(ed.e, showLabels);
+      const rebuildAllTextIntoPool = (incEdgeMap: Map<string, GlIncEdgeRec>, checkRange: boolean, skipBeginFull = false): void => {
+        if (!showLabels || !outlineConf) {
+          if (graphGl.textSeg.vertCount > 0 || graphGl.textSeg.key !== 'text-empty' || textPool.slotCount > 0) {
+            textPool.clear(graphGl.textSeg);
+          }
+          if (textPlateSeg.vertCount > 0 || textPlatePool.entries.size > 0) {
+            textPlatePool.clear(textPlateSeg);
+            textPlateSeg.key = 'text-plates-empty';
+          }
+          return;
+        }
+        if (!skipBeginFull && graphGl.textCache) graphGl.textCache.beginFullFrame();
+        const quads: Array<{key: string; tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}> = [];
+        textPlatePool.beginBulk(textPlateSeg);
+        const edges = state.edges;
+        const isPlate = outlineConf.mode === 'plate';
+        for (let ei = 0; ei < edges.length; ei++) {
+          const e: any = edges[ei];
+          const eid = typeof e.id === 'string' ? e.id : String(e.id);
+          const rec = incEdgeMap.get(eid);
+          if (!rec || !rec.d || !rec.v) continue;
+          if (checkRange && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
+          const texts = edgeLabelWeightText(e, true);
           if (!texts.labelText && !texts.weightText) continue;
-          const a = nodeById(ed.e.from), b = nodeById(ed.e.to);
-          if (!a || !b) continue;
-          // Culling disabled for WebGL: render all labels (performance is handled by retained buffers / camera-only fast path).
-          const lp = mapRenderPointToCss(m, ed.d.labelX, ed.d.labelY);
-          const v = ed.v;
-          const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
-          const fontSizeRS = fontSizeCss * inv;
-          const fontFamily = v.labelFont || 'Inter, sans-serif';
-          const labelColor = v.labelColor || '#dbeafe';
-          const outlineConf = labelOutlineConf();
-          const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 12) * m.scale;
+          const lp = mapRenderPointToCss(m, rec.d.labelX, rec.d.labelY);
           const hasBoth = Boolean(texts.labelText && texts.weightText);
-          const labelOffsetY = hasBoth ? -((v.labelSize || 12) * 0.75 + 2) * rs : 0;
-          const pushText = (txt: string, yOff: number) => {
-            const dpr = (m as any).dpr || graphGl.lastDpr || 1;
-            const fontPxRaster = Math.max(6, Math.round(fontSizeCss * dpr));
-            const outlineWRaster = outlineWScreen * dpr;
-            if (outlineConf.mode === 'plate') {
-              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
-              if (tex) {
-                const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
-                const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
-                const plateH = fontSizeRS * 1.12 + platePad;
-                textPlateBuilder.pushRect(lp.x, lp.y + yOff, plateW, plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
-                textQuads.push({ tex, x: lp.x, y: lp.y + yOff, anchor: 'middle', baseline: 'middle', scale: fontSizeRS / tex.fontPx, alpha: 1 });
+          const labelOffsetY = hasBoth ? -((rec.v.labelSize || 12) * 0.75 + 2) * rs : 0;
+          if (texts.labelText) {
+            const entry = makeEdgeLabelEntry(texts.labelText, labelOffsetY, lp, rec.v, m, rs, inv, outlineConf);
+            if (entry) {
+              quads.push({ key: 'el:' + eid, tex: entry.tex, x: entry.x, y: entry.y, anchor: 'middle', baseline: 'middle', scale: entry.scale, alpha: 1 });
+              if (isPlate && entry.plateW > 0) {
+                const pb = graphGl.shapeBuilder; pb.clear();
+                pb.pushRect(entry.x, entry.y, entry.plateW, entry.plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+                textPlatePool.set(textPlateSeg, 'el:' + eid, pb.buf, pb.len, entry.x, entry.y);
               }
-            } else {
-              const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
-              const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-              const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
-              if (tex) textQuads.push({ tex, x: lp.x, y: lp.y + yOff, anchor: 'middle', baseline: 'middle', scale: fontSizeRS / tex.fontPx, alpha: 1 });
             }
-          };
-          if (texts.labelText) pushText(texts.labelText, labelOffsetY);
-          if (texts.weightText) pushText(texts.weightText, 0);
+          }
+          if (texts.weightText) {
+            const entry = makeEdgeLabelEntry(texts.weightText, 0, lp, rec.v, m, rs, inv, outlineConf);
+            if (entry) {
+              quads.push({ key: 'ew:' + eid, tex: entry.tex, x: entry.x, y: entry.y, anchor: 'middle', baseline: 'middle', scale: entry.scale, alpha: 1 });
+              if (isPlate && entry.plateW > 0) {
+                const pb = graphGl.shapeBuilder; pb.clear();
+                pb.pushRect(entry.x, entry.y, entry.plateW, entry.plateH, parseCssColorToRgba(outlineConf.color, '#020617'));
+                textPlatePool.set(textPlateSeg, 'ew:' + eid, pb.buf, pb.len, entry.x, entry.y);
+              }
+            }
+          }
         }
-        // node labels
-        for (const n of state.nodes) {
+        textPlatePool.endBulk();
+        textPlatePool.flush(textPlateSeg, gl);
+        for (let ni = 0; ni < nodeCount; ni++) {
+          const n: any = _nodesForKey[ni];
           if (!n.label) continue;
-          if (rangeActive && visIds && !visIds.has(n.id)) continue;
+          if (checkRange && visIds && !visIds.has(n.id)) continue;
           const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
           const p = mapWorldToCss(m, n.x, n.y);
-          const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
-          const fontSizeRS = fontSizeScreen * inv;
-          const dpr = (m as any).dpr || graphGl.lastDpr || 1;
-          const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
-          const fontFamily = v.labelFont || 'Inter, sans-serif';
-          const labelColor = v.labelColor || '#f8fafc';
-          const outlineConf = labelOutlineConf();
-          const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale;
-          const outlineWRaster = outlineWScreen * dpr;
-          let anchor = 'middle', baseline = 'middle';
-          let lx = 0, ly = 0;
-          const offset = (Math.max(v.width || 50, v.height || 50) / 2 + (v.labelSize || 13) * 0.7) * rs;
-          if (v.labelPosition === 'top') { ly = -offset; baseline = 'auto'; }
-          else if (v.labelPosition === 'bottom') { ly = offset; baseline = 'hanging'; }
-          else if (v.labelPosition === 'left') { lx = -offset; anchor = 'end'; }
-          else if (v.labelPosition === 'right') { lx = offset; anchor = 'start'; }
-          const tx = p.x + lx;
-          const ty = p.y + ly;
-          if (outlineConf.mode === 'plate') {
-            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
-            if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
-          } else {
-            const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
-            const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-            const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 800);
-            if (tex) textQuads.push({ tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx, alpha: 1 });
+          const entry = makeNodeLabelEntry(n, v, p, m, rs, inv, outlineConf);
+          if (entry) {
+            const nid = typeof n.id === 'string' ? n.id : String(n.id);
+            quads.push({ key: 'n:' + nid, tex: entry.tex, x: entry.x, y: entry.y, anchor: entry.anchor, baseline: entry.baseline, scale: entry.scale, alpha: 1 });
+          }
+        }
+        if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+        textPool.loadGrouped(graphGl.textSeg, gl, quads);
+        gAny.lastTextScale = m.scale;
+        gAny.lastTextDpr = m.dpr;
+        gAny.lastTextCacheGen = graphGl.textCache?.generation ?? 0;
+      };
+
+      const ensureQuadCapacity = (needSlots: number): boolean => {
+        const needFloats = needSlots * quadFloatsPerNode;
+        const curData = graphGl.nodeQuadSeg.data;
+        let curVis = graphGl.lastQuadVisibleBySlot;
+        let grew = false;
+        if (!curData || curData.length < needFloats || graphGl.nodeQuadSeg.gpuBytes < needFloats * 4 || !curVis || curVis.length < needSlots) {
+          let cap = Math.max(64, curData ? ((curData.length / quadFloatsPerNode) | 0) : 0);
+          while (cap < needSlots) cap *= 2;
+          const nextData = new Float32Array(cap * quadFloatsPerNode);
+          if (curData && graphGl.lastQuadSlotCount > 0) {
+            nextData.set(curData.subarray(0, Math.min(curData.length, graphGl.lastQuadSlotCount * quadFloatsPerNode)));
+          }
+          graphGl.nodeQuadSeg.data = nextData;
+          const nextVis = new Uint8Array(cap);
+          if (curVis && graphGl.lastQuadSlotCount > 0) {
+            nextVis.set(curVis.subarray(0, Math.min(curVis.length, graphGl.lastQuadSlotCount)));
+          }
+          graphGl.lastQuadVisibleBySlot = nextVis;
+          grew = true;
+        }
+        return grew;
+      };
+
+      const finishRetainedFrame = (): void => {
+        if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
+        graphGl.lastNodeCount = nodeCount;
+        graphGlDrawRetained(m);
+        graphGlSetA11y(`Graph (WebGL): ${nodeCount} nodes, ${edgeCount} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`);
+      };
+
+      // --- Fast path A: edge-selection-only (non-bulk) ---
+      // Halos live in edgeSelSeg directly beneath edgesSeg, so toggling edge
+      // selection never touches edge bodies, nodes, or labels.
+      if (selOnlyEdge && prevIncValid && !bulk && gAny.incEdgeMap instanceof Map) {
+        const edgeMap: Map<string, any> | null = (typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
+        rebuildEdgeSelSeg(selectedEdges, false, gAny.incEdgeMap, edgeMap, m, rs, gl);
+        finishRetainedFrame();
+        return;
+      }
+
+      // --- Fast path B: unified incremental update ---
+      // Covers node selection, addNode (cleanAppend), drag/gizmo (posOnlyChange),
+      // addEdge, addConnectedNode, color/style/label edits, flips, delete, and undo/redo.
+      const textScaleOk = !showLabels || (Math.abs(m.scale - (gAny.lastTextScale || 0)) < 1e-6 && m.dpr === gAny.lastTextDpr && (graphGl.textCache?.generation ?? 0) === prevTextCacheGen);
+      const canTryInc = prevIncValid && prevPointMode === false && !rangeActive && !prevIncRangeActive
+        && !bulkChanged && !textNeedsReraster && sameNodeSettings && sameEdgeSettings
+        && psBucket === prevNodePsBucket && atlasGen === prevAtlasGen
+        && (graphGl.nodeQuadSeg as any)._atlas === atlasObj
+        && textScaleOk
+        && gAny.incNodeMap instanceof Map && gAny.incEdgeMap instanceof Map && gAny.incEdgesByNode instanceof Map
+        && gAny.solidRectRingOff instanceof Map
+        && !!graphGl.nodeQuadSeg.data && !!graphGl.lastQuadVisibleBySlot && Array.isArray(graphGl.lastQuadTexBySlot)
+        && !edgesPool.needsCompact() && !solidPool.needsCompact() && !textPlatePool.needsCompact() && !textPool.needsCompact()
+        && ((gAny.deadQuadSlots || 0) <= Math.max(64, graphGl.lastQuadSlotCount >> 1));
+
+      if (canTryInc) {
+        const incNodeMap: Map<string, GlIncNodeRec> = gAny.incNodeMap;
+        const incEdgeMap: Map<string, GlIncEdgeRec> = gAny.incEdgeMap;
+        const incNodeArr: GlIncNodeRec[] = Array.isArray(gAny.incNodeArr) ? gAny.incNodeArr : (gAny.incNodeArr = []);
+        const incEdgeArr: GlIncEdgeRec[] = Array.isArray(gAny.incEdgeArr) ? gAny.incEdgeArr : (gAny.incEdgeArr = []);
+        const incEdgesByNode: Map<string, Set<string>> = gAny.incEdgesByNode;
+        const ringOffMap: Map<string, number> = gAny.solidRectRingOff;
+        const quadTexBySlot = graphGl.lastQuadTexBySlot;
+
+        const patchNodeSelectionOnly = (nid: string, rec: GlIncNodeRec, dirtyQuadSlots: number[], quadData: Float32Array, quadVis: Uint8Array): void => {
+          const n = getNode(nid);
+          if (!n) return;
+          const selRing = !bulk && selectedNodes.has(nid);
+          stampIncNodeRec(rec, n, selRing);
+          const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+          const shape = v.shape || 'circle';
+          const isPlainRect = (shape === 'rect' || shape === 'square');
+          const ringOff = ringOffMap.get(nid);
+          if (isPlainRect && ringOff !== undefined && graphGl.nodeSolidSeg.data && !quadVis[rec.slot]) {
+            const p = mapWorldToCss(m, n.x, n.y);
+            writeRectSelRingFloats(graphGl.nodeSolidSeg.data, ringOff, p.x, p.y, (v.width || 50) * rs, (v.height || 50) * rs, selRing);
+            if (!solidPool.needFullUpload) solidPool.dirty.push(ringOff, ringOff + SOLID_RECT_RING_FLOATS);
+            return;
+          }
+          const usedAtlas = emitNodeQuad(rec.slot, n, v, quadData, quadTexBySlot, quadVis);
+          dirtyQuadSlots.push(rec.slot);
+          emitNodeSolid(nid, n, v, usedAtlas, ringOffMap);
+        };
+
+        const flushQuadUpdates = (grew: boolean, dirtySlots: number[]): void => {
+          const qd = graphGl.nodeQuadSeg.data!;
+          const sc = graphGl.lastQuadSlotCount;
+          graphGl.nodeQuadSeg.slots = sc;
+          graphGl.nodeQuadSeg.itemCount = nodeCount;
+          graphGl.nodeQuadSeg.vertCount = sc * 6;
+          if (grew || !graphGl.nodeQuadSeg.vbo || graphGl.nodeQuadSeg.gpuBytes < qd.byteLength) {
+            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+            gl.bufferData(gl.ARRAY_BUFFER, qd, gl.DYNAMIC_DRAW);
+            graphGl.nodeQuadSeg.gpuBytes = qd.byteLength;
+          } else if (dirtySlots.length > 0) {
+            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+            glUploadCoalescedSlots(gl, qd, dirtySlots, quadFloatsPerNode, 16);
+          }
+        };
+
+        // B1: node-selection-only (O(|delta|))
+        if (selOnlyNode) {
+          if (!bulk && selAffectedNodes && selAffectedNodes.size > 0) {
+            const dirtyQuadSlots: number[] = [];
+            const qd = graphGl.nodeQuadSeg.data!;
+            const qv = graphGl.lastQuadVisibleBySlot!;
+            for (const nid of selAffectedNodes) {
+              const rec = incNodeMap.get(nid);
+              if (rec) patchNodeSelectionOnly(nid, rec, dirtyQuadSlots, qd, qv);
+            }
+            flushQuadUpdates(false, dirtyQuadSlots);
+            solidPool.flush(graphGl.nodeSolidSeg, gl);
+          }
+          finishRetainedFrame();
+          return;
+        }
+
+        // B2: clean tail-only node append (addNode / addNodeFromMatrix, O(added + |selDelta|))
+        if (wasCleanAppend && prevN > 0 && !(selEdgeChanged && bulk)) {
+          let appendOk = true;
+          for (let i = prevN; i < nodeCount; i++) {
+            const id = typeof _nodesForKey[i].id === 'string' ? _nodesForKey[i].id : String(_nodesForKey[i].id);
+            if (incNodeMap.has(id) || incEdgesByNode.has(id)) { appendOk = false; break; }
+          }
+          if (appendOk) {
+            const added = nodeCount - prevN;
+            const grew = ensureQuadCapacity(graphGl.lastQuadSlotCount + added);
+            const qd = graphGl.nodeQuadSeg.data!;
+            const qv = graphGl.lastQuadVisibleBySlot!;
+            const dirtyQuadSlots: number[] = [];
+            if (!bulk && selAffectedNodes && selAffectedNodes.size > 0) {
+              for (const nid of selAffectedNodes) {
+                const rec = incNodeMap.get(nid);
+                if (rec) patchNodeSelectionOnly(nid, rec, dirtyQuadSlots, qd, qv);
+              }
+            }
+            for (let i = prevN; i < nodeCount; i++) {
+              const n = _nodesForKey[i];
+              const id = typeof n.id === 'string' ? n.id : String(n.id);
+              const slot = graphGl.lastQuadSlotCount++;
+              quadTexBySlot.push(null);
+              qv[slot] = 0;
+              graphGl.nodeQuadSeg.nodeSlot.set(id, slot);
+              const selRing = !bulk && selectedNodes.size > 0 && selectedNodes.has(id);
+              const rec = makeIncNodeRec(id, slot, n, selRing, (gAny.incNodeSeq = (gAny.incNodeSeq || 0) + 1));
+              incNodeMap.set(id, rec);
+              incNodeArr.push(rec);
+              const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+              const usedAtlas = emitNodeQuad(slot, n, v, qd, quadTexBySlot, qv);
+              dirtyQuadSlots.push(slot);
+              emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+              if (showLabels && outlineConf && n.label) {
+                const p = mapWorldToCss(m, n.x, n.y);
+                const entry = makeNodeLabelEntry(n, v, p, m, rs, inv, outlineConf);
+                if (entry) textPool.set(graphGl.textSeg, 'n:' + id, entry.tex, entry.x, entry.y, entry.anchor, entry.baseline, entry.scale, 1);
+              }
+            }
+            if (selEdgeChanged) {
+              const edgeMap: Map<string, any> | null = (typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, state.edges) : null;
+              rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMap, m, rs, gl);
+            }
+            if (draftChanged || draftKey) {
+              const ob = new GlMeshBuilder();
+              buildGraphGlOverlay(ob, m, rs, inv);
+              glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
+            }
+            if (showLabels) {
+              if ((graphGl.textCache?.generation ?? 0) !== prevTextCacheGen) {
+                rebuildAllTextIntoPool(incEdgeMap, false);
+              } else {
+                if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+                textPool.flush(graphGl.textSeg, gl);
+              }
+            }
+            flushQuadUpdates(grew, dirtyQuadSlots);
+            solidPool.flush(graphGl.nodeSolidSeg, gl);
+            finishRetainedFrame();
+            return;
+          }
+        }
+
+        // B3: position/size-only mutation (drag / gizmo / nudge) — never scans untouched edges.
+        if (posOnlyChange && nodeCount === incNodeMap.size) {
+          const stamp = (gAny.incStamp = ((gAny.incStamp || 0) + 1) | 0);
+          let incOk = true;
+          let prevMaxSeq = -1;
+          const dirtyNodes: Array<{ id: string; n: any; rec: GlIncNodeRec }> = [];
+          const dirtyGeomNodeIds = new Set<string>();
+          const nArrLen = incNodeArr.length;
+          for (let i = 0; i < nodeCount; i++) {
+            const n = _nodesForKey[i];
+            const id = typeof n.id === 'string' ? n.id : String(n.id);
+            const cand = i < nArrLen ? incNodeArr[i] : null;
+            const rec = (cand && cand.id === id) ? cand : incNodeMap.get(id);
+            if (!rec || rec.seen === stamp || rec.seq <= prevMaxSeq) { incOk = false; break; }
+            rec.seen = stamp;
+            prevMaxSeq = rec.seq;
+            if (incNodeGeomChanged(rec, n)) {
+              dirtyNodes.push({ id, n, rec });
+              dirtyGeomNodeIds.add(id);
+            }
+          }
+          if (incOk && dirtyNodes.length <= Math.max(16, (nodeCount * 0.6) | 0)) {
+            const qd = graphGl.nodeQuadSeg.data!;
+            const qv = graphGl.lastQuadVisibleBySlot!;
+            const dirtyQuadSlots: number[] = [];
+            for (let i = 0; i < dirtyNodes.length; i++) {
+              const { id, n, rec } = dirtyNodes[i];
+              stampIncNodeRec(rec, n, !bulk && selectedNodes.size > 0 && selectedNodes.has(id));
+              const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+              const usedAtlas = emitNodeQuad(rec.slot, n, v, qd, quadTexBySlot, qv);
+              dirtyQuadSlots.push(rec.slot);
+              emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+              if (showLabels && outlineConf) {
+                if (n.label) {
+                  const p = mapWorldToCss(m, n.x, n.y);
+                  const entry = makeNodeLabelEntry(n, v, p, m, rs, inv, outlineConf);
+                  if (entry) textPool.set(graphGl.textSeg, 'n:' + id, entry.tex, entry.x, entry.y, entry.anchor, entry.baseline, entry.scale, 1);
+                  else textPool.remove('n:' + id);
+                } else {
+                  textPool.remove('n:' + id);
+                }
+              }
+            }
+            if (!bulk && selAffectedNodes && selAffectedNodes.size > 0) {
+              for (const nid of selAffectedNodes) {
+                if (dirtyGeomNodeIds.has(nid)) continue;
+                const rec = incNodeMap.get(nid);
+                if (rec) patchNodeSelectionOnly(nid, rec, dirtyQuadSlots, qd, qv);
+              }
+            }
+            const dirtyEdgeIds = new Set<string>();
+            for (const nid of dirtyGeomNodeIds) {
+              const inc = incEdgesByNode.get(nid);
+              if (inc) for (const eid of inc) dirtyEdgeIds.add(eid);
+            }
+            if (selEdgeChanged && bulk && selAffectedEdges) {
+              for (const eid of selAffectedEdges) dirtyEdgeIds.add(eid);
+            }
+            const edgeMap: Map<string, any> | null = (dirtyEdgeIds.size > 0 || selEdgeChanged) && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined'
+              ? indexFor(edgeIndex, state.edges) : null;
+            if (dirtyEdgeIds.size > 0 && typeof buildEdgeOffsetCache === 'function') buildEdgeOffsetCache();
+            let needSelEdgeRebuild = selEdgeChanged && !bulk;
+            for (const eid of dirtyEdgeIds) {
+              const rec = incEdgeMap.get(eid);
+              const e = edgeMap ? edgeMap.get(eid) : edgeById(eid);
+              if (!rec || !e) continue;
+              const a = getNode(e.from), b = getNode(e.to);
+              let d = (a && b) ? edgePath(a, b, e, localVC, true) : null;
+              if (d && d.kind === 'none') d = null;
+              rec.d = d;
+              if (!rec.v) rec.v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+              const selBulk = bulk && selectedEdges.size > 0 && selectedEdges.has(eid);
+              if (selEdgeChanged && bulk) rec.selBulk = selBulk;
+              emitEdgeBodyToPool(eid, e, d, rec.v, selBulk, m, edgesPool);
+              if (!bulk && selectedEdges.has(eid)) needSelEdgeRebuild = true;
+              if (showLabels && outlineConf) {
+                syncEdgeLabelsInPool(eid, e, d, rec.v, m, rs, inv, outlineConf, textPool, textPlatePool, textPlateSeg);
+              }
+            }
+            if (needSelEdgeRebuild) rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMap, m, rs, gl);
+            if (draftChanged || draftKey) {
+              const ob = new GlMeshBuilder();
+              buildGraphGlOverlay(ob, m, rs, inv);
+              glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
+            }
+            if (showLabels) {
+              if ((graphGl.textCache?.generation ?? 0) !== prevTextCacheGen) {
+                rebuildAllTextIntoPool(incEdgeMap, false);
+              } else {
+                if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+                textPool.flush(graphGl.textSeg, gl);
+                textPlatePool.flush(textPlateSeg, gl);
+              }
+            }
+            flushQuadUpdates(false, dirtyQuadSlots);
+            solidPool.flush(graphGl.nodeSolidSeg, gl);
+            edgesPool.flush(graphGl.edgesSeg, gl);
+            finishRetainedFrame();
+            return;
+          }
+        }
+
+        // B4: general incremental diff (addEdge, addConnectedNode, color/style/label edit,
+        // flip, delete, undo/redo, paste). Read-only validation runs before any mutation.
+        if (!posOnlyChange) {
+          const stamp = (gAny.incStamp = ((gAny.incStamp || 0) + 1) | 0);
+          let incOk = true;
+          const addedNodes: Array<{ id: string; n: any }> = [];
+          const deletedNodeIds: string[] = [];
+          // bitmask per dirty node: 1=geom, 2=vis, 4=lbl
+          const dirtyNodes: Array<{ id: string; n: any; rec: GlIncNodeRec; flags: number }> = [];
+          const dirtyGeomNodeIds = new Set<string>();
+          const skipNodeScan = (dataSame || (fpComputed && nodesDataSame)) && !(selNodeChanged && !bulk);
+          if (!skipNodeScan) {
+            if ((dataSame || (fpComputed && nodesDataSame)) && selAffectedNodes) {
+              for (const nid of selAffectedNodes) {
+                const rec = incNodeMap.get(nid);
+                const n = getNode(nid);
+                if (rec && n) dirtyNodes.push({ id: nid, n, rec, flags: 2 });
+              }
+            } else {
+              const checkSelNode = !bulk && selectedNodes.size > 0;
+              const nArrLen = incNodeArr.length;
+              let prevMaxSeq = -1;
+              let sawNew = false;
+              let surviving = 0;
+              for (let i = 0; i < nodeCount; i++) {
+                const n = _nodesForKey[i];
+                const id = typeof n.id === 'string' ? n.id : String(n.id);
+                const cand = i < nArrLen ? incNodeArr[i] : null;
+                const rec = (cand && cand.id === id) ? cand : incNodeMap.get(id);
+                if (rec) {
+                  if (sawNew || rec.seen === stamp || rec.seq <= prevMaxSeq) { incOk = false; break; }
+                  rec.seen = stamp;
+                  prevMaxSeq = rec.seq;
+                  surviving++;
+                  const flags = diffIncNodeRec(rec, n, checkSelNode && selectedNodes.has(id));
+                  if (flags) {
+                    if (flags & 1) dirtyGeomNodeIds.add(id);
+                    dirtyNodes.push({ id, n, rec, flags });
+                  }
+                } else {
+                  sawNew = true;
+                  addedNodes.push({ id, n });
+                  dirtyGeomNodeIds.add(id);
+                }
+              }
+              if (incOk && surviving !== incNodeMap.size) {
+                for (const rec of incNodeMap.values()) {
+                  if (rec.seen !== stamp) {
+                    deletedNodeIds.push(rec.id);
+                    dirtyGeomNodeIds.add(rec.id);
+                  }
+                }
+              }
+              if (incOk && (addedNodes.length + deletedNodeIds.length + dirtyNodes.length) > Math.max(32, (nodeCount * 0.6) | 0)) {
+                incOk = false;
+              }
+            }
+          }
+
+          const addedEdges: Array<{ id: string; e: any }> = [];
+          const deletedEdgeIds: string[] = [];
+          // bitmask per dirty edge: 1=geom, 2=style, 4=lbl
+          const dirtyEdges: Array<{ id: string; e: any; rec: GlIncEdgeRec; flags: number }> = [];
+          const rawEdgesUnchanged = (dataSame || (fpComputed && edgesRawSame)) && !(selEdgeChanged && bulk);
+          let edgeMapForInc: Map<string, any> | null = null;
+          if (incOk) {
+            const edges = state.edges;
+            if (rawEdgesUnchanged) {
+              if (dirtyGeomNodeIds.size > 0) {
+                const seenE = new Set<string>();
+                edgeMapForInc = (typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') ? indexFor(edgeIndex, edges) : null;
+                if (typeof buildEdgeOffsetCache === 'function') buildEdgeOffsetCache();
+                for (const nid of dirtyGeomNodeIds) {
+                  const inc = incEdgesByNode.get(nid);
+                  if (!inc) continue;
+                  for (const eid of inc) {
+                    if (seenE.has(eid)) continue;
+                    seenE.add(eid);
+                    const rec = incEdgeMap.get(eid);
+                    const e = edgeMapForInc ? edgeMapForInc.get(eid) : edgeById(eid);
+                    if (rec && e) dirtyEdges.push({ id: eid, e, rec, flags: 1 });
+                  }
+                }
+              }
+            } else {
+              if (typeof buildEdgeOffsetCache === 'function') buildEdgeOffsetCache();
+              const hasParallel = typeof edgeOffsetHasParallel !== 'undefined' ? edgeOffsetHasParallel : true;
+              const checkSelBulk = bulk && selectedEdges.size > 0;
+              const hasDirtyGeomNodes = dirtyGeomNodeIds.size > 0;
+              const eArrLen = incEdgeArr.length;
+              let prevMaxSeq = -1;
+              let sawNew = false;
+              let surviving = 0;
+              for (let i = 0; i < edgeCount; i++) {
+                const e = edges[i];
+                const id = typeof e.id === 'string' ? e.id : String(e.id);
+                const cand = i < eArrLen ? incEdgeArr[i] : null;
+                const rec = (cand && cand.id === id) ? cand : incEdgeMap.get(id);
+                if (rec) {
+                  if (sawNew || rec.seen === stamp || rec.seq <= prevMaxSeq) { incOk = false; break; }
+                  rec.seen = stamp;
+                  prevMaxSeq = rec.seq;
+                  surviving++;
+                  const lane = hasParallel && typeof edgeSiblingOffset === 'function' ? edgeSiblingOffset(e) : 0;
+                  let flags = diffIncEdgeRec(rec, e, lane, checkSelBulk && selectedEdges.has(id));
+                  if (hasDirtyGeomNodes && (dirtyGeomNodeIds.has(rec.from) || dirtyGeomNodeIds.has(rec.to))) flags |= 1;
+                  if (flags) dirtyEdges.push({ id, e, rec, flags });
+                } else {
+                  sawNew = true;
+                  addedEdges.push({ id, e });
+                }
+              }
+              if (incOk && surviving !== incEdgeMap.size) {
+                for (const rec of incEdgeMap.values()) {
+                  if (rec.seen !== stamp) deletedEdgeIds.push(rec.id);
+                }
+              }
+              if (incOk && (addedEdges.length + deletedEdgeIds.length + dirtyEdges.length) > Math.max(32, (edgeCount * 0.6) | 0)) {
+                incOk = false;
+              }
+            }
+          }
+
+          // Reject duplicate IDs among newly added nodes/edges.
+          if (incOk && addedNodes.length > 1) {
+            const s = new Set<string>();
+            for (let i = 0; i < addedNodes.length; i++) {
+              if (s.has(addedNodes[i].id)) { incOk = false; break; }
+              s.add(addedNodes[i].id);
+            }
+          }
+          if (incOk && addedEdges.length > 1) {
+            const s = new Set<string>();
+            for (let i = 0; i < addedEdges.length; i++) {
+              if (s.has(addedEdges[i].id)) { incOk = false; break; }
+              s.add(addedEdges[i].id);
+            }
+          }
+
+          if (incOk) {
+            const grew = addedNodes.length > 0 ? ensureQuadCapacity(graphGl.lastQuadSlotCount + addedNodes.length) : false;
+            const qd = graphGl.nodeQuadSeg.data!;
+            const qv = graphGl.lastQuadVisibleBySlot!;
+            const dirtyQuadSlots: number[] = [];
+
+            // Commit deleted nodes
+            if (deletedNodeIds.length > 0) {
+              for (let i = 0; i < deletedNodeIds.length; i++) {
+                const id = deletedNodeIds[i];
+                const rec = incNodeMap.get(id);
+                if (!rec) continue;
+                qv[rec.slot] = 0;
+                quadTexBySlot[rec.slot] = null;
+                graphGl.nodeQuadSeg.nodeSlot.delete(id);
+                gAny.deadQuadSlots = (gAny.deadQuadSlots || 0) + 1;
+                solidPool.remove(graphGl.nodeSolidSeg, id);
+                ringOffMap.delete(id);
+                textPool.remove('n:' + id);
+                incNodeMap.delete(id);
+              }
+              let k = 0;
+              for (let i = 0; i < incNodeArr.length; i++) {
+                const r = incNodeArr[i];
+                if (incNodeMap.get(r.id) === r) incNodeArr[k++] = r;
+              }
+              incNodeArr.length = k;
+            }
+            // Commit dirty nodes
+            const checkSelNodeCommit = !bulk && selectedNodes.size > 0;
+            for (let i = 0; i < dirtyNodes.length; i++) {
+              const { id, n, rec, flags } = dirtyNodes[i];
+              stampIncNodeRec(rec, n, checkSelNodeCommit && selectedNodes.has(id));
+              const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+              let usedAtlas = Boolean(qv[rec.slot]);
+              if (flags & 3) {
+                usedAtlas = emitNodeQuad(rec.slot, n, v, qd, quadTexBySlot, qv);
+                dirtyQuadSlots.push(rec.slot);
+                emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+              } else if (plateMode && (flags & 4)) {
+                emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+              }
+              if (showLabels && outlineConf && (flags & 5)) {
+                if (n.label) {
+                  const p = mapWorldToCss(m, n.x, n.y);
+                  const entry = makeNodeLabelEntry(n, v, p, m, rs, inv, outlineConf);
+                  if (entry) textPool.set(graphGl.textSeg, 'n:' + id, entry.tex, entry.x, entry.y, entry.anchor, entry.baseline, entry.scale, 1);
+                  else textPool.remove('n:' + id);
+                } else {
+                  textPool.remove('n:' + id);
+                }
+              }
+            }
+            // Commit added nodes
+            for (let i = 0; i < addedNodes.length; i++) {
+              const { id, n } = addedNodes[i];
+              const slot = graphGl.lastQuadSlotCount++;
+              quadTexBySlot.push(null);
+              qv[slot] = 0;
+              graphGl.nodeQuadSeg.nodeSlot.set(id, slot);
+              const rec = makeIncNodeRec(id, slot, n, checkSelNodeCommit && selectedNodes.has(id), (gAny.incNodeSeq = (gAny.incNodeSeq || 0) + 1));
+              incNodeMap.set(id, rec);
+              incNodeArr.push(rec);
+              const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+              const usedAtlas = emitNodeQuad(slot, n, v, qd, quadTexBySlot, qv);
+              dirtyQuadSlots.push(slot);
+              emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+              if (showLabels && outlineConf && n.label) {
+                const p = mapWorldToCss(m, n.x, n.y);
+                const entry = makeNodeLabelEntry(n, v, p, m, rs, inv, outlineConf);
+                if (entry) textPool.set(graphGl.textSeg, 'n:' + id, entry.tex, entry.x, entry.y, entry.anchor, entry.baseline, entry.scale, 1);
+              }
+            }
+
+            let needSelEdgeRebuild = selEdgeChanged;
+            // Commit deleted edges
+            if (deletedEdgeIds.length > 0) {
+              for (let i = 0; i < deletedEdgeIds.length; i++) {
+                const id = deletedEdgeIds[i];
+                const rec = incEdgeMap.get(id);
+                if (!rec) continue;
+                incDetachEdge(incEdgesByNode, rec.from, rec.to, id);
+                edgesPool.remove(graphGl.edgesSeg, id);
+                textPool.remove('el:' + id); textPool.remove('ew:' + id);
+                textPlatePool.remove(textPlateSeg, 'el:' + id); textPlatePool.remove(textPlateSeg, 'ew:' + id);
+                incEdgeMap.delete(id);
+                if (!bulk && (selectedEdges.has(id) || (prevSelEdges && prevSelEdges.has(id)))) needSelEdgeRebuild = true;
+              }
+              let k = 0;
+              for (let i = 0; i < incEdgeArr.length; i++) {
+                const r = incEdgeArr[i];
+                if (incEdgeMap.get(r.id) === r) incEdgeArr[k++] = r;
+              }
+              incEdgeArr.length = k;
+            }
+            const hasParallel = typeof edgeOffsetHasParallel !== 'undefined' ? edgeOffsetHasParallel : true;
+            const checkSelBulkCommit = bulk && selectedEdges.size > 0;
+            // Commit dirty edges
+            for (let i = 0; i < dirtyEdges.length; i++) {
+              const { id, e, rec, flags } = dirtyEdges[i];
+              const lane = hasParallel && typeof edgeSiblingOffset === 'function' ? edgeSiblingOffset(e) : 0;
+              const selBulk = checkSelBulkCommit && selectedEdges.has(id);
+              stampIncEdgeRec(rec, e, lane, selBulk);
+              const nf = typeof e.from === 'string' ? e.from : String(e.from ?? '');
+              const nt = typeof e.to === 'string' ? e.to : String(e.to ?? '');
+              if (nf !== rec.from || nt !== rec.to) {
+                incDetachEdge(incEdgesByNode, rec.from, rec.to, id);
+                rec.from = nf; rec.to = nt;
+                incAttachEdge(incEdgesByNode, nf, nt, id);
+              }
+              if (flags & 1) {
+                const a = getNode(e.from), b = getNode(e.to);
+                let d = (a && b) ? edgePath(a, b, e, localVC, true) : null;
+                if (d && d.kind === 'none') d = null;
+                rec.d = d;
+              }
+              if ((flags & 6) || !rec.v) {
+                rec.v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+              }
+              if (flags & 3) {
+                emitEdgeBodyToPool(id, e, rec.d, rec.v, selBulk, m, edgesPool);
+                if (!bulk && selectedEdges.has(id)) needSelEdgeRebuild = true;
+              }
+              if (showLabels && outlineConf && (flags & 5)) {
+                syncEdgeLabelsInPool(id, e, rec.d, rec.v, m, rs, inv, outlineConf, textPool, textPlatePool, textPlateSeg);
+              }
+            }
+            // Commit added edges
+            for (let i = 0; i < addedEdges.length; i++) {
+              const { id, e } = addedEdges[i];
+              const lane = hasParallel && typeof edgeSiblingOffset === 'function' ? edgeSiblingOffset(e) : 0;
+              const selBulk = checkSelBulkCommit && selectedEdges.has(id);
+              const nf = typeof e.from === 'string' ? e.from : String(e.from ?? '');
+              const nt = typeof e.to === 'string' ? e.to : String(e.to ?? '');
+              const a = getNode(e.from), b = getNode(e.to);
+              let d = (a && b) ? edgePath(a, b, e, localVC, true) : null;
+              if (d && d.kind === 'none') d = null;
+              const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+              const rec = makeIncEdgeRec(id, nf, nt, e, lane, selBulk, d, v, (gAny.incEdgeSeq = (gAny.incEdgeSeq || 0) + 1));
+              incEdgeMap.set(id, rec);
+              incEdgeArr.push(rec);
+              incAttachEdge(incEdgesByNode, nf, nt, id);
+              emitEdgeBodyToPool(id, e, d, v, selBulk, m, edgesPool);
+              if (!bulk && selectedEdges.has(id)) needSelEdgeRebuild = true;
+              if (showLabels && outlineConf) {
+                syncEdgeLabelsInPool(id, e, d, v, m, rs, inv, outlineConf, textPool, textPlatePool, textPlateSeg);
+              }
+            }
+
+            if (needSelEdgeRebuild) {
+              if (!edgeMapForInc && !bulk && selectedEdges.size > 0 && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined') {
+                edgeMapForInc = indexFor(edgeIndex, state.edges);
+              }
+              rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMapForInc, m, rs, gl);
+            }
+            if (draftChanged || draftKey) {
+              const ob = new GlMeshBuilder();
+              buildGraphGlOverlay(ob, m, rs, inv);
+              glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
+            }
+            if (showLabels) {
+              if ((graphGl.textCache?.generation ?? 0) !== prevTextCacheGen) {
+                rebuildAllTextIntoPool(incEdgeMap, false);
+              } else {
+                if (graphGl.textCache) { try { graphGl.textCache.flush(); } catch {} }
+                textPool.flush(graphGl.textSeg, gl);
+                textPlatePool.flush(textPlateSeg, gl);
+              }
+            }
+            flushQuadUpdates(grew, dirtyQuadSlots);
+            solidPool.flush(graphGl.nodeSolidSeg, gl);
+            edgesPool.flush(graphGl.edgesSeg, gl);
+            finishRetainedFrame();
+            return;
           }
         }
       }
 
-      // --- Flush retained segments ---
-      if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
-      gl.useProgram(prog.prog);
-      // grid
-      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
-      // edges
-      if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) { currentSegKey = 'edges'; glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, m, false, null); }
-      // node atlas quads (batched by texture, but using retained VBO with per-node ranges)
-      if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0) {
-        // Build contiguous runs by texture.
-        let i = 0;
-        while (i < nodeCount) {
-          const tex = quadTexBySlot[i];
-          if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
-          let j = i + 1;
-          while (j < nodeCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
-          // Draw range [i, j)
-          const startVert = i * 6;
-          const vertCount = (j - i) * 6;
-          currentSegKey = 'node-quads';
-          glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, m, true, tex, startVert);
-          i = j;
-        }
+      // --- Full normal-mode rebuild (initial frame, style/origin/LOD/range change, or compaction) ---
+      if (deferredFp) {
+        // Incremental diff bailed; materialize full dual hashes for subsequent frames.
+        const [nh1, nh2] = graphGlHashNodesRange(_nodesForKey, 0, nodeCount, 2166136261, 5381);
+        const [eh1, eh2] = graphGlHashEdges(state.edges);
+        gAny.lastFpNodeH1 = nh1; gAny.lastFpNodeH2 = nh2;
+        gAny.lastFpEdgeH1 = eh1; gAny.lastFpEdgeH2 = eh2;
+        gAny.fpHashValid = true;
+        sceneKey = `${nh1.toString(36)}-${nh2.toString(36)}-${eh1.toString(36)}-${eh2.toString(36)}:${nodeCount}:${edgeCount}|${fpNodeSettingsKey}|${fpEdgeSettingsKey}`;
+        graphGl.lastSceneKey = sceneKey;
+        gAny.lastSceneKeyFull = sceneKey;
       }
-      // fallback node solid shapes + plates
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) { currentSegKey = 'nodes-solid'; glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, m, false, null); }
-      // overlay
-      if (graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, m, false, null); }
-      // text plates (solid) then text glyphs
-      const textPlateSeg: GlBufSeg = ((graphGl as any).textPlateSeg ||= makeGlSeg());
-      if (!selOnly) {
-        glUploadSeg(textPlateSeg, gl, textPlateBuilder, 'text-plates');
-        if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null); }
-        glRenderTexturedQuads(m, textQuads);
-      } else {
-        // Selection-only: labels unchanged, redraw retained text batches/plates.
-        if (textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null); }
-        const batches = graphGl.lastTextBatches || [];
-        if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && batches.length > 0) {
-          for (const batch of batches) {
-            currentSegKey = 'text-glyphs';
-            glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, m, true, batch.tex, batch.startVert);
-          }
-        }
+      // Also handles zoom-in text-only reraster frames by reusing retained edges & nodes.
+      const textRerasterOnly = dataSame && !selChanged && !draftChanged && !prevPointMode && !bulkChanged
+        && prevIncValid && !rangeActive && !prevIncRangeActive && psBucket === prevNodePsBucket
+        && atlasGen === prevAtlasGen && !plateMode && gAny.incEdgeMap instanceof Map;
+      if (textRerasterOnly) {
+        rebuildAllTextIntoPool(gAny.incEdgeMap, false);
+        finishRetainedFrame();
+        return;
       }
 
-      // Lightweight accessibility summary (no per-node SVG/DOM in WebGL mode).
-      try {
-        const a11y = getGraphA11yLayer();
-        if (a11y) a11y.textContent = `Graph (WebGL): ${state.nodes.length} nodes, ${state.edges.length} edges. Selected: ${selectedNodes.size} nodes, ${selectedEdges.size} edges.`;
-      } catch {}
+      const incNodeMap = new Map<string, GlIncNodeRec>();
+      const incEdgeMap = new Map<string, GlIncEdgeRec>();
+      const incNodeArr: GlIncNodeRec[] = [];
+      const incEdgeArr: GlIncEdgeRec[] = [];
+      const incEdgesByNode = new Map<string, Set<string>>();
+      const ringOffMap = new Map<string, number>();
+      gAny.incNodeMap = incNodeMap;
+      gAny.incEdgeMap = incEdgeMap;
+      gAny.incNodeArr = incNodeArr;
+      gAny.incEdgeArr = incEdgeArr;
+      gAny.incEdgesByNode = incEdgesByNode;
+      gAny.solidRectRingOff = ringOffMap;
+      gAny.pointNodeSlot = null;
+      gAny.deadQuadSlots = 0;
+
+      // 1. Edges
+      if (typeof buildEdgeOffsetCache === 'function') buildEdgeOffsetCache();
+      const hasParallel = typeof edgeOffsetHasParallel !== 'undefined' ? edgeOffsetHasParallel : true;
+      const checkSelBulkFull = bulk && selectedEdges.size > 0;
+      edgesPool.beginBulk(graphGl.edgesSeg);
+      const edges = state.edges;
+      for (let i = 0; i < edgeCount; i++) {
+        const e: any = edges[i];
+        if (rangeActive && visIds && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
+        const id = typeof e.id === 'string' ? e.id : String(e.id);
+        const nf = typeof e.from === 'string' ? e.from : String(e.from ?? '');
+        const nt = typeof e.to === 'string' ? e.to : String(e.to ?? '');
+        const lane = hasParallel && typeof edgeSiblingOffset === 'function' ? edgeSiblingOffset(e) : 0;
+        const selBulk = checkSelBulkFull && selectedEdges.has(id);
+        const a = getNode(e.from), b = getNode(e.to);
+        let d = (a && b) ? edgePath(a, b, e, localVC, true) : null;
+        if (d && d.kind === 'none') d = null;
+        const v = edgeRenderStyleC ? edgeRenderStyleC(e, localVC) : edgeRenderStyle(e);
+        const rec = makeIncEdgeRec(id, nf, nt, e, lane, selBulk, d, v, i + 1);
+        incEdgeMap.set(id, rec);
+        incEdgeArr.push(rec);
+        incAttachEdge(incEdgesByNode, nf, nt, id);
+        emitEdgeBodyToPool(id, e, d, v, selBulk, m, edgesPool);
+      }
+      gAny.incEdgeSeq = edgeCount;
+      edgesPool.endBulk();
+      edgesPool.flush(graphGl.edgesSeg, gl);
+      const edgeMapFull: Map<string, any> | null = (!bulk && selectedEdges.size > 0 && typeof indexFor === 'function' && typeof edgeIndex !== 'undefined')
+        ? indexFor(edgeIndex, edges) : null;
+      rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMapFull, m, rs, gl);
+
+      // 2. Node atlas quads + solid fallback shapes (and optional node label plates)
+      const needQuadFloats = nodeCount * quadFloatsPerNode;
+      let quadNeedFullUpload = false;
+      if (!graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.data.length < needQuadFloats || graphGl.nodeQuadSeg.gpuBytes < needQuadFloats * 4) {
+        let cap = Math.max(64, graphGl.nodeQuadSeg.data ? ((graphGl.nodeQuadSeg.data.length / quadFloatsPerNode) | 0) : 0);
+        while (cap < nodeCount) cap *= 2;
+        graphGl.nodeQuadSeg.data = new Float32Array(cap * quadFloatsPerNode);
+        graphGl.nodeQuadSeg.gpuBytes = 0;
+        quadNeedFullUpload = true;
+      }
+      const quadData = graphGl.nodeQuadSeg.data;
+      const quadCap = (quadData.length / quadFloatsPerNode) | 0;
+      const quadTexBySlot: Array<WebGLTexture | null> = new Array(nodeCount).fill(null);
+      const quadVisibleBySlot = new Uint8Array(Math.max(quadCap, nodeCount));
+      const nodeSlot = new Map<string, number>();
+      solidPool.beginBulk(graphGl.nodeSolidSeg);
+      const beganTextFull = Boolean(showLabels && graphGl.textCache);
+      if (beganTextFull) graphGl.textCache!.beginFullFrame();
+      const checkSelNodeFull = !bulk && selectedNodes.size > 0;
+      for (let i = 0; i < nodeCount; i++) {
+        const n: any = _nodesForKey[i];
+        if (rangeActive && visIds && !visIds.has(n.id)) continue;
+        const id = typeof n.id === 'string' ? n.id : String(n.id);
+        nodeSlot.set(id, i);
+        const rec = makeIncNodeRec(id, i, n, checkSelNodeFull && selectedNodes.has(id), i + 1);
+        incNodeMap.set(id, rec);
+        incNodeArr.push(rec);
+        const v = nodeVisualC ? nodeVisualC(n, localVC) : nodeVisual(n);
+        const usedAtlas = emitNodeQuad(i, n, v, quadData, quadTexBySlot, quadVisibleBySlot);
+        emitNodeSolid(id, n, v, usedAtlas, ringOffMap);
+      }
+      gAny.incNodeSeq = nodeCount;
+      solidPool.endBulk();
+      solidPool.flush(graphGl.nodeSolidSeg, gl);
+
+      graphGl.nodeQuadSeg.nodeSlot = nodeSlot;
+      graphGl.nodeQuadSeg.slots = nodeCount;
+      graphGl.nodeQuadSeg.itemCount = nodeCount;
+      graphGl.nodeQuadSeg.vertCount = nodeCount * 6;
+      graphGl.nodeQuadSeg.key = `nq:${nodeCount}`;
+      (graphGl.nodeQuadSeg as any)._atlas = atlasObj;
+      graphGl.lastQuadTexBySlot = quadTexBySlot;
+      graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
+      graphGl.lastQuadSlotCount = nodeCount;
+      gAny.lastNodePsBucket = psBucket;
+      if (quadNeedFullUpload || !graphGl.nodeQuadSeg.vbo || graphGl.nodeQuadSeg.gpuBytes < quadData.byteLength) {
+        if (nodeCount > 0) {
+          const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.DYNAMIC_DRAW);
+          graphGl.nodeQuadSeg.gpuBytes = quadData.byteLength;
+        }
+      } else if (nodeCount > 0) {
+        const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, quadData.subarray(0, needQuadFloats));
+      }
+
+      // 3. Overlay (drag line / selection draft)
+      const ob = new GlMeshBuilder();
+      buildGraphGlOverlay(ob, m, rs, inv);
+      glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
+
+      // 4. Text plates + text glyphs
+      rebuildAllTextIntoPool(incEdgeMap, rangeActive, beganTextFull);
+
+      gAny.incAtlasGen = atlasGen;
+      gAny.incRangeActive = rangeActive;
+      // Disable incremental tracking if duplicate IDs were present in the full build.
+      gAny.incValid = !rangeActive && incNodeMap.size === nodeCount && incEdgeMap.size === edgeCount;
+
+      finishRetainedFrame();
     } catch (err) {
       console.warn('WebGL graph render failed', err);
       handleGraphGlRuntimeError(err);
     }
   }
 
-  let graphGlRaf = 0;
   function scheduleGraphGlRender() {
     if (typeof isWebglBackendActive !== 'function' || !isWebglBackendActive()) return;
+    if (typeof renderQueued !== 'undefined' && renderQueued) return;
     if (graphGlRaf) return;
     graphGlRaf = requestAnimationFrame(() => {
       graphGlRaf = 0;
@@ -2979,6 +4701,7 @@
       totalW: number; totalH: number;
       // precomputed
       rowLabels: string[]; colLabels: string[]; ids: string[];
+      idToIndex?: Map<string, number>;
       values: any[][]; edgeIds: any[][]; selectedNodes: boolean[]; selectedEdges: Set<string>;
       orderPos: Map<string, number>; allSortedLen: number;
     };
@@ -3070,6 +4793,52 @@
 
   function matrixCellSize() { return { cellW: 64, cellH: 34, headerW: 140, headerH: 58 }; }
 
+  function isDataPaneVisible(viewClass: 'v-matrix' | 'v-edges'): boolean {
+    const main = document.querySelector('.main');
+    return !main || main.classList.contains(viewClass);
+  }
+
+  function syncMatrixEdgeListCanvasSelection(changedNodes: string[] | null = null, changedEdges: string[] | null = null): void {
+    const mHost = document.getElementById('matrixHost');
+    if (mHost && mHost.dataset.canvasRenderer === '1' && matrixCanvas.layout) {
+      const l = matrixCanvas.layout;
+      let dirty = false;
+      if (changedNodes === null || changedNodes.length > 64) {
+        const ids: string[] = l.ids || [];
+        const sel: boolean[] = l.selectedNodes || (l.selectedNodes = new Array(ids.length).fill(false));
+        for (let i = 0; i < ids.length; i++) {
+          const next = isNodeSelected(ids[i]);
+          if (sel[i] !== next) { sel[i] = next; dirty = true; }
+        }
+      } else if (changedNodes.length > 0) {
+        const idToIndex: Map<string, number> | undefined = l.idToIndex;
+        const sel: boolean[] = l.selectedNodes || [];
+        if (idToIndex) {
+          for (let i = 0; i < changedNodes.length; i++) {
+            const idx = idToIndex.get(changedNodes[i]);
+            if (idx === undefined) continue;
+            const next = isNodeSelected(changedNodes[i]);
+            if (sel[idx] !== next) { sel[idx] = next; dirty = true; }
+          }
+        } else {
+          dirty = true;
+        }
+      }
+      if (changedEdges === null || changedEdges.length > 0) {
+        l.selectedEdges = selectedEdgeIds();
+        dirty = true;
+      }
+      if (dirty && isDataPaneVisible('v-matrix')) scheduleMatrixCanvasRedraw();
+    }
+    const eHost = document.getElementById('edgeListHost');
+    if (eHost && eHost.dataset.canvasRenderer === '1' && edgeListCanvas.layout) {
+      // Edge-list rows only highlight selectedEdges, not selectedNodes.
+      if ((changedEdges === null || changedEdges.length > 0) && isDataPaneVisible('v-edges')) {
+        scheduleEdgeListCanvasRedraw();
+      }
+    }
+  }
+
   let matrixCanvasScrollRaf = 0;
   function scheduleMatrixCanvasRedraw() {
     if (matrixCanvasScrollRaf) return;
@@ -3120,6 +4889,9 @@
     const edgeSel = selectedEdgeIds();
     const allSorted = sortedNodesByOrder();
     const orderPos = new Map(allSorted.map((node:any,i:number)=>[node.id,i]));
+    const ids = visNodes.map((nd:any) => nd.id);
+    const idToIndex = new Map<string, number>();
+    for (let i = 0; i < n; i++) idToIndex.set(ids[i], i);
     const layout = {
       nodes: visNodes,
       n,
@@ -3128,7 +4900,8 @@
       totalH: headerH + n * cellH,
       rowLabels: visNodes.map((nd:any) => nd.label || nd.id),
       colLabels: visNodes.map((nd:any) => nd.label || nd.id),
-      ids: visNodes.map((nd:any) => nd.id),
+      ids,
+      idToIndex,
       values,
       edgeIds,
       selectedNodes: visNodes.map((nd:any) => isNodeSelected(nd.id)),
@@ -3161,6 +4934,7 @@
     const ctx = matrixCanvas.ctx;
     const l = matrixCanvas.layout;
     if (!host || !canvas || !ctx || !l) return;
+    if (!isDataPaneVisible('v-matrix')) return;
 
     const dpr = graphCanvasDpr();
     matrixCanvas.dpr = dpr;
@@ -3168,8 +4942,8 @@
     const edgeSel = l.selectedEdges;
 
     // Viewport-sized canvas (sticky) — avoids huge canvases that are slow/blank.
-    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || totalW)));
-    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || totalH)));
+    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || Math.min(totalW, 1200))));
+    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || Math.min(totalH, 600))));
     const pxW = Math.max(1, Math.floor(viewW * dpr));
     const pxH = Math.max(1, Math.floor(viewH * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }
@@ -3983,11 +5757,12 @@
     const ctx = edgeListCanvas.ctx;
     const l = edgeListCanvas.layout;
     if (!host || !canvas || !ctx || !l) return;
+    if (!isDataPaneVisible('v-edges')) return;
 
     const { rows, rowH, headerH, totalW, totalH, cols, moreCount } = l;
     const dpr = graphCanvasDpr();
-    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || totalW)));
-    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || totalH)));
+    const viewW = Math.max(1, Math.min(totalW, Math.floor(host.clientWidth || Math.min(totalW, 1200))));
+    const viewH = Math.max(1, Math.min(totalH, Math.floor(host.clientHeight || Math.min(totalH, 600))));
     const pxW = Math.max(1, Math.floor(viewW * dpr));
     const pxH = Math.max(1, Math.floor(viewH * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) { canvas.width = pxW; canvas.height = pxH; }

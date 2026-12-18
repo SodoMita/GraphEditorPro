@@ -505,12 +505,17 @@
   const gridLines = $('#gridLines');
   const gridMinorLines = $('#gridMinorLines');
   const gridMajorLines = $('#gridMajorLines');
+  let viewportObserverActive = false;
   updateCameraViewportAspect();
   if(typeof window !== 'undefined' && typeof window.addEventListener === 'function'){
-    window.addEventListener('resize', () => updateCameraViewportAspect(), { passive: true });
+    window.addEventListener('resize', () => { if(typeof invalidateViewportRect === 'function') invalidateViewportRect(); updateCameraViewportAspect(); }, { passive: true });
+    window.addEventListener('scroll', () => { if(typeof invalidateViewportRect === 'function') invalidateViewportRect(); }, { passive: true });
   }
   if(typeof ResizeObserver !== 'undefined' && svg && typeof svg.getBoundingClientRect === 'function'){
-    try { new ResizeObserver(() => updateCameraViewportAspect()).observe(svg); } catch { /* non-DOM test context */ }
+    try {
+      new ResizeObserver(() => { if(typeof invalidateViewportRect === 'function') invalidateViewportRect(); updateCameraViewportAspect(); }).observe(svg);
+      viewportObserverActive = true;
+    } catch { /* non-DOM test context */ }
   }
   function isCanvasOverlayControl(target: any){
     return Boolean(target?.closest?.('.canvas-hud, .zoom-controls, .mode-fab, .edge-tools, .sel-tools, .gizmo-tools'));
@@ -788,7 +793,20 @@
     viewBox: { x:-500, y:-330, w:1000, h:660 }
   });
   let state: GraphState = defaultState();
-  let appHistory: string[] = [], appHistoryIndex = -1;
+  interface HistoryEntry {
+    nodes: GraphNode[];
+    nodeKc: Int32Array;
+    nodeBytes: Int32Array;
+    nodesBytes: number;
+    edges: GraphEdge[];
+    edgeKc: Int32Array;
+    edgeBytes: Int32Array;
+    edgesBytes: number;
+    ctrlMeta: string;
+    dynMeta: string;
+    bytes: number;
+  }
+  let appHistory: HistoryEntry[] = [], appHistoryIndex = -1;
   // Edit generation, not a history index: in-progress form/gesture edits and
   // snapshot restores invalidate async work without creating an undo entry.
   let documentRev = 0;
@@ -856,10 +874,291 @@
   // memory and eviction cost predictable where an entry cap alone would not.
   const HISTORY_MAX_ENTRIES = 100;
   const HISTORY_MAX_BYTES = 48 * 1024 * 1024;
-  // Snapshots are JS strings (UTF-16), so the memory they occupy is two bytes
-  // per code unit. Counting code units here would make the byte cap twice as
-  // permissive as its name claims.
-  const snapshotBytes = (snap: string) => snap.length * 2;
+  // History entries store immutable clones of nodes/edges so consecutive edits
+  // share unchanged objects structurally instead of JSON.stringify'ing the
+  // entire graph on every edit (and undo/redo restores without JSON.parse +
+  // sanitizeState). `bytes` tracks estimated serialized UTF-16 byte size so
+  // HISTORY_MAX_BYTES keeps the same eviction budget.
+  const _hasOwn = Object.prototype.hasOwnProperty;
+  const _KNOWN_NODE_KEYS = new Set(['id','label','x','y','shape','color','type','order','width','height','w','h','strokeColor','strokeSize','strokeStyle','labelColor','labelSize','labelPosition','labelFont','custom','hidden']);
+  const _KNOWN_EDGE_KEYS = new Set(['id','from','to','label','directed','direction','type','weight','color','strokeSize','strokeStyle','arrowSize','labelColor','labelSize','labelFont','custom','order','hidden']);
+  function sameHistoryCustom(a: any, b: any): boolean {
+    if(a === b) return true;
+    if(!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if(ka.length !== kb.length) return false;
+    for(let i = 0; i < ka.length; i++){
+      const k = ka[i];
+      if(!_hasOwn.call(b, k) || a[k] !== b[k]) return false;
+    }
+    return true;
+  }
+  function cloneHistoryRecord(src: any, isNode: boolean): { dst: any; kc: number; bytes: number } {
+    const known = isNode ? _KNOWN_NODE_KEYS : _KNOWN_EDGE_KEYS;
+    const dst: any = {};
+    let kc = 0, bytes = 2, knownOnly = true;
+    for(const k in src){
+      if(!_hasOwn.call(src, k)) continue;
+      const v = src[k];
+      if(v === undefined) continue;
+      if(!known.has(k)) knownOnly = false;
+      kc++;
+      bytes += k.length * 2 + 6;
+      if(k === 'custom' && v && typeof v === 'object'){
+        const c: any = Object.create(null);
+        const ks = Object.keys(v);
+        for(let i = 0; i < ks.length; i++){
+          const ck = ks[i], cv = v[ck];
+          c[ck] = cv;
+          bytes += ck.length * 2 + (typeof cv === 'string' ? cv.length * 2 + 8 : 16);
+        }
+        dst.custom = c;
+      } else if(v && typeof v === 'object'){
+        const s = JSON.stringify(v);
+        dst[k] = JSON.parse(s);
+        bytes += s.length * 2;
+      } else {
+        dst[k] = v;
+        bytes += typeof v === 'string' ? v.length * 2 + 4 : 12;
+      }
+    }
+    if(isNode){
+      // Match sanitizeState's always-present base fields on restore/export.
+      if(dst.label === undefined){ dst.label = ''; kc++; bytes += 16; }
+      if(dst.shape === undefined){ dst.shape = ''; kc++; bytes += 16; }
+      if(dst.color === undefined){ dst.color = ''; kc++; bytes += 16; }
+      if(dst.type === undefined){ dst.type = ''; kc++; bytes += 14; }
+    } else {
+      if(dst.label === undefined){ dst.label = ''; kc++; bytes += 16; }
+      if(dst.type === undefined){ dst.type = ''; kc++; bytes += 14; }
+      if(dst.direction === undefined){
+        const dir = normalizeDirection(dst.directed);
+        dst.direction = dir; dst.directed = dir !== 'undirected';
+        kc += 2; bytes += 44;
+      }
+    }
+    // Negative key count flags presence of an extra/non-standard key so equality
+    // falls back to the generic property loop.
+    return { dst, kc: knownOnly ? kc : -kc, bytes };
+  }
+  function sameHistoryRecordGeneric(live: any, snap: any, snapKcRaw: number): boolean {
+    const snapKc = snapKcRaw < 0 ? -snapKcRaw : snapKcRaw;
+    let n = 0;
+    for(const k in live){
+      if(!_hasOwn.call(live, k)) continue;
+      const v = live[k];
+      if(v === undefined) continue;
+      n++;
+      if(n > snapKc) return false;
+      const sv = snap[k];
+      if(v === sv && _hasOwn.call(snap, k)) continue;
+      if(k === 'custom') { if(!sameHistoryCustom(v, sv)) return false; continue; }
+      if(v && sv && typeof v === 'object'){ if(JSON.stringify(v) !== JSON.stringify(sv)) return false; continue; }
+      if(typeof v === 'number' && typeof sv === 'number' && v !== v && sv !== sv) continue;
+      return false;
+    }
+    return n === snapKc;
+  }
+  function sameHistoryNode(a: any, b: any, bKc: number, exact = false): boolean {
+    if(bKc < 0) return sameHistoryRecordGeneric(a, b, bKc);
+    if(a.id !== b.id || a.x !== b.x || a.y !== b.y
+      || (exact ? (a.label !== b.label || a.shape !== b.shape || a.color !== b.color || a.type !== b.type)
+        : ((a.label ?? '') !== (b.label ?? '') || (a.shape ?? '') !== (b.shape ?? '') || (a.color ?? '') !== (b.color ?? '') || (a.type ?? '') !== (b.type ?? '')))
+      || a.order !== b.order || a.width !== b.width || a.height !== b.height
+      || a.w !== b.w || a.h !== b.h || a.strokeColor !== b.strokeColor || a.strokeSize !== b.strokeSize
+      || a.strokeStyle !== b.strokeStyle || a.labelColor !== b.labelColor || a.labelSize !== b.labelSize
+      || a.labelPosition !== b.labelPosition || a.labelFont !== b.labelFont || a.hidden !== b.hidden) return false;
+    if(a.custom !== undefined || b.custom !== undefined) return sameHistoryCustom(a.custom, b.custom);
+    return true;
+  }
+  function sameHistoryEdge(a: any, b: any, bKc: number, exact = false): boolean {
+    if(bKc < 0) return sameHistoryRecordGeneric(a, b, bKc);
+    if(a.id !== b.id || a.from !== b.from || a.to !== b.to || a.directed !== b.directed
+      || a.direction !== b.direction
+      || (exact ? (a.label !== b.label || a.type !== b.type)
+        : ((a.label ?? '') !== (b.label ?? '') || (a.type ?? '') !== (b.type ?? '')))
+      || a.weight !== b.weight || a.color !== b.color
+      || a.strokeSize !== b.strokeSize || a.strokeStyle !== b.strokeStyle || a.arrowSize !== b.arrowSize
+      || a.labelColor !== b.labelColor || a.labelSize !== b.labelSize || a.labelFont !== b.labelFont
+      || a.order !== b.order || a.hidden !== b.hidden) return false;
+    if(a.custom !== undefined || b.custom !== undefined) return sameHistoryCustom(a.custom, b.custom);
+    return true;
+  }
+  function captureHistoryArray<T>(
+    live: T[], prev: T[] | null, prevKc: Int32Array | null, prevBytes: Int32Array | null, prevTotal: number, isNode: boolean
+  ): { items: T[]; kc: Int32Array; bytes: Int32Array; total: number; allSame: boolean } {
+    const len = live.length;
+    const sameFn = isNode ? sameHistoryNode : sameHistoryEdge;
+    if(prev && prevKc && prevBytes && prev.length === len){
+      let diffAt = -1;
+      for(let i = 0; i < len; i++){
+        if(!sameFn(live[i], prev[i], prevKc[i])){ diffAt = i; break; }
+      }
+      if(diffAt < 0) return { items: prev, kc: prevKc, bytes: prevBytes, total: prevTotal, allSame: true };
+    }
+    const items = new Array<T>(len);
+    const kc = new Int32Array(len);
+    const bytes = new Int32Array(len);
+    let total = 2;
+    let prevMap: Map<string, number> | null = null;
+    const pLen = prev ? prev.length : 0;
+    let shift = 0;
+    for(let i = 0; i < len; i++){
+      const cur: any = live[i];
+      let matched = -1;
+      if(prev && prevKc && prevBytes){
+        const pi = i + shift;
+        if(pi >= 0 && pi < pLen && (prev[pi] as any).id === cur.id){
+          matched = pi;
+        } else if(pi + 1 >= 0 && pi + 1 < pLen && (prev[pi + 1] as any).id === cur.id){
+          shift++; matched = pi + 1;
+        } else if(pi - 1 >= 0 && pi - 1 < pLen && (prev[pi - 1] as any).id === cur.id){
+          shift--; matched = pi - 1;
+        } else if(pLen > 0){
+          if(!prevMap){
+            prevMap = new Map();
+            for(let j = 0; j < pLen; j++) prevMap.set((prev[j] as any).id, j);
+          }
+          const mi = prevMap.get(cur.id);
+          if(mi !== undefined) matched = mi;
+        }
+        if(matched >= 0 && sameFn(cur, prev[matched], prevKc[matched])){
+          items[i] = prev[matched];
+          kc[i] = prevKc[matched];
+          const b = prevBytes[matched];
+          bytes[i] = b;
+          total += b + 2;
+          continue;
+        }
+      }
+      const c = cloneHistoryRecord(cur, isNode);
+      items[i] = c.dst;
+      kc[i] = c.kc;
+      bytes[i] = c.bytes;
+      total += c.bytes + 2;
+    }
+    return { items, kc, bytes, total, allSame: false };
+  }
+  function historyCtrlMeta(): string {
+    return JSON.stringify({
+      title: state.title, mode: state.mode, selectTool: state.selectTool, selectCombine: state.selectCombine,
+      customAttributes: state.customAttributes, graphCustom: state.graphCustom, settings: state.settings
+    });
+  }
+  function captureHistoryEntry(prev: HistoryEntry | null): { entry: HistoryEntry; unchanged: boolean } {
+    const ctrlMeta = historyCtrlMeta();
+    const dynMeta = JSON.stringify({
+      nextNode: state.nextNode, nextEdge: state.nextEdge, viewBox: currentCamera(),
+      selected: state.selected, selection: state.selection
+    });
+    const na = captureHistoryArray(state.nodes, prev ? prev.nodes : null, prev ? prev.nodeKc : null, prev ? prev.nodeBytes : null, prev ? prev.nodesBytes : 0, true);
+    const ea = captureHistoryArray(state.edges, prev ? prev.edges : null, prev ? prev.edgeKc : null, prev ? prev.edgeBytes : null, prev ? prev.edgesBytes : 0, false);
+    const unchanged = Boolean(prev && ctrlMeta === prev.ctrlMeta && dynMeta === prev.dynMeta && na.allSame && ea.allSame);
+    if(unchanged && prev) return { entry: prev, unchanged: true };
+    const bytes = (ctrlMeta.length + dynMeta.length) * 2 + na.total + ea.total;
+    return {
+      entry: { nodes: na.items, nodeKc: na.kc, nodeBytes: na.bytes, nodesBytes: na.total, edges: ea.items, edgeKc: ea.kc, edgeBytes: ea.bytes, edgesBytes: ea.total, ctrlMeta, dynMeta, bytes },
+      unchanged: false
+    };
+  }
+  function restoreHistoryArray<T>(snap: T[], snapKc: Int32Array, live: T[], isNode: boolean): { items: T[]; changed: boolean; typeChanged: boolean } {
+    const len = snap.length;
+    const lLen = live.length;
+    const sameFn = isNode ? sameHistoryNode : sameHistoryEdge;
+    const items = new Array<T>(len);
+    let changed = len !== lLen;
+    let typeChanged = changed;
+    let shift = 0;
+    let liveMap: Map<string, number> | null = null;
+    for(let i = 0; i < len; i++){
+      const s: any = snap[i];
+      let matched = -1;
+      const li = i + shift;
+      if(li >= 0 && li < lLen && (live[li] as any).id === s.id){
+        matched = li;
+      } else if(li + 1 >= 0 && li + 1 < lLen && (live[li + 1] as any).id === s.id){
+        shift++; matched = li + 1;
+      } else if(li - 1 >= 0 && li - 1 < lLen && (live[li - 1] as any).id === s.id){
+        shift--; matched = li - 1;
+      } else if(lLen > 0){
+        if(!liveMap){
+          liveMap = new Map();
+          for(let j = 0; j < lLen; j++) liveMap.set((live[j] as any).id, j);
+        }
+        const mi = liveMap.get(s.id);
+        if(mi !== undefined) matched = mi;
+      }
+      if(matched >= 0){
+        const cur: any = live[matched];
+        // Reuse the existing live mutable object when all fields match (keeps
+        // listeners bound to unchanged entities valid and avoids cloning).
+        if(cur !== s && sameFn(cur, s, snapKc[i], true)){
+          items[i] = cur;
+          if(matched !== i) changed = true;
+          continue;
+        }
+        if(cur.type !== s.type) typeChanged = true;
+      } else {
+        typeChanged = true;
+      }
+      changed = true;
+      items[i] = cloneHistoryRecord(s, isNode).dst;
+    }
+    return { items, changed, typeChanged };
+  }
+  function restoreHistoryEntry(entry: HistoryEntry){
+    cancelZoomPreview();
+    const prevCtrlMeta = historyCtrlMeta();
+    const prevAutosave = Boolean(state.settings.autosave);
+    documentRev++;
+    const ctrl = JSON.parse(entry.ctrlMeta);
+    const dyn = JSON.parse(entry.dynMeta);
+    const rn = restoreHistoryArray(entry.nodes, entry.nodeKc, state.nodes, true);
+    const re = restoreHistoryArray(entry.edges, entry.edgeKc, state.edges, false);
+    const nextSettings = ctrl.settings;
+    state = {
+      ...state,
+      title: ctrl.title, mode: ctrl.mode, selectTool: ctrl.selectTool, selectCombine: ctrl.selectCombine,
+      customAttributes: ctrl.customAttributes, graphCustom: ctrl.graphCustom, settings: nextSettings,
+      nextNode: dyn.nextNode, nextEdge: dyn.nextEdge, viewBox: dyn.viewBox,
+      nodes: rn.items, edges: re.items, selected: null, selection: { nodes: [], edges: [] }
+    };
+    if(rn.changed || re.changed || entry.ctrlMeta !== prevCtrlMeta){
+      try { if(typeof invalidateGraphIndex === 'function') invalidateGraphIndex(); } catch {}
+    }
+    if(rn.typeChanged || re.typeChanged || entry.ctrlMeta !== prevCtrlMeta){
+      try { if(typeof invalidateTypeLists === 'function') invalidateTypeLists(); } catch {}
+    }
+    const savedSel = dyn.selected, savedSelection = dyn.selection;
+    if(isRecord(savedSel) && isRecord(savedSelection)){
+      const rawNodes = Array.isArray(savedSelection.nodes) ? savedSelection.nodes : [];
+      const rawEdges = Array.isArray(savedSelection.edges) ? savedSelection.edges : [];
+      const nMap = (rawNodes.length || savedSel.type === 'node') ? indexFor(nodeIndex, state.nodes) : null;
+      const eMap = (rawEdges.length || savedSel.type === 'edge') ? indexFor(edgeIndex, state.edges) : null;
+      const validNodes = nMap ? rawNodes.filter(id => nMap.has(id)) : [];
+      const validEdges = eMap ? rawEdges.filter(id => eMap.has(id)) : [];
+      state.selection = { nodes: validNodes, edges: validEdges };
+      if(savedSel.type === 'node' && nMap && nMap.has(savedSel.id)) state.selected = { type: 'node', id: String(savedSel.id) };
+      else if(savedSel.type === 'edge' && eMap && eMap.has(savedSel.id)) state.selected = { type: 'edge', id: String(savedSel.id) };
+      else if(validNodes.length) state.selected = { type: 'node', id: validNodes[0] };
+      else if(validEdges.length) state.selected = { type: 'edge', id: validEdges[0] };
+    }
+    try { if(typeof invalidateSelectionCache === 'function') invalidateSelectionCache(); } catch {}
+    try { if(typeof selCacheRev !== 'undefined') selCacheRev++; } catch {}
+    const vr = nextSettings?.visibleRange;
+    const rangeActive = Boolean(vr && (vr.start >= 0 || vr.end >= 0));
+    const ctrlUnchanged = entry.ctrlMeta === prevCtrlMeta && !rangeActive
+      && typeof lastSyncControlsI18n !== 'undefined' && lastSyncControlsI18n === I18N.current;
+    if(ctrlUnchanged){
+      try { if(typeof syncEditTypeLists === 'function') syncEditTypeLists(); } catch {}
+      try { if(typeof syncGizmoControls === 'function') syncGizmoControls(); } catch {}
+    } else {
+      syncControls();
+    }
+    if(Boolean(nextSettings.autosave) !== prevAutosave) persistAutosavePreference(Boolean(nextSettings.autosave));
+    queueRender(true, true);
+    saveSoon();
+  }
   let historyBytes = 0;
   // === Deferred history entries ===
   // A history entry is a full serialisation of the document, so on a large
@@ -906,14 +1205,18 @@
     // before whatever the current caller is about to record.
     flushPendingHistory();
     documentRev++; // an explicit edit supersedes a running layout even if it is a no-op
-    const snap = snapshot();
-    if(appHistory[appHistoryIndex] === snap) return;
-    appHistory = appHistory.slice(0, appHistoryIndex + 1);
-    appHistory.push(snap);
-    historyBytes += snapshotBytes(snap);
+    const prev = appHistoryIndex >= 0 ? appHistory[appHistoryIndex] : null;
+    const { entry, unchanged } = captureHistoryEntry(prev);
+    if(unchanged) return;
+    if(appHistoryIndex < appHistory.length - 1){
+      for(let i = appHistoryIndex + 1; i < appHistory.length; i++) historyBytes -= appHistory[i].bytes;
+      appHistory.length = appHistoryIndex + 1;
+    }
+    appHistory.push(entry);
+    historyBytes += entry.bytes;
     appHistoryIndex = appHistory.length - 1;
     while(appHistory.length > 1 && (appHistory.length > HISTORY_MAX_ENTRIES || historyBytes > HISTORY_MAX_BYTES)){
-      historyBytes -= snapshotBytes(appHistory[0]);
+      historyBytes -= appHistory[0].bytes;
       appHistory.shift();
       appHistoryIndex--;
     }
@@ -927,29 +1230,40 @@
   function amendHistoryEntry(){
     if(!appHistory.length) return;
     flushPendingHistory();
-    const snap = snapshot();
-    historyBytes -= snapshotBytes(appHistory[appHistoryIndex]);
-    appHistory[appHistoryIndex] = snap;
-    historyBytes += snapshotBytes(snap);
+    const cur = appHistory[appHistoryIndex];
+    const { entry } = captureHistoryEntry(cur);
+    historyBytes -= cur.bytes;
+    appHistory[appHistoryIndex] = entry;
+    historyBytes += entry.bytes;
     updateUndoRedo();
     saveSoon();
   }
   function resetHistory(){
     pendingHistoryLabel = null; // a fresh history invalidates any pending entry
     documentRev++;
-    appHistory = [snapshot()];
+    const { entry } = captureHistoryEntry(null);
+    appHistory = [entry];
     appHistoryIndex = 0;
-    historyBytes = snapshotBytes(appHistory[0]);
+    historyBytes = entry.bytes;
     updateUndoRedo();
   }
   // Undo/redo must see the entry a release deferred; flushing first keeps the
   // step available immediately instead of after the idle callback.
-  function undo(){ flushPendingHistory(); if(appHistoryIndex <= 0) return; appHistoryIndex--; applySnapshot(appHistory[appHistoryIndex]); toast(I18N.t('undone')); }
-  function redo(){ flushPendingHistory(); if(appHistoryIndex >= appHistory.length - 1) return; appHistoryIndex++; applySnapshot(appHistory[appHistoryIndex]); toast(I18N.t('redone')); }
+  function undo(){ flushPendingHistory(); if(appHistoryIndex <= 0) return; appHistoryIndex--; restoreHistoryEntry(appHistory[appHistoryIndex]); toast(I18N.t('undone')); }
+  function redo(){ flushPendingHistory(); if(appHistoryIndex >= appHistory.length - 1) return; appHistoryIndex++; restoreHistoryEntry(appHistory[appHistoryIndex]); toast(I18N.t('redone')); }
   function updateCommandStates(){
-    const hasSelection = Boolean(state.selected || state.selection?.nodes?.length || state.selection?.edges?.length);
+    const selEdges = state.selection?.edges || [];
+    const hasSelection = Boolean(state.selected || state.selection?.nodes?.length || selEdges.length);
     $('#btnDelete').disabled = !hasSelection;
-    $('#btnFlipEdges').disabled = !(state.selection?.edges || []).some(id => { const e=edgeById(id); return e && edgeDirection(e) !== 'undirected'; });
+    let canFlip = false;
+    if(selEdges.length){
+      const eMap = indexFor(edgeIndex, state.edges);
+      for(let i = 0; i < selEdges.length; i++){
+        const e = eMap.get(selEdges[i]);
+        if(e && edgeDirection(e) !== 'undirected'){ canFlip = true; break; }
+      }
+    }
+    $('#btnFlipEdges').disabled = !canFlip;
     $('#btnClear').disabled = !state.nodes.length && !state.edges.length;
     $('#btnMatrixClear').disabled = !state.edges.length;
     const hasClipboard = Boolean(clipboardData && (clipboardData.nodes.length || clipboardData.edges.length || clipboardData.externalEdges.length));

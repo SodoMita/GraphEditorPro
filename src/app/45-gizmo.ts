@@ -114,14 +114,32 @@
   // edges are selected — those edges' endpoints, so an edge selection can
   // be moved/rotated as a unit too.
   function gizmoTargetNodes(){
-    let nodes = [...selectedNodeIds()].map(nodeById).filter(Boolean);
-    if(!nodes.length){
-      const ids = new Set<string>();
-      for(const id of selectedEdgeIds()){ const e = edgeById(id); if(e){ ids.add(e.from); ids.add(e.to); } }
-      nodes = [...ids].map(nodeById).filter(Boolean);
+    const ns = selectedNodeIds();
+    const nodes: GraphNode[] = [];
+    if(ns.size){
+      const nMap = indexFor(nodeIndex, state.nodes);
+      for(const id of ns){ const n = nMap.get(id); if(n) nodes.push(n); }
+    } else {
+      const es = selectedEdgeIds();
+      if(es.size){
+        const eMap = indexFor(edgeIndex, state.edges);
+        const nMap = indexFor(nodeIndex, state.nodes);
+        const seen = new Set<string>();
+        for(const id of es){
+          const e = eMap.get(id);
+          if(!e) continue;
+          if(!seen.has(e.from)){ seen.add(e.from); const a = nMap.get(e.from); if(a) nodes.push(a); }
+          if(!seen.has(e.to)){ seen.add(e.to); const b = nMap.get(e.to); if(b) nodes.push(b); }
+        }
+      }
     }
     const vr = state.settings.visibleRange || {start:-1, end:-1};
-    if(vr.start >= 0 || vr.end >= 0){ const vis = visibleNodeIds(); nodes = nodes.filter(n => vis.has(n.id)); }
+    if(nodes.length && (vr.start >= 0 || vr.end >= 0)){
+      const vis = visibleNodeIds();
+      let k = 0;
+      for(let i = 0; i < nodes.length; i++) if(vis.has(nodes[i].id)) nodes[k++] = nodes[i];
+      nodes.length = k;
+    }
     return nodes;
   }
   function gizmoWorldPerPixel(){
@@ -267,7 +285,7 @@
       return;
     }
     const b = gizmoNodeBounds(nodes);
-    const key = nodes.map(n => n.id).join(',');
+    const key = nodes.length === 1 ? nodes[0].id : nodes.map(n => n.id).join(',');
     if(key !== gizmoPivotKey){ gizmoPivot = null; gizmoPivotKey = key; }
     const P = gizmoPivot || {x:b.cx, y:b.cy};
     // SVG attribute numbers must be rebased onto the floating render origin;

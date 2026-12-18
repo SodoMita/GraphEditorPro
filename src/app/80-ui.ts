@@ -32,7 +32,10 @@
       group.style.setProperty(`--${key}-${dir}`, tracks(ratio));
       main.classList.add('panes-resized');
       if(main.style.getPropertyValue('--canvas-y')) main.classList.add('canvas-row-resized');
-      if(key === 'canvas' || keepCanvas !== undefined) applyCameraTransform(currentCamera());
+      if(key === 'canvas' || keepCanvas !== undefined){
+        if(typeof invalidateViewportRect === 'function') invalidateViewportRect();
+        applyCameraTransform(currentCamera());
+      }
     };
     let editing = false;
     const sync = () => {
@@ -1106,7 +1109,7 @@
       const dataPane = mainEl.querySelector<HTMLElement>('.bottom')!;
       const syncCanvasShare = wirePaneResize($('#canvasSplit'), canvasWrap, mainEl, 'canvas', $('#canvasShare'));
       const syncMatrixShare = wirePaneResize($('#dataSplit'), dataPane.querySelector<HTMLElement>('.bottom-pane')!, dataPane, 'data', $('#matrixShare'));
-      const syncPaneShares = () => { syncCanvasShare(); syncMatrixShare(); };
+      const syncPaneShares = () => { if(typeof invalidateViewportRect === 'function') invalidateViewportRect(); syncCanvasShare(); syncMatrixShare(); };
       window.addEventListener('resize', syncPaneShares);
       // Each view button toggles its own panel (v-canvas / v-matrix / v-edges
       // classes on .main). At least one view must stay visible.
