@@ -6,7 +6,8 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 const html = await readFile('index.html', 'utf8');
 
 function makeFakeGl(canvas) {
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, drawVerts: 0 };
+  const deletedTextures = new Set();
+  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, subDataLog: null };
   const gl = {
     canvas,
     _lost: false,
@@ -72,7 +73,12 @@ function makeFakeGl(canvas) {
     createBuffer() { return { _buf: true }; },
     bindBuffer() {},
     bufferData() { calls.bufferData++; },
-    bufferSubData(_t, _o, data) { calls.bufferSubData++; calls.subDataBytes += data?.byteLength || 0; },
+    bufferSubData(_t, offset, data) {
+      const bytes = data?.byteLength || 0;
+      calls.bufferSubData++;
+      calls.subDataBytes += bytes;
+      if (calls.subDataLog) calls.subDataLog.push({ offset, bytes });
+    },
     deleteBuffer() {},
     viewport() { calls.viewport++; },
     clearColor() {},
@@ -92,11 +98,11 @@ function makeFakeGl(canvas) {
     drawArrays(_mode, _first, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
     drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
     createTexture() { calls.createTexture++; return { _tex: true }; },
-    bindTexture() {},
+    bindTexture(_t, tex) { if (tex && deletedTextures.has(tex)) calls.bindDeletedTexture++; },
     texParameteri() {},
     pixelStorei() {},
     texImage2D() { calls.texImage2D++; },
-    deleteTexture() {},
+    deleteTexture(tex) { calls.deleteTexture++; if (tex) deletedTextures.add(tex); },
     activeTexture() {},
     createFramebuffer() { return { _fb: true }; },
     bindFramebuffer() {},
@@ -1532,6 +1538,155 @@ test('canvasViewportRect(null, true) refreshes observed cache on pointerdown and
   assert.equal(glCanvas.width, 600, 'zoomAt burst start refreshed observedViewportRect width');
   assert.equal(glCanvas.height, 300, 'zoomAt burst start refreshed observedViewportRect height');
 
+  // Commit the wheel zoom, shift again without RO, and verify #btnZoomIn / #btnZoomOut
+  // pivot on the fresh viewport center rather than the stale observed rect.
+  const readVb = () => JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+  const waitVb = async (pred) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const vb = readVb();
+      if (pred(vb)) return vb;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    return readVb();
+  };
+  dom.window.dispatchEvent(new dom.window.Event('blur'));
+  const vbBeforeBtn = await waitVb(vb => vb.w < 999);
+  const cxBefore = vbBeforeBtn.x + vbBeforeBtn.w / 2;
+  const cyBefore = vbBeforeBtn.y + vbBeforeBtn.h / 2;
+  curRect = { x: 200, y: 300, left: 200, top: 300, width: 600, height: 300, right: 800, bottom: 600 };
+  document.getElementById('btnZoomIn').click();
+  await settle(dom.window, 2);
+  dom.window.dispatchEvent(new dom.window.Event('blur'));
+  const vbAfterIn = await waitVb(vb => vb.w < vbBeforeBtn.w - 1);
+  assert.ok(vbAfterIn.w < vbBeforeBtn.w - 1, '#btnZoomIn narrowed viewBox');
+  assert.ok(Math.abs((vbAfterIn.x + vbAfterIn.w / 2) - cxBefore) < 0.01, '#btnZoomIn preserved world X center across unnotified shift');
+  assert.ok(Math.abs((vbAfterIn.y + vbAfterIn.h / 2) - cyBefore) < 0.01, '#btnZoomIn preserved world Y center across unnotified shift');
+
+  curRect = { x: 0, y: 0, left: 0, top: 0, width: 600, height: 300, right: 600, bottom: 300 };
+  document.getElementById('btnZoomOut').click();
+  await settle(dom.window, 2);
+  dom.window.dispatchEvent(new dom.window.Event('blur'));
+  const vbAfterOut = await waitVb(vb => vb.w > vbAfterIn.w + 1);
+  assert.ok(vbAfterOut.w > vbAfterIn.w + 1, '#btnZoomOut widened viewBox');
+  assert.ok(Math.abs((vbAfterOut.x + vbAfterOut.w / 2) - cxBefore) < 0.01, '#btnZoomOut preserved world X center across unnotified shift');
+  assert.ok(Math.abs((vbAfterOut.y + vbAfterOut.h / 2) - cyBefore) < 0.01, '#btnZoomOut preserved world Y center across unnotified shift');
+
   dom.window.close();
+});
+
+test('GlTextCache standalone eviction bumps generation during incremental B4 edits and never binds deleted textures', async () => {
+  // Mock measureText returns 8px/char, so 72-char labels exceed the 512px atlas limit and use standalone textures.
+  const longLabel = (i) => `S${String(i).padStart(71, '0')}`;
+  const nodes = Array.from({ length: 799 }, (_, i) => ({
+    id: `n${i}`, label: longLabel(i), x: (i % 40) * 120, y: Math.floor(i / 40) * 120, order: i,
+  }));
+  const graph = {
+    version: 2,
+    title: 'standalone-eviction',
+    mode: 'node',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes,
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window, 2);
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  assert.equal(gl.__calls.deleteTexture, 0, 'initial 799 standalone textures fit under standaloneCap');
+
+  // Clear all 799 nodes so the full rebuild runs beginFullFrame() and advances frameTick past them.
+  document.getElementById('btnClear').click();
+  document.querySelector('[data-dialog-ok]').click();
+  await settle(dom.window, 3);
+  assert.match(document.getElementById('graphA11yLayer')?.textContent || '', /0 nodes/);
+
+  const wrap = document.getElementById('canvasWrap');
+  const addNodeAt = async (cx, cy) => {
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window, 2);
+  };
+  const setSelectedLabel = async (text) => {
+    const input = document.getElementById('selNodeLabel');
+    input.value = text;
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    input.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settle(dom.window, 2);
+  };
+
+  // Add first node and assign a standalone label (800th standalone texture == standaloneCap).
+  await addNodeAt(250, 300);
+  await setSelectedLabel(longLabel(800));
+  assert.equal(gl.__calls.deleteTexture, 0, '800th standalone texture still equals cap without evicting');
+
+  // Add second node (short default label), then rename it to the 801st standalone label inside B4.
+  await addNodeAt(550, 300);
+  gl.__calls.subDataLog = [];
+  const delBefore = gl.__calls.deleteTexture;
+  const boundDelBefore = gl.__calls.bindDeletedTexture;
+  await setSelectedLabel(longLabel(801));
+  assert.equal(gl.__calls.deleteTexture - delBefore, 200, '801st standalone texture evicted 200 stale standalone textures');
+  assert.equal(gl.__calls.bindDeletedTexture, boundDelBefore, 'never bound a deleted standalone texture');
+  // B4 detects the generation bump and runs rebuildAllTextIntoPool -> loadGrouped (2 text quads = 384 bytes at offset 0),
+  // rather than textPool.flush uploading only the single dirty slot (192 bytes at offset 192).
+  assert.ok(
+    gl.__calls.subDataLog.some(op => op.offset === 0 && op.bytes === 2 * 48 * 4),
+    `expected loadGrouped full 2-slot text upload (384 B at offset 0), got ${JSON.stringify(gl.__calls.subDataLog)}`
+  );
+  dom.window.close();
+});
+
+test('WebGL zoom-in stays camera-only when labels are off and rerasters labels on first frame after DPR increase', async () => {
+  const graphOff = {
+    version: 2,
+    title: 'labels-off-zoom',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [
+      { id: 'n1', label: 'Alpha', x: -120, y: 0, order: 0 },
+      { id: 'n2', label: 'Beta', x: 120, y: 0, order: 1 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', label: 'edge' }],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off', labelOutline: 'plate' } },
+  };
+  const { dom: domOff } = createEditorDom(graphOff, {}, (window) => { installWebGLMock(window); });
+  await settle(domOff.window, 2);
+  const glOff = domOff.window.document.getElementById('graphGlCanvas').__fakeGl;
+  const beforeOff = { ...glOff.__calls };
+  // Zoom in sharply with labels off in plate mode: must not trigger text reraster or geometry rebuild.
+  domOff.window.document.getElementById('btnZoomIn').click();
+  domOff.window.document.getElementById('btnZoomIn').click();
+  domOff.window.document.getElementById('btnZoomIn').click();
+  await settle(domOff.window, 3);
+  assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom-in with labels off uploads no textures (no text or atlas rebuild)');
+  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom-in with labels off does not reallocate VBOs');
+  // Camera-only zoom only refreshes the screen-width grid VBO (at most 1 subData upload);
+  // a full rebuild in plate mode would also re-upload edges and node buffers.
+  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 1, `zoom-in with labels off only updates grid VBO (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
+  domOff.window.close();
+
+  const graphOn = {
+    version: 2,
+    title: 'dpr-change-reraster',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [{ id: 'n1', label: 'Crisp', x: 0, y: 0, order: 0 }],
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom: domOn } = createEditorDom(graphOn, {}, (window) => { installWebGLMock(window); });
+  Object.defineProperty(domOn.window, 'devicePixelRatio', { configurable: true, value: 1 });
+  await settle(domOn.window, 2);
+  const glOn = domOn.window.document.getElementById('graphGlCanvas').__fakeGl;
+  const texBeforeDpr = glOn.__calls.texImage2D;
+  // Increase DPR without firing window.resize, then trigger a single slight zoom-out render
+  // (so m.scale decreases and only m.dpr pushes textZoomBucket upward).
+  Object.defineProperty(domOn.window, 'devicePixelRatio', { configurable: true, value: 2 });
+  domOn.window.document.getElementById('btnZoomOut').click();
+  await settle(domOn.window, 2);
+  assert.ok(glOn.__calls.texImage2D > texBeforeDpr, `DPR 1->2 must reraster labels on first frame (before=${texBeforeDpr}, after=${glOn.__calls.texImage2D})`);
+  domOn.window.close();
 });
 

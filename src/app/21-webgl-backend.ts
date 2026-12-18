@@ -970,6 +970,7 @@
           this.map.delete(old[i].key);
           this.standaloneCount--;
         }
+        if (drop > 0) this.generation++;
       }
       return entry;
     }
@@ -3171,8 +3172,8 @@
       const nodePointMode = (m.scale * 25) < 3;
       gAny.lastPointMode = nodePointMode;
       // Re-rasterize text only when zooming IN past a bucket (zooming out keeps sharp downscale).
-      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * ((graphGl.lastDpr || 1)))) * 4);
-      const textNeedsReraster = !nodePointMode && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
+      const textZoomBucket = Math.round(Math.log2(Math.max(0.01, m.scale * (m.dpr || graphGl.lastDpr || 1))) * 4);
+      const textNeedsReraster = showLabels && !nodePointMode && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
@@ -3424,7 +3425,7 @@
       const prevSelEdges: Set<string> | null = gAny.lastSelEdgeIds || null;
       const prevTextCacheGen = (typeof gAny.lastTextCacheGen === 'number') ? gAny.lastTextCacheGen : -1;
       const prevN = prevFpNodeCount;
-      const pixelScale = m.scale * (graphGl.lastDpr || 1);
+      const pixelScale = m.scale * (m.dpr || graphGl.lastDpr || 1);
       const psBucket = Math.max(0.5, Math.min(4, Math.round(pixelScale * 4) / 4));
 
       const selOnlyNode = dataSame && cameraSame && !textNeedsReraster && !nodePointMode && !draftChanged && selNodeChanged && !selEdgeChanged && !bulkChanged;
@@ -3460,7 +3461,7 @@
       graphGl.lastSceneKey = sceneKey;
       graphGl.lastCameraKey = cameraKey;
       graphGl.lastZoomKey = zoomKey;
-      if (!nodePointMode) gAny.lastTextZoomBucket = textZoomBucket;
+      if (showLabels && !nodePointMode) gAny.lastTextZoomBucket = textZoomBucket;
       gAny.lastSelNodeKey = selNodeKey;
       gAny.lastSelEdgeKey = selEdgeKey;
       gAny.lastSelNodeIds = new Set(selectedNodes);
