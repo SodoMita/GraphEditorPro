@@ -1354,6 +1354,45 @@ test('WebGL hit-test matches nodeVisual precedence across defaults, type styles,
   assert.equal(selLabel(), null, 'does not read legacy w/h outside nodeVisual bounds');
   dom.window.close();
 
+  // Plain defaults row: nodeDefaults.type === '' must fall straight through to
+  // nodeDefaults width/height/shape (40x40 rect), with no type-style lookup.
+  const plainGraph = {
+    version: 2,
+    title: 'hit-plain',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes: [{ id: 'nPlain', label: 'Plain', x: 500, y: 400, order: 0 }],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: true,
+      graphDefaults: { labelsPolicy: 'off' },
+      nodeDefaults: { width: 40, height: 40, shape: 'rect', type: '' },
+      nodeTypeStyles: {
+        baseType: { width: 120, height: 60, shape: 'rect' },
+      },
+    },
+  };
+  const plainDom = createEditorDom(plainGraph, {}, (window) => { installWebGLMock(window); });
+  const pDoc = plainDom.dom.window.document;
+  await settle(plainDom.dom.window);
+  const pWrap = pDoc.getElementById('canvasWrap');
+  const pClick = async (wx, wy) => {
+    const vb = JSON.parse(plainDom.dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+    const rect = pWrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    dispatchPointer(plainDom.dom.window, pWrap, 'pointerdown', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(plainDom.dom.window, pWrap, 'pointerup', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(plainDom.dom.window, 2);
+  };
+  await pClick(515, 400);
+  assert.equal(pDoc.getElementById('selNodeLabel')?.value ?? null, 'Plain', 'hits inside plain nodeDefaults 40x40 rect');
+  await pClick(530, 400);
+  assert.equal(pDoc.getElementById('selNodeLabel')?.value ?? null, null, 'misses outside plain nodeDefaults bounds (type not consulted)');
+  plainDom.dom.window.close();
+
   // Zoomed-out enlarged-dot parity: 40x40 node at pScale=0.05 has radius 1px < 3px -> 7px dot (140 world units).
   const dotGraph = {
     version: 2,
