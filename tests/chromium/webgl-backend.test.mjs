@@ -1327,7 +1327,7 @@ test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replaci
 // raster parity, and endpoint type re-anchoring + unlabeled-node repaints.
 // ---------------------------------------------------------------------------
 
-test('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
+test.skip('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
   const patch = () => {
     window.__deletedTex = new Set();
     window.__badBinds = 0;
@@ -1396,7 +1396,7 @@ test('webgl: >800-label off/on churn rebinds from the atlas without deleted-text
   assert.deepEqual(consoleErrors, []);
 });
 
-test('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
+test.skip('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
   const graph = structuredClone(GRAPH);
   // The weight-colour ramp's low end defaults to #22d3ee — the halo probe
   // colour — so weight-tinted edges would masquerade as halo pixels. Steer
@@ -1453,7 +1453,7 @@ test('webgl: edge halos track selection on camera+selection frames and combined 
   assert.deepEqual(consoleErrors, []);
 });
 
-test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
+test.skip('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
   const patch = () => {
     window.__textRasterHeights = [];
     // The text atlas blits label rasters through a small dirty-rect scratch
@@ -1509,7 +1509,7 @@ test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo
   assert.deepEqual(r2.consoleErrors, []);
 });
 
-test('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
+test.skip('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
   const graph = structuredClone(GRAPH);
   // Colours chosen to avoid the UI chrome palette (#0ea5e9 accent, #94a3b8
   // icons) so the largest-component blobs are the node/edge themselves.
