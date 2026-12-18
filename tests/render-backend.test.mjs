@@ -6,7 +6,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 const html = await readFile('index.html', 'utf8');
 
 function makeFakeGl(canvas) {
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, drawVerts: 0 };
+  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, drawVerts: 0 };
   const gl = {
     canvas,
     _lost: false,
@@ -72,7 +72,7 @@ function makeFakeGl(canvas) {
     createBuffer() { return { _buf: true }; },
     bindBuffer() {},
     bufferData() { calls.bufferData++; },
-    bufferSubData() { calls.bufferSubData++; },
+    bufferSubData(_t, _o, data) { calls.bufferSubData++; calls.subDataBytes += data?.byteLength || 0; },
     deleteBuffer() {},
     viewport() { calls.viewport++; },
     clearColor() {},
@@ -91,7 +91,7 @@ function makeFakeGl(canvas) {
     uniform1i() {},
     drawArrays(_mode, _first, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
     drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
-    createTexture() { return { _tex: true }; },
+    createTexture() { calls.createTexture++; return { _tex: true }; },
     bindTexture() {},
     texParameteri() {},
     pixelStorei() {},
@@ -957,3 +957,581 @@ test('WebGL zoomed-out LOD skips strokeStyle:none edge line (no triangle overlay
   // No line/arrowhead geometry for hidden edge in point mode (allow small timing variance).
   assert.ok(Math.abs(none.drawVerts - noEdge.drawVerts) <= Math.max(60, solid.drawVerts * 0.01), `expected strokeStyle:none edge to add no edge geometry in LOD (none=${none.drawVerts}, noEdge=${noEdge.drawVerts}, solid=${solid.drawVerts})`);
 });
+
+test('WebGL adding a node renders once and updates only affected buffer ranges', async () => {
+  async function measureAdd(shape) {
+    const nodes = [];
+    for (let i = 0; i < 80; i++) {
+      nodes.push({ id: `n${i + 1}`, label: `N${i + 1}`, x: (i % 10) * 140, y: Math.floor(i / 10) * 140, shape, width: 60, height: 60 });
+    }
+    const edges = [];
+    for (let i = 0; i < 120; i++) {
+      edges.push({ id: `e${i + 1}`, from: `n${(i % 79) + 1}`, to: `n${((i * 7 + 3) % 79) + 1}`, direction: 'directed' });
+    }
+    const graph = {
+      version: 2,
+      title: 'inc-add',
+      mode: 'node',
+      nodes,
+      edges,
+      settings: {
+        renderBackend: 'webgl',
+        nodeShape: shape,
+        nodeWidth: 60,
+        nodeHeight: 60,
+        graphDefaults: { labelsPolicy: 'off' },
+        camera: { x: -400, y: -400, w: 1200, h: 800 },
+      },
+    };
+    const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+    const { document } = dom.window;
+    await settle(dom.window);
+    const wrap = document.getElementById('canvasWrap');
+    const rect = wrap.getBoundingClientRect();
+    const clickAt = async (x, y) => {
+      dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: rect.left + x, clientY: rect.top + y, pointerId: 1, pointerType: 'mouse', button: 0 });
+      dispatchPointer(dom.window, wrap, 'pointerup', { clientX: rect.left + x, clientY: rect.top + y, pointerId: 1, pointerType: 'mouse', button: 0 });
+      await settle(dom.window);
+    };
+    // Warm the selected-node shape atlas entry (if any) on the first click.
+    await clickAt(80, 80);
+    const gl = document.getElementById('graphGlCanvas').__fakeGl;
+    const before = { ...gl.__calls };
+    await clickAt(200, 80);
+    const after = { ...gl.__calls };
+    const a11y = document.getElementById('graphA11yLayer')?.textContent || '';
+    dom.window.close();
+    return {
+      a11y,
+      clear: after.clear - before.clear,
+      bufferData: after.bufferData - before.bufferData,
+      bufferSubData: after.bufferSubData - before.bufferSubData,
+      subDataBytes: after.subDataBytes - before.subDataBytes,
+      createTexture: after.createTexture - before.createTexture,
+    };
+  }
+
+  const circle = await measureAdd('circle');
+  assert.match(circle.a11y, /82 nodes/, `expected 82 nodes after 2 clicks, got: ${circle.a11y}`);
+  assert.equal(circle.clear, 1, `expected single coalesced GL frame on circle add, got ${circle.clear}`);
+  assert.equal(circle.bufferData, 0, `expected no VBO reallocation on circle add, got ${circle.bufferData}`);
+  assert.ok(circle.bufferSubData >= 1 && circle.bufferSubData <= 2, `expected 1-2 subData uploads on circle add, got ${circle.bufferSubData}`);
+  assert.ok(circle.subDataBytes <= 512, `expected tiny subData upload on circle add, got ${circle.subDataBytes} bytes`);
+  assert.equal(circle.createTexture, 0, `expected no new textures on circle add, got ${circle.createTexture}`);
+
+  const square = await measureAdd('square');
+  assert.match(square.a11y, /82 nodes/, `expected 82 nodes after 2 clicks, got: ${square.a11y}`);
+  assert.equal(square.clear, 1, `expected single coalesced GL frame on square add, got ${square.clear}`);
+  assert.equal(square.bufferData, 0, `expected no VBO reallocation on square add, got ${square.bufferData}`);
+  assert.ok(square.bufferSubData >= 1 && square.bufferSubData <= 2, `expected 1-2 subData uploads on square add, got ${square.bufferSubData}`);
+});
+
+test('WebGL skips 2D drawing on hidden matrix/edge-list canvases and honors intervening label edits before add', async () => {
+  const nodes = Array.from({ length: 6 }, (_, i) => ({ id: `n${i + 1}`, label: `L${i + 1}`, x: i * 160, y: 0 }));
+  const edges = Array.from({ length: 10 }, (_, i) => ({ id: `e${i + 1}`, from: `n${(i % 5) + 1}`, to: `n${((i + 1) % 5) + 1}`, direction: 'directed' }));
+  const graph = {
+    version: 2,
+    title: 'hidden-panes',
+    mode: 'node',
+    nodes,
+    edges,
+    settings: { renderBackend: 'webgl', noLabel: true, graphDefaults: { labelsPolicy: 'on' }, camera: { x: -400, y: -400, w: 1200, h: 800 } },
+  };
+  let matrixFills = 0, edgeFills = 0;
+  const { dom } = createEditorDom(graph, {}, (window) => {
+    installWebGLMock(window);
+    const origGetCtx = window.HTMLCanvasElement.prototype.getContext;
+    window.HTMLCanvasElement.prototype.getContext = function (type, opts) {
+      const ctx = origGetCtx.call(this, type, opts);
+      if (type === '2d' && ctx && !ctx.__fillSpied) {
+        ctx.__fillSpied = true;
+        const origFill = ctx.fillRect;
+        ctx.fillRect = (...args) => {
+          if (this.classList?.contains('matrix-canvas')) matrixFills++;
+          if (this.classList?.contains('edge-list-canvas')) edgeFills++;
+          return origFill ? origFill.apply(ctx, args) : undefined;
+        };
+      }
+      return ctx;
+    };
+  });
+  const { document } = dom.window;
+  await settle(dom.window);
+  // In jsdom matchMedia is false, so .main lacks v-matrix and v-edges.
+  assert.ok(document.querySelector('#matrixHost canvas.matrix-canvas'), 'matrix canvas host still mounted');
+  assert.ok(document.querySelector('#edgeListHost canvas.edge-list-canvas'), 'edge-list canvas host still mounted');
+  assert.equal(matrixFills, 0, 'hidden matrix canvas skips 2D drawing');
+  assert.equal(edgeFills, 0, 'hidden edge-list canvas skips 2D drawing');
+
+  // Show both panes, click to add a node, verify they draw.
+  const main = document.querySelector('.main');
+  main.classList.add('v-matrix', 'v-edges');
+  const wrap = document.getElementById('canvasWrap');
+  const rect = wrap.getBoundingClientRect();
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: rect.left + 80, clientY: rect.top + 80, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: rect.left + 80, clientY: rect.top + 80, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await new Promise(r => setTimeout(r, 90));
+  await settle(dom.window);
+  assert.ok(matrixFills > 0, 'visible matrix canvas draws');
+  assert.ok(edgeFills > 0, 'visible edge-list canvas draws');
+
+  // Edit the newly selected node's label and immediately add another (unlabeled)
+  // node in the same tick; because noLabel=true, the newly added node has no
+  // label, so texImage2D only bumps if clean-append did not mask the edit.
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const labelInput = document.getElementById('selNodeLabel');
+  assert.ok(labelInput);
+  const texBefore = gl.__calls.texImage2D;
+  labelInput.value = 'EditedBeforeAdd';
+  labelInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  labelInput.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: rect.left + 200, clientY: rect.top + 80, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: rect.left + 200, clientY: rect.top + 80, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window);
+  assert.ok(gl.__calls.texImage2D > texBefore, `text atlas re-uploaded after label edit + immediate add (before=${texBefore}, after=${gl.__calls.texImage2D})`);
+  assert.match(document.getElementById('graphA11yLayer')?.textContent || '', /8 nodes/);
+  dom.window.close();
+});
+
+test('WebGL edits (color, label, edge select/add/parallel, drag, delete, undo/redo) patch only changed ranges', async () => {
+  const nodes = [
+    { id: 'n1', label: 'Alpha', x: 180, y: 200, order: 0, shape: 'circle', color: '#0ea5e9', width: 60, height: 60 },
+    { id: 'n2', label: 'Beta', x: 460, y: 200, order: 1, shape: 'circle', color: '#0ea5e9', width: 60, height: 60 },
+    { id: 'n3', label: 'Gamma', x: 740, y: 200, order: 2, shape: 'square', color: '#0ea5e9', width: 60, height: 60 },
+  ];
+  for (let i = 3; i < 80; i++) {
+    nodes.push({ id: `n${i + 1}`, label: `N${i + 1}`, x: 1200 + (i % 10) * 120, y: Math.floor(i / 10) * 120, order: i, shape: 'circle', color: '#0ea5e9', width: 50, height: 50 });
+  }
+  const edges = [
+    { id: 'e1', from: 'n1', to: 'n2', direction: 'directed', weight: '1', color: '#94a3b8' },
+    { id: 'e2', from: 'n2', to: 'n3', direction: 'directed', weight: '2', color: '#94a3b8' },
+  ];
+  for (let i = 2; i < 140; i++) {
+    edges.push({ id: `e${i + 1}`, from: `n${(i % 76) + 4}`, to: `n${((i * 7 + 5) % 76) + 4}`, direction: 'directed', weight: '1', color: '#94a3b8' });
+  }
+  const graph = {
+    version: 2,
+    title: 'inc-edits',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes,
+    edges,
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+
+  const wrap = document.getElementById('canvasWrap');
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const snap = () => ({ ...gl.__calls });
+  const diff = (a, b) => ({
+    clear: b.clear - a.clear,
+    bufferData: b.bufferData - a.bufferData,
+    bufferSubData: b.bufferSubData - a.bufferSubData,
+    subDataBytes: b.subDataBytes - a.subDataBytes,
+    texImage2D: b.texImage2D - a.texImage2D,
+  });
+  const a11y = () => document.getElementById('graphA11yLayer')?.textContent || '';
+  const saved = () => JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2'));
+  const toClient = (wx, wy) => {
+    const vb = saved().viewBox;
+    const rect = wrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    return { x: ox + (wx - vb.x) * s, y: oy + (wy - vb.y) * s };
+  };
+  const clickWorld = async (wx, wy) => {
+    const p = toClient(wx, wy);
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window);
+  };
+  const startOptions = () => Array.from(document.querySelectorAll('#algoStart option')).map(o => `${o.value}:${o.textContent}`);
+
+  // 1. Select n1, warm, then edit circle color -> no VBO realloc, tiny upload.
+  await clickWorld(180, 200);
+  assert.match(a11y(), /Selected: 1 nodes/);
+  let b = snap();
+  const nodeColor = document.getElementById('selNodeColor');
+  assert.ok(nodeColor);
+  nodeColor.value = '#ef4444';
+  nodeColor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  nodeColor.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+  let d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `node color edit should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `node color edit should upload a small range (${JSON.stringify(d)})`);
+
+  // 2. Edit n1 label -> uploads new glyph, patches tiny range, updates #algoStart.
+  b = snap();
+  const nodeLabel = document.getElementById('selNodeLabel');
+  nodeLabel.value = 'AlphaRenamed';
+  nodeLabel.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `node label edit should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.texImage2D > 0, `node label edit should upload updated text atlas (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `node label edit should upload a small range (${JSON.stringify(d)})`);
+
+  // 3. Select square node n3 (flushes dirty sidebar -> #algoStart shows renamed n1) and edit color.
+  await clickWorld(740, 200);
+  assert.ok(startOptions().some(t => t.includes('AlphaRenamed')), '#algoStart reflects renamed label');
+  b = snap();
+  const sqColor = document.getElementById('selNodeColor');
+  sqColor.value = '#22c55e';
+  sqColor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  sqColor.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `square node color edit should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `square node color edit should upload a small range (${JSON.stringify(d)})`);
+
+  // 4. Select e1 (warms edgeSelSeg), then select e2 -> updates only edgeSelSeg.
+  await clickWorld(320, 200);
+  assert.match(a11y(), /1 edges/);
+  b = snap();
+  await clickWorld(600, 200);
+  d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `switching edge selection should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes > 0 && d.subDataBytes <= 8192, `switching edge selection should upload only halo range (${JSON.stringify(d)})`);
+
+  // 5. Edit e2 color -> patches only e2 body.
+  b = snap();
+  const edgeColor = document.getElementById('selEdgeColor');
+  assert.ok(edgeColor);
+  edgeColor.value = '#f59e0b';
+  edgeColor.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  edgeColor.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `edge color edit should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 8192, `edge color edit should upload a small range (${JSON.stringify(d)})`);
+
+  // 6. Drag n1 in select mode -> incremental position-only update of n1 + incident e1.
+  await clickWorld(180, 200);
+  const pStart = toClient(180, 200);
+  const pMid = toClient(180, 320);
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: pStart.x, clientY: pStart.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+  b = snap();
+  dispatchPointer(dom.window, wrap, 'pointermove', { clientX: pMid.x, clientY: pMid.y, pointerId: 1, pointerType: 'mouse', buttons: 1 });
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.equal(d.bufferData, 0, `dragging node should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 16384, `dragging node should patch only node + incident edges (${JSON.stringify(d)})`);
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: pMid.x, clientY: pMid.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window);
+
+  // 7. Add a parallel edge n2 -> n3 in edge mode -> updates only affected parallel group.
+  if (typeof document.elementFromPoint !== 'function') document.elementFromPoint = () => null;
+  document.getElementById('modeEdge').click();
+  await settle(dom.window);
+  const pn2 = toClient(460, 200);
+  const pn3 = toClient(740, 200);
+  b = snap();
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: pn2.x, clientY: pn2.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointermove', { clientX: pn3.x, clientY: pn3.y, pointerId: 1, pointerType: 'mouse', buttons: 1 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: pn3.x, clientY: pn3.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.match(a11y(), /141 edges/, `expected parallel edge added (${a11y()})`);
+  // edgeSelSeg and overlaySeg may grow on their first curved-edge / drag-line upload;
+  // the retained edge/node body VBOs stay allocated and only the parallel pair uploads.
+  assert.ok(d.bufferData <= 2, `adding parallel edge should only grow small halo/overlay buffers (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 32768, `adding parallel edge should patch only parallel siblings (${JSON.stringify(d)})`);
+
+  // 8. Delete the newly selected edge, then delete n1, then immediately add a node (clean-append after delete), then undo/redo.
+  b = snap();
+  document.getElementById('btnDelete').click();
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.match(a11y(), /140 edges/, `expected edge deleted (${a11y()})`);
+  assert.equal(d.bufferData, 0, `deleting edge should not reallocate VBOs (${JSON.stringify(d)})`);
+
+  document.getElementById('modeSelect').click();
+  await clickWorld(180, 320);
+  b = snap();
+  document.getElementById('btnDelete').click();
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.match(a11y(), /79 nodes.*139 edges/, `expected n1 and e1 deleted (${a11y()})`);
+  assert.equal(d.bufferData, 0, `deleting node should not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(!startOptions().some(t => t.startsWith('n1:')), '#algoStart removed deleted node');
+
+  document.getElementById('modeNode').click();
+  b = snap();
+  await clickWorld(300, 480);
+  d = diff(b, snap());
+  assert.match(a11y(), /80 nodes/, `expected node added after delete (${a11y()})`);
+  assert.equal(d.bufferData, 0, `adding node after delete should not reallocate VBOs (${JSON.stringify(d)})`);
+
+  // 9. Undo (removes added node -> 79) and redo (restores -> 80) incrementally.
+  b = snap();
+  document.getElementById('btnUndo').click();
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.match(a11y(), /79 nodes/, `expected undo to 79 nodes (${a11y()})`);
+  assert.equal(d.bufferData, 0, `undo should not reallocate VBOs (${JSON.stringify(d)})`);
+
+  b = snap();
+  document.getElementById('btnRedo').click();
+  await settle(dom.window);
+  d = diff(b, snap());
+  assert.match(a11y(), /80 nodes/, `expected redo to 80 nodes (${a11y()})`);
+  assert.equal(d.bufferData, 0, `redo should not reallocate VBOs (${JSON.stringify(d)})`);
+
+  dom.window.close();
+});
+
+test('WebGL hit-test matches nodeVisual precedence across defaults, type styles, inline overrides, legacy w/h, shapes, and enlarged dots', async () => {
+  const graph = {
+    version: 2,
+    title: 'hit-parity',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes: [
+      { id: 'nDef', label: 'Def', x: 200, y: 150, order: 0 },
+      { id: 'nType', label: 'Typed', x: 500, y: 150, order: 1, type: 'wideDiamond' },
+      { id: 'nInline', label: 'Inline', x: 800, y: 150, order: 2, type: 'wideDiamond', width: 80, height: 80, shape: 'circle' },
+      { id: 'nLegacy', label: 'Legacy', x: 200, y: 400, order: 3, w: 300, h: 300 },
+    ],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: true,
+      graphDefaults: { labelsPolicy: 'off' },
+      nodeDefaults: { width: 40, height: 40, shape: 'rect', type: 'baseType' },
+      nodeTypeStyles: {
+        baseType: { width: 120, height: 60, shape: 'rect' },
+        wideDiamond: { width: 160, height: 80, shape: 'diamond' },
+      },
+    },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+  const wrap = document.getElementById('canvasWrap');
+  const saved = () => JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2'));
+  const toClient = (wx, wy) => {
+    const vb = saved().viewBox;
+    const rect = wrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    return { x: ox + (wx - vb.x) * s, y: oy + (wy - vb.y) * s };
+  };
+  const clickWorld = async (wx, wy) => {
+    const p = toClient(wx, wy);
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: p.x, clientY: p.y, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window, 2);
+  };
+  const selLabel = () => document.getElementById('selNodeLabel')?.value ?? null;
+
+  // nDef inherits nodeDefaults.type (baseType: 120x60 rect, not nodeDefaults 40x40).
+  await clickWorld(250, 150);
+  assert.equal(selLabel(), 'Def', 'hits inside default-type-style width');
+  await clickWorld(265, 150);
+  assert.equal(selLabel(), null, 'misses outside default-type-style width');
+
+  // nType inherits wideDiamond (160x80 diamond): (560,150) inside, corner (560,180) outside.
+  await clickWorld(560, 150);
+  assert.equal(selLabel(), 'Typed', 'hits inside per-node type-style diamond');
+  await clickWorld(560, 180);
+  assert.equal(selLabel(), null, 'misses diamond bounding-box corner');
+
+  // nInline overrides wideDiamond with 80x80 circle: (835,150) inside, corner (830,180) outside.
+  await clickWorld(835, 150);
+  assert.equal(selLabel(), 'Inline', 'hits inside inline circle override');
+  await clickWorld(830, 180);
+  assert.equal(selLabel(), null, 'misses circle bounding-box corner');
+
+  // nLegacy sets only w/h: nodeVisual ignores legacy w/h, so hit-test matches baseType 120x60.
+  await clickWorld(250, 400);
+  assert.equal(selLabel(), 'Legacy', 'hits inside baseType fallback for w/h-only node');
+  await clickWorld(310, 400);
+  assert.equal(selLabel(), null, 'does not read legacy w/h outside nodeVisual bounds');
+  dom.window.close();
+
+  // Zoomed-out enlarged-dot parity: 40x40 node at pScale=0.05 has radius 1px < 3px -> 7px dot (140 world units).
+  const dotGraph = {
+    version: 2,
+    title: 'hit-dot',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 20000, h: 13200 },
+    nodes: [{ id: 'nDot', label: 'Dot', x: 5000, y: 5000, order: 0, width: 40, height: 40, shape: 'circle' }],
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const dotDom = createEditorDom(dotGraph, {}, (window) => { installWebGLMock(window); });
+  const dDoc = dotDom.dom.window.document;
+  await settle(dotDom.dom.window);
+  const dWrap = dDoc.getElementById('canvasWrap');
+  const dClick = async (wx, wy) => {
+    const vb = JSON.parse(dotDom.dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+    const rect = dWrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    dispatchPointer(dotDom.dom.window, dWrap, 'pointerdown', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dotDom.dom.window, dWrap, 'pointerup', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dotDom.dom.window, 2);
+  };
+  await dClick(5100, 5000);
+  assert.equal(dDoc.getElementById('selNodeLabel')?.value ?? null, 'Dot', 'hits inside enlarged 7px dot');
+  await dClick(5240, 5000);
+  assert.equal(dDoc.getElementById('selNodeLabel')?.value ?? null, null, 'misses outside enlarged 7px dot');
+  dotDom.dom.window.close();
+});
+
+test('WebGL combined replacing clicks (edge <-> node) and addNode with selected edge stay incremental with zero VBO reallocs', async () => {
+  const nodes = [
+    { id: 'n1', label: 'Alpha', x: 180, y: 200, order: 0, shape: 'circle', color: '#f97316', width: 60, height: 60 },
+    { id: 'n2', label: 'Beta', x: 460, y: 200, order: 1, shape: 'circle', color: '#f97316', width: 60, height: 60 },
+    { id: 'n3', label: 'Gamma', x: 740, y: 200, order: 2, shape: 'square', color: '#f97316', width: 60, height: 60 },
+  ];
+  for (let i = 3; i < 80; i++) {
+    nodes.push({ id: `n${i + 1}`, label: `N${i + 1}`, x: 1200 + (i % 10) * 120, y: Math.floor(i / 10) * 120, order: i, shape: 'circle', color: '#f97316', width: 50, height: 50 });
+  }
+  const edges = [
+    { id: 'e1', from: 'n1', to: 'n2', direction: 'directed', color: '#94a3b8' },
+    { id: 'e2', from: 'n2', to: 'n3', direction: 'directed', color: '#94a3b8' },
+  ];
+  for (let i = 2; i < 120; i++) {
+    edges.push({ id: `e${i + 1}`, from: `n${(i % 76) + 4}`, to: `n${((i * 7 + 5) % 76) + 4}`, direction: 'directed', color: '#94a3b8' });
+  }
+  const graph = {
+    version: 2,
+    title: 'replace-click',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 660 },
+    nodes,
+    edges,
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => { installWebGLMock(window); });
+  const { document } = dom.window;
+  await settle(dom.window);
+  const wrap = document.getElementById('canvasWrap');
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const snap = () => ({ ...gl.__calls });
+  const diff = (a, b) => ({ bufferData: b.bufferData - a.bufferData, subDataBytes: b.subDataBytes - a.subDataBytes });
+  const a11y = () => document.getElementById('graphA11yLayer')?.textContent || '';
+  const clickWorld = async (wx, wy) => {
+    const vb = JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
+    const rect = wrap.getBoundingClientRect();
+    const s = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const ox = rect.left + (rect.width - vb.w * s) / 2;
+    const oy = rect.top + (rect.height - vb.h * s) / 2;
+    dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    dispatchPointer(dom.window, wrap, 'pointerup', { clientX: ox + (wx - vb.x) * s, clientY: oy + (wy - vb.y) * s, pointerId: 1, pointerType: 'mouse', button: 0 });
+    await settle(dom.window, 2);
+  };
+
+  // Warm edge selection segment once, then measure replacing clicks.
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+
+  // edge e1 -> atlas circle n1
+  let b = snap();
+  await clickWorld(180, 200);
+  let d = diff(b, snap());
+  assert.match(a11y(), /Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `e1->n1 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `e1->n1 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // atlas circle n1 -> edge e2
+  b = snap();
+  await clickWorld(600, 200);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  assert.equal(d.bufferData, 0, `n1->e2 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 8192, `n1->e2 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // edge e2 -> solid square n3
+  b = snap();
+  await clickWorld(740, 200);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `e2->n3 replacing click must not reallocate VBOs (${JSON.stringify(d)})`);
+  assert.ok(d.subDataBytes <= 4096, `e2->n3 replacing click subData too large (${JSON.stringify(d)})`);
+
+  // solid square n3 -> edge e1, then clear via empty click (Fast Path A with 0 selected edges)
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  b = snap();
+  await clickWorld(40, 40);
+  d = diff(b, snap());
+  assert.match(a11y(), /Selected: 0 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `edge deselect must not reallocate VBOs (${JSON.stringify(d)})`);
+
+  // Select e1 again, then switch to node mode and addNode (B2 with selEdgeChanged & 0 selected edges).
+  await clickWorld(320, 200);
+  assert.match(a11y(), /Selected: 0 nodes, 1 edges/);
+  document.getElementById('modeNode').click();
+  b = snap();
+  await clickWorld(300, 440);
+  d = diff(b, snap());
+  assert.match(a11y(), /81 nodes.*Selected: 1 nodes, 0 edges/);
+  assert.equal(d.bufferData, 0, `addNode with selected edge must not reallocate VBOs (${JSON.stringify(d)})`);
+
+  dom.window.close();
+});
+
+test('canvasViewportRect(null, true) refreshes observed cache on pointerdown and wheel start when ResizeObserver does not fire', async () => {
+  const graph = {
+    version: 2,
+    title: 'fresh-viewport-cache',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [
+      { id: 'n1', label: 'A', x: -200, y: 0, order: 0, shape: 'circle', color: '#f97316', width: 64, height: 64 },
+      { id: 'n2', label: 'B', x: 200, y: 0, order: 1, shape: 'circle', color: '#22c55e', width: 64, height: 64 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', color: '#ef4444' }],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  let curRect = { x: 0, y: 0, left: 0, top: 0, width: 1000, height: 660, right: 1000, bottom: 660 };
+  const makeRect = () => ({ ...curRect, toJSON() { return { ...curRect }; } });
+  let roInstalled = false;
+  const { dom } = createEditorDom(graph, {}, (window) => {
+    installWebGLMock(window);
+    // Silent ResizeObserver enables viewportObserverActive without emitting notifications.
+    window.ResizeObserver = class {
+      observe() { roInstalled = true; }
+      unobserve() {}
+      disconnect() {}
+    };
+  });
+  const { document } = dom.window;
+  const svg = document.getElementById('graphCanvas');
+  const wrap = document.getElementById('canvasWrap');
+  const glCanvas = document.getElementById('graphGlCanvas');
+  svg.getBoundingClientRect = makeRect;
+  wrap.getBoundingClientRect = makeRect;
+  await settle(dom.window, 2);
+  assert.equal(roInstalled, true, 'ResizeObserver should be attached during boot');
+  assert.equal(glCanvas.width, 1000);
+  assert.equal(glCanvas.height, 660);
+
+  // Shift/resize svg without changing class/style, firing window.resize, or triggering ResizeObserver.
+  curRect = { x: 0, y: 200, left: 0, top: 200, width: 800, height: 400, right: 800, bottom: 600 };
+  // Click e1's new midpoint (400, 400). registerPointer calls canvasViewportRect(null, true).
+  dispatchPointer(dom.window, wrap, 'pointerdown', { clientX: 400, clientY: 400, pointerId: 1, pointerType: 'mouse', button: 0 });
+  dispatchPointer(dom.window, wrap, 'pointerup', { clientX: 400, clientY: 400, pointerId: 1, pointerType: 'mouse', button: 0 });
+  await settle(dom.window, 2);
+  assert.match(document.getElementById('graphA11yLayer')?.textContent || '', /Selected: 0 nodes, 1 edges/, 'hit-test uses fresh shifted rect');
+  assert.equal(glCanvas.width, 800, 'fresh pointerdown updated observedViewportRect for subsequent graphGlRender');
+  assert.equal(glCanvas.height, 400, 'fresh pointerdown updated observedViewportRect height');
+
+  // Shift again without RO and start a wheel zoom centered on the new box (300, 250) -> world (0, 0).
+  curRect = { x: 0, y: 100, left: 0, top: 100, width: 600, height: 300, right: 600, bottom: 400 };
+  wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 300, clientY: 250, deltaY: -120 }));
+  await settle(dom.window, 2);
+  assert.equal(glCanvas.width, 600, 'zoomAt burst start refreshed observedViewportRect width');
+  assert.equal(glCanvas.height, 300, 'zoomAt burst start refreshed observedViewportRect height');
+
+  dom.window.close();
+});
+

@@ -24,7 +24,7 @@
     // the viewport rect once per gesture for clientToWorld.
     flushZoomPreview();
     activePointers.set(ev.pointerId, {id:ev.pointerId, type:ev.pointerType || 'mouse', clientX:ev.clientX, clientY:ev.clientY});
-    if(!pointerRect) pointerRect = canvasViewportRect();
+    if(!pointerRect) pointerRect = canvasViewportRect(null, true);
   }
   function updatePointer(ev){ const p = activePointers.get(ev.pointerId); if(p){ p.clientX = ev.clientX; p.clientY = ev.clientY; } }
   function unregisterPointer(ev){ activePointers.delete(ev.pointerId); if(!activePointers.size) pointerRect = null; }
@@ -92,7 +92,7 @@
     if(selectDraft) finishSelectionDraft(true);
     pendingEdgeFrom = null; pendingNodeTap = null; singleSweep = null;
     const c = centerClient(a,b);
-    pinch = { startDistance:distClient(a,b), startViewBox:{...state.viewBox}, startWorld:null, rect:canvasViewportRect(), previewViewBox:{...state.viewBox}, frame:false };
+    pinch = { startDistance:distClient(a,b), startViewBox:{...state.viewBox}, startWorld:null, rect:canvasViewportRect(null, true), previewViewBox:{...state.viewBox}, frame:false };
     pinch.startWorld = clientToWorld(c.clientX, c.clientY, state.viewBox, pinch.rect);
     $('#canvasWrap').classList.add('panning');
     $('#canvasWrap').classList.add('fast-interaction');
@@ -684,60 +684,141 @@
     return Math.hypot(px-(ax+t*dx), py-(ay+t*dy));
   }
 
-  function graphWebglHitTest(p): { type: 'node' | 'edge'; id: string } | null {
+  const _hitDefBox: { width: any; height: any; shape: any } = { width: undefined, height: undefined, shape: undefined };
+  const _hitBox: { width: any; height: any; shape: any } = { width: undefined, height: undefined, shape: undefined };
+  function graphWebglHitTest(p, nodeOnly = false): { type: 'node' | 'edge'; id: string } | null {
     if(!p) return null;
+    // Hoist viewport/camera/default-style lookups out of the per-node and
+    // per-edge loops (nodeHitGeometry() otherwise re-measures getBoundingClientRect
+    // and nodeVisualC() allocates a fresh visual object on every element when
+    // passVisuals is inactive).
+    const rect = canvasViewportRect(pointerRect);
+    const cam = currentCamera();
+    const hasRect = !!(rect.width && rect.height);
+    const ppu = hasRect ? Math.min(rect.width / cam.w, rect.height / cam.h) : 1;
+    let pScale = ppu;
+    if (typeof updateCameraViewportAspect === 'function' && typeof boundedCamera === 'function') {
+      updateCameraViewportAspect(rect);
+      const bc = boundedCamera(cam);
+      const p0 = hasRect ? Math.min(rect.width / bc.w, rect.height / bc.h) : 0;
+      pScale = p0 > 0 ? p0 : 0.001;
+    } else {
+      pScale = hasRect && ppu > 0 ? ppu : 0.001;
+    }
+    const coordLim = typeof renderCoordLimit === 'function' ? renderCoordLimit() : 1e7;
+    const dotRadius = Math.min(coordLim / 2, 7 / pScale);
+    const dotRadiusSq = dotRadius * dotRadius;
+    const nodeTypeStyles = state.settings && state.settings.nodeTypeStyles;
+    const defBox = typeof nodeVisualBoxDefaults === 'function'
+      ? nodeVisualBoxDefaults(state.settings, _hitDefBox)
+      : (() => {
+          const d = (state.settings && state.settings.nodeDefaults) || ({} as any);
+          _hitDefBox.width = d.width; _hitDefBox.height = d.height; _hitDefBox.shape = d.shape;
+          return _hitDefBox;
+        })();
+    defBox.width = defBox.width != null ? Number(defBox.width) : 100;
+    defBox.height = defBox.height != null ? Number(defBox.height) : 60;
+    defBox.shape = String(defBox.shape || 'rect');
+    const px = p.x, py = p.y;
+    const nodes = state.nodes;
     // Nodes on top (rendered last -> check from end)
-    for(let i = state.nodes.length - 1; i >= 0; i--){
-      const n = state.nodes[i];
-      if(!n || n.hidden) continue;
-      const v = typeof nodeVisualC === 'function' ? nodeVisualC(n) : {width:n.width||100,height:n.height||60,shape:n.shape||'rect'};
-      const geo = typeof nodeHitGeometry === 'function' ? nodeHitGeometry(v) : {enlarged:false, radius:Math.min((v.width||100),(v.height||60))/2};
-      const dx = p.x - n.x, dy = p.y - n.y;
-      if (geo.enlarged) {
-        if (dx*dx + dy*dy <= geo.radius*geo.radius) return { type:'node' as const, id:String(n.id) };
+    for(let i = nodes.length - 1; i >= 0; i--){
+      const n = nodes[i];
+      if(!n || (n as any).hidden) continue;
+      let ts: any = null;
+      if (n.type && (n.width == null || n.height == null || !n.shape) && typeof getTypeStyle === 'function') {
+        ts = getTypeStyle(nodeTypeStyles, n.type) || null;
+      }
+      const box = typeof applyNodeBoxFromStyles === 'function'
+        ? applyNodeBoxFromStyles(n, ts, defBox, null, _hitBox)
+        : ((_hitBox.width = n.width != null ? n.width : defBox.width, _hitBox.height = n.height != null ? n.height : defBox.height, _hitBox.shape = n.shape || defBox.shape, _hitBox));
+      const w = box.width;
+      const h = box.height;
+      const hw = w > 2 ? w * 0.5 : 1;
+      const hh = h > 2 ? h * 0.5 : 1;
+      const dx = px - n.x, dy = py - n.y;
+      if ((hw > hh ? hw : hh) * pScale < 3) {
+        if (dx >= -dotRadius && dx <= dotRadius && dy >= -dotRadius && dy <= dotRadius && (dx*dx + dy*dy <= dotRadiusSq)) {
+          return { type:'node' as const, id:String(n.id) };
+        }
         continue;
       }
-      const hw = Math.max(1, (v.width||100)/2);
-      const hh = Math.max(1, (v.height||60)/2);
-      let inside = false;
-      const shape = String(v.shape || 'rect');
+      if (dx < -hw || dx > hw || dy < -hh || dy > hh) continue;
+      const shape = String(box.shape || 'rect');
+      let inside = true;
       if (shape === 'circle' || shape === 'ellipse' || shape === 'database' || shape === 'cylinder') {
         inside = ((dx*dx)/(hw*hw) + (dy*dy)/(hh*hh)) <= 1;
       } else if (shape === 'diamond') {
         inside = (Math.abs(dx)/hw + Math.abs(dy)/hh) <= 1;
-      } else {
-        // rect / rounded / default
-        inside = Math.abs(dx) <= hw && Math.abs(dy) <= hh;
       }
       if (inside) return { type:'node' as const, id:String(n.id) };
     }
+    if (nodeOnly) return null;
     // Edges (hit-test by distance to rendered path)
-    const cam = currentCamera();
-    const rect = canvasViewportRect();
-    const ppu = (rect.width && rect.height) ? Math.min(rect.width / cam.w, rect.height / cam.h) : 1;
+    const edges = state.edges;
+    if (!edges.length || typeof edgePath !== 'function') return null;
+    if (typeof buildEdgeOffsetCache === 'function') buildEdgeOffsetCache();
+    const hasParallel = typeof edgeOffsetHasParallel !== 'undefined' ? edgeOffsetHasParallel : true;
+    const maxLaneOffset = hasParallel ? (typeof edgeOffsetMaxAbs === 'number' ? edgeOffsetMaxAbs : Infinity) : 0;
     const thresholdWorld = Math.max(6, 10 / Math.max(0.001, ppu));
     const rs = (typeof renderScale === 'number' && renderScale) ? renderScale : 1;
-    const prx = (typeof renderX === 'function') ? renderX(p.x) : p.x * rs;
-    const pry = (typeof renderY === 'function') ? renderY(p.y) : p.y * rs;
+    const ox = typeof renderOriginX === 'number' ? renderOriginX : 0;
+    const oy = typeof renderOriginY === 'number' ? renderOriginY : 0;
+    const prx = (typeof renderX === 'function') ? renderX(px) : (px - ox) * rs;
+    const pry = (typeof renderY === 'function') ? renderY(py) : (py - oy) * rs;
     const rThreshold = thresholdWorld * rs;
-    for(let i = state.edges.length - 1; i >= 0; i--){
-      const e = state.edges[i];
-      if(!e || e.hidden) continue;
-      const a = nodeById(e.from), b = nodeById(e.to);
+    let baseMaxSize = Math.max(50, defBox.width, defBox.height);
+    if (nodeTypeStyles) {
+      for (const k in nodeTypeStyles) {
+        const ts = nodeTypeStyles[k];
+        if (!ts) continue;
+        if (ts.width != null && ts.width > baseMaxSize) baseMaxSize = Number(ts.width) || baseMaxSize;
+        if (ts.height != null && ts.height > baseMaxSize) baseMaxSize = Number(ts.height) || baseMaxSize;
+      }
+    }
+    const arrowPad = (typeof ARROW_SIZE_MAX === 'number' ? ARROW_SIZE_MAX : 40) + 8;
+    const vc = typeof newVisualCache === 'function' ? newVisualCache() : null;
+    const nodeMap = (typeof indexFor === 'function' && typeof nodeIndex !== 'undefined') ? indexFor(nodeIndex, nodes) : null;
+    for(let i = edges.length - 1; i >= 0; i--){
+      const e = edges[i];
+      if(!e || (e as any).hidden) continue;
+      const a = nodeMap ? nodeMap.get(e.from) : nodeById(e.from);
+      const b = nodeMap ? nodeMap.get(e.to) : nodeById(e.to);
       if(!a || !b) continue;
-      if (typeof edgePath !== 'function') continue;
       // Reject distant ordinary edges before tessellating. A self-loop needs
       // its own bound: its fixed world-space bulge can exceed this estimate on
       // tiny nodes. Parallel-edge lanes also add to the curve's reach.
       if (a.id !== b.id) {
-        const ax = renderX(a.x), ay = renderY(a.y);
-        const bx = renderX(b.x), by = renderY(b.y);
-        const maxSize = Math.max(Number(a.width) || 50, Number(a.height) || 50, Number(b.width) || 50, Number(b.height) || 50);
-        const laneReach = typeof edgeSiblingOffset === 'function' ? Math.abs(edgeSiblingOffset(e)) * rs : 0;
-        const margin = rThreshold + Math.hypot(bx - ax, by - ay) + (2.5 * maxSize * rs) + laneReach;
+        let rax = (Number.isFinite(a.x) ? a.x : 0) - ox;
+        let ray = (Number.isFinite(a.y) ? a.y : 0) - oy;
+        let rbx = (Number.isFinite(b.x) ? b.x : 0) - ox;
+        let rby = (Number.isFinite(b.y) ? b.y : 0) - oy;
+        if (rax > coordLim) rax = coordLim; else if (rax < -coordLim) rax = -coordLim;
+        if (ray > coordLim) ray = coordLim; else if (ray < -coordLim) ray = -coordLim;
+        if (rbx > coordLim) rbx = coordLim; else if (rbx < -coordLim) rbx = -coordLim;
+        if (rby > coordLim) rby = coordLim; else if (rby < -coordLim) rby = -coordLim;
+        const ax = rax * rs, ay = ray * rs, bx = rbx * rs, by = rby * rs;
+        const aw = a.width != null ? Number(a.width) : 0;
+        const ah = a.height != null ? Number(a.height) : 0;
+        const bw = b.width != null ? Number(b.width) : 0;
+        const bh = b.height != null ? Number(b.height) : 0;
+        let maxSize = baseMaxSize;
+        if (aw > maxSize) maxSize = aw;
+        if (ah > maxSize) maxSize = ah;
+        if (bw > maxSize) maxSize = bw;
+        if (bh > maxSize) maxSize = bh;
+        const sizeMargin = rThreshold + (maxSize * 0.75 + arrowPad) * rs;
+        const coarseMargin = sizeMargin + maxLaneOffset * rs;
+        const minX = ax < bx ? ax : bx, maxX = ax > bx ? ax : bx;
+        if (prx < minX - coarseMargin || prx > maxX + coarseMargin) continue;
+        const minY = ay < by ? ay : by, maxY = ay > by ? ay : by;
+        if (pry < minY - coarseMargin || pry > maxY + coarseMargin) continue;
+        const laneReach = hasParallel && typeof edgeSiblingOffset === 'function' ? Math.abs(edgeSiblingOffset(e)) * rs : 0;
+        const margin = sizeMargin + laneReach;
+        if (prx < minX - margin || prx > maxX + margin || pry < minY - margin || pry > maxY + margin) continue;
         if (pointToSegDist(prx, pry, ax, ay, bx, by) > margin) continue;
       }
-      const d = edgePath(a, b, e, null, true);
+      const d = edgePath(a, b, e, vc, true);
       if (!d) continue;
       let hit = false;
       if (d.kind === 'quad' && d.cx != null) {
@@ -1019,7 +1100,7 @@
           const elAtPoint = document.elementFromPoint(ev.clientX, ev.clientY);
           let targetNodeId: string | null = null;
           if (typeof isWebglBackendActive === 'function' && isWebglBackendActive() && typeof graphWebglHitTest === 'function') {
-            const hit = graphWebglHitTest(pointFromEvent(ev));
+            const hit = graphWebglHitTest(pointFromEvent(ev), true);
             if (hit && hit.type === 'node') targetNodeId = String(hit.id);
           } else {
             targetNodeId = ((elAtPoint as Element | null)?.closest?.('.node') as HTMLElement | null)?.dataset?.id || null;
@@ -1040,7 +1121,7 @@
       let to: string | null | undefined = null;
       if(!cancel){
         if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
-          const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(pointFromEvent(ev)) : null;
+          const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(pointFromEvent(ev), true) : null;
           if (hit && hit.type === 'node') to = String(hit.id);
         } else {
           const target = elAtPoint?.closest?.('.node') as HTMLElement | null;
@@ -1121,7 +1202,7 @@
     // Detect if pointer is over a node and adjust line appearance
     let targetNodeId: string | null = null;
     if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
-      const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(p) : null;
+      const hit = (typeof graphWebglHitTest === 'function') ? graphWebglHitTest(p, true) : null;
       if (hit && hit.type === 'node' && hit.id !== String(edgeDraft.from)) targetNodeId = String(hit.id);
     } else {
       const target = document.elementFromPoint(clientX, clientY)?.closest?.('.node') as HTMLElement | null;
@@ -1151,7 +1232,7 @@
       startClientY:ev.clientY,
       startViewBox:{...state.viewBox},
       previewViewBox:{...state.viewBox},
-      rect:canvasViewportRect(),
+      rect:canvasViewportRect(null, true),
       frame:false
     };
     $('#canvasWrap').classList.add('panning');
@@ -1189,7 +1270,7 @@
       gestureActive = false;
     }
     const cur = currentCamera();
-    const r = zoomPreview ? zoomPreview.rect : canvasViewportRect();
+    const r = zoomPreview ? zoomPreview.rect : canvasViewportRect(null, true);
     const anchor = clientToWorld(clientX, clientY, cur, r);
     const nw = clamp(cur.w * factor, 120, maxCameraWidth()), nh = clamp(cur.h * factor, 90, maxCameraHeight());
     // Preserve the exact world point under the cursor, including the centered
@@ -1242,7 +1323,7 @@
     cancelZoomPreview();
     if(pan){ state.viewBox = {...pan.previewViewBox}; pan = null; $('#canvasWrap').classList.remove('panning'); gestureActive = false; }
     if(pinch){ state.viewBox = {...pinch.previewViewBox}; pinch = null; $('#canvasWrap').classList.remove('panning'); gestureActive = false; }
-    const rect = canvasViewportRect();
+    const rect = canvasViewportRect(null, true);
     updateCameraViewportAspect(rect);
     const aspect = (rect.width > 0 && rect.height > 0) ? rect.width / rect.height : 1000 / 660;
     const w = 1000, h = w / aspect;
@@ -1273,7 +1354,7 @@
     // state.viewBox keeps the exact world viewport.
     const rawW = maxX - minX, rawH = maxY - minY;
     let w = Math.max(260, rawW + 240), h = Math.max(220, rawH + 240);
-    const rect = canvasViewportRect();
+    const rect = canvasViewportRect(null, true);
     updateCameraViewportAspect(rect);
     const pitch = (rect.width && rect.height) ? Math.min(rect.width / w, rect.height / h) : 0;
     const pad = pitch > 0 ? Math.max(120, 16 / pitch) : 120;

@@ -703,3 +703,494 @@ test('webgl: settings toggle reverts to SVG and back, and persists across reload
   assert.match(b.wrapClass, /webgl-active/, 'restored directly into WebGL on boot');
   assert.deepEqual(consoleErrors, []);
 });
+
+test('webgl: incremental add moves plain-rect selection ring and batches >800 labels without texture thrash', async t => {
+  const sqGraph = {
+    version: 2,
+    title: 'sq-add',
+    mode: 'node',
+    nodes: [
+      { id: 'n1', label: 'First', x: -200, y: 0, order: 0, shape: 'square', color: '#f43f5e', strokeColor: '#f43f5e', width: 70, height: 70 },
+    ],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: false,
+      nodeShape: 'square',
+      nodeColor: '#f43f5e',
+      nodeStrokeColor: '#f43f5e',
+      nodeWidth: 70,
+      nodeHeight: 70,
+      graphDefaults: { labelsPolicy: 'off' },
+      camera: { x: -500, y: -300, w: 1000, h: 600 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph: sqGraph });
+  // Hide matrix/edges panes so canvas coordinates stay large and predictable.
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 4);
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(box && box.width > 400 && box.height > 300);
+
+  const p1 = { x: box.x + box.width * 0.48, y: box.y + box.height * 0.5 };
+  const p2 = { x: box.x + box.width * 0.72, y: box.y + box.height * 0.5 };
+  await page.mouse.click(p1.x, p1.y);
+  await settle(page, 4);
+  const shot1 = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  await page.mouse.click(p2.x, p2.y);
+  await settle(page, 4);
+  const shot2 = decodePng(await page.locator('#graphGlCanvas').screenshot());
+
+  const countRing = (img, cx, cy) => {
+    let cyan = 0, rose = 0;
+    const x0 = Math.max(0, Math.floor(cx - 65)), x1 = Math.min(img.width - 1, Math.ceil(cx + 65));
+    const y0 = Math.max(0, Math.floor(cy - 65)), y1 = Math.min(img.height - 1, Math.ceil(cy + 65));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * img.width + x) * img.channels;
+        const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
+        if (g > 170 && b > 190 && r < 90) cyan++;
+        if (r > 190 && g < 110 && b > 60 && b < 140) rose++;
+      }
+    }
+    return { cyan, rose };
+  };
+  const r1Before = countRing(shot1, p1.x - box.x, p1.y - box.y);
+  const r1After = countRing(shot2, p1.x - box.x, p1.y - box.y);
+  const r2After = countRing(shot2, p2.x - box.x, p2.y - box.y);
+  assert.ok(r1Before.rose > 200 && r1Before.cyan > 80, `first added square should be painted with selection ring (${JSON.stringify(r1Before)})`);
+  assert.ok(r1After.rose > 200 && r1After.cyan < 10, `first square selection ring should clear when second node is added (${JSON.stringify(r1After)})`);
+  assert.ok(r2After.rose > 200 && r2After.cyan > 80, `second added square should be painted with selection ring (${JSON.stringify(r2After)})`);
+  assert.deepEqual(consoleErrors, []);
+
+  // >800 unique labels: atlas must batch draws and avoid thrashing textures on add.
+  const manyNodes = Array.from({ length: 900 }, (_, i) => ({
+    id: `m${i + 1}`, label: `Lab${i + 1}`, x: (i % 30) * 110, y: Math.floor(i / 30) * 110,
+    shape: 'circle', color: '#0ea5e9', width: 50, height: 50,
+  }));
+  const manyGraph = {
+    version: 2,
+    title: 'many-labels',
+    mode: 'node',
+    nodes: manyNodes,
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' }, camera: { x: -450, y: -450, w: 1200, h: 800 } },
+  };
+  const { page: pMany, consoleErrors: errsMany } = await open(t, {
+    graph: manyGraph,
+    patch: () => {
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, opts) {
+        const ctx = orig.call(this, type, opts);
+        if (ctx && (type === 'webgl' || type === 'experimental-webgl') && !ctx.__cntWrapped) {
+          ctx.__cntWrapped = true;
+          const c = { createTexture: 0, drawArrays: 0, bufferData: 0 };
+          window.__glCnt = c;
+          window.__glRef = ctx;
+          for (const k of Object.keys(c)) {
+            const fn = ctx[k];
+            ctx[k] = function () { c[k]++; return fn.apply(this, arguments); };
+          }
+        }
+        return ctx;
+      };
+    },
+  });
+  await pMany.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(pMany, 4);
+  const mbox = await pMany.locator('#graphGlCanvas').boundingBox();
+  await pMany.mouse.click(mbox.x + 80, mbox.y + 80); // warm selected circle entry
+  await settle(pMany, 4);
+  const before = await pMany.evaluate(() => ({ ...window.__glCnt }));
+  await pMany.mouse.click(mbox.x + 200, mbox.y + 80);
+  await settle(pMany, 4);
+  const res = await pMany.evaluate(() => ({
+    cnt: { ...window.__glCnt },
+    err: window.__glRef.getError(),
+    a11y: document.getElementById('graphA11yLayer')?.textContent || '',
+  }));
+  assert.equal(res.err, 0, 'no WebGL error on >800-label add');
+  assert.match(res.a11y, /902 nodes/, `expected 902 nodes, got: ${res.a11y}`);
+  assert.equal(res.cnt.createTexture - before.createTexture, 0, 'no texture churn on >800-label add');
+  assert.equal(res.cnt.bufferData - before.bufferData, 0, 'no VBO reallocation on >800-label add');
+  assert.ok(res.cnt.drawArrays - before.drawArrays <= 20, `expected atlas-batched drawArrays, got ${res.cnt.drawArrays - before.drawArrays}`);
+  assert.deepEqual(errsMany, []);
+});
+
+test('webgl: incremental edits keep pixels and GL error state accurate', async t => {
+  const graph = {
+    version: 2,
+    title: 'inc-pixels',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 600 },
+    nodes: [
+      { id: 'n1', label: 'A', x: 200, y: 300, order: 0, shape: 'circle', color: '#0ea5e9', strokeColor: '#0ea5e9', width: 70, height: 70 },
+      { id: 'n2', label: 'B', x: 520, y: 300, order: 1, shape: 'circle', color: '#a855f7', strokeColor: '#a855f7', width: 70, height: 70 },
+      { id: 'n3', label: 'C', x: 820, y: 300, order: 2, shape: 'square', color: '#f59e0b', strokeColor: '#f59e0b', width: 70, height: 70 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', direction: 'directed', weight: '', color: '#64748b', strokeSize: 5 },
+      { id: 'e2', from: 'n2', to: 'n3', direction: 'directed', weight: '', color: '#64748b', strokeSize: 5 },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: false,
+      graphDefaults: { labelsPolicy: 'on', edgeWeightMode: 'none' },
+    },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, opts) {
+        const ctx = orig.call(this, type, opts);
+        if (ctx && (type === 'webgl' || type === 'experimental-webgl')) window.__glRef = ctx;
+        return ctx;
+      };
+    },
+  });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 4);
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const toPage = async (wx, wy) => page.evaluate(({ wx, wy }) => {
+    const saved = JSON.parse(localStorage.getItem('graph-editor-pro-v2') || '{}');
+    const vb = saved.viewBox || { x: 0, y: 0, w: 1000, h: 600 };
+    const r = document.getElementById('graphGlCanvas').getBoundingClientRect();
+    const s = Math.min(r.width / vb.w, r.height / vb.h);
+    return { x: r.left + (r.width - vb.w * s) / 2 + (wx - vb.x) * s, y: r.top + (r.height - vb.h * s) / 2 + (wy - vb.y) * s };
+  }, { wx, wy });
+
+  const countInBox = (img, cx, cy, half, pred) => {
+    let n = 0;
+    const x0 = Math.max(0, Math.floor(cx - half)), x1 = Math.min(img.width - 1, Math.ceil(cx + half));
+    const y0 = Math.max(0, Math.floor(cy - half)), y1 = Math.min(img.height - 1, Math.ceil(cy + half));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * img.width + x) * img.channels;
+        if (pred(img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3])) n++;
+      }
+    }
+    return n;
+  };
+  const isRed = (r, g, b) => r > 190 && g < 100 && b < 100;
+  const isGreen = (r, g, b) => g > 170 && r < 100 && b < 130;
+  const isAmber = (r, g, b) => r > 200 && g > 130 && g < 190 && b < 60;
+  const isCyanHalo = (r, g, b) => g > 160 && b > 190 && r < 120;
+
+  // 1. Change n1 (circle) color to red and n3 (square) color to green.
+  let p = await toPage(200, 300);
+  await page.mouse.click(p.x, p.y);
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('selNodeColor');
+    el.value = '#ef4444';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  let shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) > 200, 'n1 recolored to red');
+
+  const p3 = await toPage(820, 300);
+  await page.mouse.click(p3.x, p3.y);
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('selNodeColor');
+    el.value = '#22c55e';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isGreen) > 200, 'n3 square recolored to green');
+
+  // 2. Select e1 -> cyan halo appears at midpoint; switch to e2 -> halo moves from e1 to e2; recolor e2 to red.
+  const pe1 = await toPage(360, 300);
+  const pe2 = await toPage(670, 300);
+  await page.mouse.click(pe1.x, pe1.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe1.x - box.x, pe1.y - box.y, 35, isCyanHalo) > 30, 'e1 shows selection halo');
+
+  await page.mouse.click(pe2.x, pe2.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe1.x - box.x, pe1.y - box.y, 35, isCyanHalo) < 10, 'e1 selection halo cleared when e2 selected');
+  assert.ok(countInBox(shot, pe2.x - box.x, pe2.y - box.y, 35, isCyanHalo) > 30, 'e2 shows selection halo');
+
+  await page.evaluate(() => {
+    const el = document.getElementById('selEdgeColor');
+    el.value = '#ef4444';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  // Click empty canvas so the halo clears and we can see the red edge body directly.
+  const empty = await toPage(200, 100);
+  await page.mouse.click(empty.x, empty.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe2.x - box.x, pe2.y - box.y, 35, isRed) > 40, 'e2 edge body recolored to red');
+
+  // 3. Add a parallel edge n2 -> n3 -> creates curved off-axis edge pixels above/below y=300
+  //    (parallel spacing is 30 -> ±15 control point -> ±7.5..15 curve separation).
+  await page.click('#modeEdge');
+  const p2 = await toPage(520, 300);
+  await page.mouse.move(p2.x, p2.y);
+  await page.mouse.down();
+  await page.mouse.move(p3.x, p3.y, { steps: 6 });
+  await page.mouse.up();
+  await settle(page, 4);
+  const a11yAfterPar = await page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+  assert.match(a11yAfterPar, /3 edges/, `parallel edge should be added (${a11yAfterPar})`);
+  // Clear selection so we inspect both curved parallel lanes directly (e2 is red, new edge is slate/cyan).
+  await page.click('#modeSelect');
+  await page.mouse.click(empty.x, empty.y);
+  await settle(page, 4);
+  const aboveMid = await toPage(670, 290);
+  const belowMid = await toPage(670, 310);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  const lanePx = countInBox(shot, aboveMid.x - box.x, aboveMid.y - box.y, 12, isRed)
+    + countInBox(shot, belowMid.x - box.x, belowMid.y - box.y, 12, isRed);
+  assert.ok(lanePx > 20, `existing red edge e2 should shift to curved parallel lane (px=${lanePx})`);
+
+  // 4. Delete n1 (red) -> red pixels vanish; add a new node right after delete -> renders cleanly; undo restores n1.
+  await page.click('#modeSelect');
+  await page.mouse.click(p.x, p.y);
+  await settle(page, 3);
+  await page.click('#btnDelete');
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) < 10, 'deleted n1 pixels removed');
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isGreen) > 200, 'n3 stays intact after deleting n1');
+
+  await page.click('#modeNode');
+  const pNew = await toPage(200, 480);
+  await page.mouse.click(pNew.x, pNew.y);
+  await settle(page, 4);
+  const a11yAfterAdd = await page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+  assert.match(a11yAfterAdd, /3 nodes/, 'node added after delete');
+  await page.click('#btnUndo');
+  await settle(page, 3);
+  await page.click('#btnUndo');
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) > 200, 'undo restores deleted n1 pixels');
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isAmber) === 0, 'n3 keeps green color after undo of delete');
+
+  const glErr = await page.evaluate(() => window.__glRef.getError());
+  assert.equal(glErr, 0, `expected zero GL errors across incremental edits, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: ResizeObserver-cached viewport updates on pane toggle and flip keeps incremental buffers intact', async t => {
+  const g = {
+    version: 2,
+    title: 'vp-flip',
+    mode: 'select',
+    nodes: [
+      { id: 'n1', label: 'A', x: -160, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 50, height: 50 },
+      { id: 'n2', label: 'B', x: 160, y: 0, order: 1, shape: 'circle', color: '#22c55e', width: 50, height: 50 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', color: '#ef4444', strokeSize: 4, label: '', weight: '' },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      autosave: true,
+      graphDefaults: { labelsPolicy: 'off' },
+      camera: { x: -400, y: -250, w: 800, h: 500 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph: g });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+  const fullBox = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(fullBox && fullBox.height > 400, 'canvas expanded without bottom panes');
+
+  // Show bottom panes -> ResizeObserver + layout signature must update cached viewport & canvas height.
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.add('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+  const shrunkBox = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(shrunkBox && shrunkBox.height < fullBox.height - 40, `canvas shrunk after pane toggle (${shrunkBox?.height} vs ${fullBox.height})`);
+
+  // Select e1 by clicking its midpoint in the shrunk viewport, flip direction, verify zero GL errors.
+  const midX = shrunkBox.x + shrunkBox.width / 2;
+  const midY = shrunkBox.y + shrunkBox.height / 2;
+  await page.mouse.click(midX, midY);
+  await settle(page, 4);
+  const flipDisabled = await page.locator('#btnFlipEdges').isDisabled();
+  assert.equal(flipDisabled, false, 'edge hit-test succeeded after viewport resize');
+  await page.evaluate(() => document.getElementById('btnFlipEdges')?.click());
+  await settle(page, 4);
+  await page.waitForTimeout(450);
+  const afterFlip = await page.evaluate(() => {
+    const raw = localStorage.getItem('graph-editor-pro-v2');
+    const e = raw ? JSON.parse(raw).edges?.[0] : null;
+    return e ? `${e.from}->${e.to}` : '';
+  });
+  assert.equal(afterFlip, 'n2->n1', 'flipped edge persisted as n2->n1');
+  // Undo in WebGL restores n1->n2 cleanly with zero GL errors.
+  await page.click('#btnUndo');
+  await settle(page, 4);
+  await page.waitForTimeout(450);
+  const afterUndo = await page.evaluate(() => {
+    const raw = localStorage.getItem('graph-editor-pro-v2');
+    const e = raw ? JSON.parse(raw).edges?.[0] : null;
+    return e ? `${e.from}->${e.to}` : '';
+  });
+  assert.equal(afterUndo, 'n1->n2', 'undo restored flipped edge to n1->n2');
+  const glErr = await page.evaluate(() => {
+    const c = document.getElementById('graphGlCanvas');
+    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    return gl ? gl.getError() : -1;
+  });
+  assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replacing clicks toggle edge/node selection pixels', async (t) => {
+  const g = {
+    version: 2,
+    title: 'shift-replace',
+    mode: 'select',
+    nodes: [
+      { id: 'n1', label: 'A', x: -200, y: 0, order: 0, shape: 'circle', color: '#f97316', width: 64, height: 64 },
+      { id: 'n2', label: 'B', x: 200, y: 0, order: 1, shape: 'square', color: '#22c55e', width: 64, height: 64 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', color: '#ef4444', strokeSize: 4, label: '', weight: '' },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      autosave: false,
+      canvasBgColor: '#020617',
+      graphDefaults: { labelsPolicy: 'off' },
+    },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  };
+  const { page, consoleErrors } = await open(t, { graph: g });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+
+  // Hide the SVG gizmo overlay during PNG capture so its cyan dashed bounds
+  // (.gizmo-bounds at x=-232, overlapping n1's left stroke) and center handle
+  // (.gizmo-box-accent at (0,0)) never mask or mimic WebGL selection pixels.
+  const countCyan = async (cx, cy, half) => {
+    const buf = await page.locator('#graphGlCanvas').screenshot({
+      style: '#gizmoLayer { visibility: hidden !important; }',
+    });
+    const { width, height, channels, data } = decodePng(buf);
+    const box = await page.locator('#graphGlCanvas').boundingBox();
+    const lx = Math.round(cx - box.x);
+    const ly = Math.round(cy - box.y);
+    let hits = 0;
+    for (let y = Math.max(0, ly - half); y <= Math.min(height - 1, ly + half); y++) {
+      for (let x = Math.max(0, lx - half); x <= Math.min(width - 1, lx + half); x++) {
+        const i = (y * width + x) * channels;
+        if (data[i] < 100 && data[i + 1] > 180 && data[i + 2] > 200) hits++;
+      }
+    }
+    return hits;
+  };
+
+  // Shrink/shift #canvasWrap inside .workspace (without changing class or inline
+  // style on .main/#canvasWrap/#graphCanvas or firing window resize) and click
+  // e1's shifted midpoint synchronously in the same tick before ResizeObserver.
+  const coords = await page.evaluate(() => {
+    const svg = document.getElementById('graphCanvas');
+    const before = svg.getBoundingClientRect();
+    const banner = document.createElement('div');
+    banner.id = 'testShiftBanner';
+    banner.style.height = '96px';
+    banner.style.flexShrink = '0';
+    const main = document.querySelector('.main');
+    main.parentNode.insertBefore(banner, main);
+    const r = svg.getBoundingClientRect();
+    const midX = r.left + r.width / 2;
+    const midY = r.top + r.height / 2;
+    const wrap = document.getElementById('canvasWrap');
+    for (const type of ['pointerdown', 'pointerup']) {
+      wrap.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, button: 0, isPrimary: true,
+        buttons: type === 'pointerdown' ? 1 : 0, pointerId: 1, pointerType: 'mouse',
+        clientX: midX, clientY: midY,
+      }));
+    }
+    // n1 is at world (-200, 0) with radius 32 inside the 1000x660 viewBox centered at (0, 0).
+    // Probe n1's selection ring on its far-left side (opposite e1) and e1 off-center (+95, 0)
+    // so neither probe overlaps the other element or n2's arrowhead.
+    const s = Math.min(r.width / 1000, r.height / 660);
+    return {
+      midYBefore: before.top + before.height / 2,
+      svgHeight: r.height,
+      midX, midY,
+      edgeProbeX: midX + 95 * s,
+      n1X: midX - 200 * s, n1Y: midY,
+      n1RingX: midX - 236 * s, ringHalf: Math.max(8, Math.round(8 * s)),
+    };
+  });
+  assert.ok(Math.abs(coords.midYBefore - coords.midY) > 20, `expected layout shift to move midpoint (${coords.midYBefore} -> ${coords.midY})`);
+  await page.waitForFunction(h => {
+    const c = document.getElementById('graphGlCanvas');
+    return c && Math.abs(c.getBoundingClientRect().height - h) <= 1;
+  }, coords.svgHeight);
+  await settle(page, 4);
+  const a11y1 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y1 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected after unkeyed layout shift, got: ${a11y1}`);
+  const edgeCyanSelected = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  assert.ok(edgeCyanSelected > 10, `expected cyan edge halo after selecting e1 (hits=${edgeCyanSelected})`);
+
+  // Replacing click: e1 -> atlas circle n1. Edge halo must clear and node ring must appear.
+  await page.mouse.click(coords.n1X, coords.n1Y);
+  await settle(page, 6);
+  const a11y2 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y2 || '', /Selected: 1 nodes, 0 edges/, `expected n1 selected after replacing click, got: ${a11y2}`);
+  const edgeCyanCleared = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  const nodeCyanSelected = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  assert.ok(edgeCyanCleared < 5, `expected e1 cyan halo cleared on replacing click (hits=${edgeCyanCleared})`);
+  assert.ok(nodeCyanSelected > 10, `expected n1 cyan selection ring on replacing click (hits=${nodeCyanSelected})`);
+
+  // Replacing click back: n1 -> e1. Node ring must clear and edge halo must return.
+  await page.mouse.click(coords.midX, coords.midY);
+  await settle(page, 6);
+  const a11y3 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y3 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected on reverse replacing click, got: ${a11y3}`);
+  const nodeCyanCleared = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  const edgeCyanReturned = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  assert.ok(nodeCyanCleared < 5, `expected n1 cyan ring cleared on reverse replacing click (hits=${nodeCyanCleared})`);
+  assert.ok(edgeCyanReturned > 10, `expected e1 cyan halo returned on reverse replacing click (hits=${edgeCyanReturned})`);
+
+  const glErr = await page.evaluate(() => {
+    const c = document.getElementById('graphGlCanvas');
+    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    return gl ? gl.getError() : -1;
+  });
+  assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
