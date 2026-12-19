@@ -64,9 +64,9 @@ async function savedGraph(page, predicate, timeout = 4000) {
   return page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
 }
 
-async function open(t, { graph = GRAPH, patch = null } = {}) {
+async function open(t, { graph = GRAPH, patch = null, deviceScaleFactor = 1 } = {}) {
   const browser = await launch(t);
-  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
+  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor });
   const consoleErrors = [];
   page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('pageerror', e => consoleErrors.push('pageerror: ' + e.message));
@@ -180,6 +180,131 @@ const glFlags = page => page.evaluate(() => {
   if (gl) err = gl.getError();
   return { glError: err, lost: gl ? gl.isContextLost() : true, w: c.width, h: c.height };
 });
+
+// ---------------------------------------------------------------------------
+// Hardened pixel-probe helpers (PR #71 regression tests). They were built for
+// CI's real Chrome against the sandbox' SwiftShader Chromium: fixed canvas
+// coordinates and unhidden HUD chrome made pixel assertions flaky or, worse,
+// silently wrong (gizmo-bounds rgba(34,211,238,.5) faked an edge-reanchor
+// delta for months by splitting the probed blob).
+// ---------------------------------------------------------------------------
+
+/** Count pixels close to `color` inside a screenshot-space rect. */
+async function regionCount(page, selector, rect, color) {
+  const shot = await page.locator(selector).screenshot();
+  const img = decodePng(shot);
+  const [tr, tg, tb] = hex(color);
+  let n = 0;
+  const x0 = Math.max(0, rect.x0 | 0), x1 = Math.min(img.width, rect.x1 | 0);
+  const y0 = Math.max(0, rect.y0 | 0), y1 = Math.min(img.height, rect.y1 | 0);
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - tr) <= 26 && Math.abs(img.data[i + 1] - tg) <= 26 && Math.abs(img.data[i + 2] - tb) <= 26) n++;
+    }
+  }
+  return n;
+}
+
+const a11ySel = page => page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+
+/** Dispatch pointer/wheel events in ONE task so queueRender coalesces them into a single pass. */
+function coalescedInput(page, { down, up, wheel }) {
+  return page.evaluate(({ down, up, wheel }) => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const rect = canvas.getBoundingClientRect();
+    const at = (p) => ({ bubbles: true, cancelable: true, clientX: rect.left + p.x, clientY: rect.top + p.y, pointerId: 7, isPrimary: true, pointerType: 'mouse', button: 0, buttons: 1 });
+    if (down) canvas.dispatchEvent(new PointerEvent('pointerdown', at(down)));
+    if (up) canvas.dispatchEvent(new PointerEvent('pointerup', at(up)));
+    if (wheel) canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: rect.left + wheel.x, clientY: rect.top + wheel.y, deltaY: wheel.deltaY ?? -240 }));
+  }, { down, up, wheel });
+}
+
+/**
+ * Centroid + count of the LARGEST connected component of pixels close to
+ * `color`, in screenshot space. Whole-image centroids are not usable: the
+ * app's cursor-following toolbar is rendered over the canvas in element
+ * screenshots and its accent (#0ea5e9 / #94a3b8 icons / white text) merges
+ * with same-coloured node blobs, dragging the centroid onto UI chrome.
+ */
+async function blob(page, selector, color) {
+  const shot = await page.locator(selector).screenshot();
+  const img = decodePng(shot);
+  const [tr, tg, tb] = hex(color);
+  const step = 2;
+  const gw = Math.ceil(img.width / step), gh = Math.ceil(img.height / step);
+  const mask = new Uint8Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const x = gx * step, y = gy * step;
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - tr) <= 26 && Math.abs(img.data[i + 1] - tg) <= 26 && Math.abs(img.data[i + 2] - tb) <= 26) mask[gy * gw + gx] = 1;
+    }
+  }
+  let best = null;
+  const stack = new Int32Array(gw * gh);
+  for (let s = 0; s < mask.length; s++) {
+    if (!mask[s]) continue;
+    let sp = 0; stack[sp++] = s; mask[s] = 0;
+    let n = 0, sx = 0, sy = 0, x0 = gw, x1 = -1, y0 = gh, y1 = -1;
+    while (sp > 0) {
+      const p = stack[--sp];
+      const gx = p % gw, gy = (p / gw) | 0;
+      n++; sx += gx * step; sy += gy * step;
+      if (gx < x0) x0 = gx; if (gx > x1) x1 = gx;
+      if (gy < y0) y0 = gy; if (gy > y1) y1 = gy;
+      if (gx > 0 && mask[p - 1]) { mask[p - 1] = 0; stack[sp++] = p - 1; }
+      if (gx < gw - 1 && mask[p + 1]) { mask[p + 1] = 0; stack[sp++] = p + 1; }
+      if (gy > 0 && mask[p - gw]) { mask[p - gw] = 0; stack[sp++] = p - gw; }
+      if (gy < gh - 1 && mask[p + gw]) { mask[p + gw] = 0; stack[sp++] = p + gw; }
+    }
+    if (!best || n > best.count) best = { count: n, x: sx / n, y: sy / n, w: (x1 - x0 + 1) * step, h: (y1 - y0 + 1) * step };
+  }
+  return best;
+}
+
+/**
+ * Hide the floating HUD and transform overlays (mode FAB, selection/edge/gizmo
+ * tool rows, zoom controls, status/stats pills, gizmo layer) before pixel
+ * work: their accents (#0ea5e9 button, #94a3b8 icons, #22d3ee highlights /
+ * active tool / gizmo-box-accent / dashed gizmo-bounds rgba(34,211,238,.5),
+ * white captions) sit over the canvas in element screenshots and skew colour
+ * probes. visibility keeps layout stable so canvas-relative coordinates still
+ * line up afterwards. (#zoom-controls is a CLASS in the template —
+ * .zoom-controls — not an id.)
+ */
+function hideHud(page) {
+  return page.evaluate(() => {
+    for (const el of document.querySelectorAll('.canvas-hud, .mode-fab, .sel-tools, .edge-tools, .gizmo-tools, .zoom-controls, #statusPill, #statsPill, #gizmoLayer')) {
+      el.style.visibility = 'hidden';
+    }
+  });
+}
+
+/**
+ * Tap a guaranteed-empty canvas spot: scan the composited screenshot for a
+ * pure-background row (grid lines included) across the middle half of the
+ * canvas and tap there. Fixed coordinates are not portable — the fitted band
+ * of a dense graph moves with font metrics, so a spot that is empty in one
+ * browser can sit on a node or label in another.
+ */
+async function tapEmpty(page, xFrac) {
+  const img = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  const x0 = Math.floor(img.width * 0.25), x1 = Math.floor(img.width * 0.75);
+  for (let y = img.height - 6; y > img.height * 0.25; y -= 4) {
+    let clean = true;
+    for (let x = x0; x < x1; x += 4) {
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - 2) > 30 || Math.abs(img.data[i + 1] - 6) > 30 || Math.abs(img.data[i + 2] - 23) > 30) { clean = false; break; }
+    }
+    if (clean) {
+      const pt = { x: Math.round(img.width * xFrac), y };
+      await coalescedInput(page, { down: pt, up: pt });
+      return pt;
+    }
+  }
+  throw new Error('no empty-canvas row found to tap');
+}
 
 test('webgl: backend activates, canvas is visible, real pixels are rasterised', async t => {
   const { page, consoleErrors } = await open(t);
@@ -1194,3 +1319,265 @@ test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replaci
   assert.deepEqual(consoleErrors, []);
 });
 
+
+// ---------------------------------------------------------------------------
+// Regression tests for the add-latency review findings (PR #71 review round):
+// text-memo/atlas liveness across label churn, edge-halo tracking outside the
+// selection-only frame, combined selection deltas, plate-label device-pixel
+// raster parity, and endpoint type re-anchoring + unlabeled-node repaints.
+// ---------------------------------------------------------------------------
+
+test('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
+  const patch = () => {
+    window.__deletedTex = new Set();
+    window.__badBinds = 0;
+    window.__newTex = 0;
+    const del = WebGLRenderingContext.prototype.deleteTexture;
+    WebGLRenderingContext.prototype.deleteTexture = function (tex) { if (tex) window.__deletedTex.add(tex); return del.call(this, tex); };
+    const bind = WebGLRenderingContext.prototype.bindTexture;
+    WebGLRenderingContext.prototype.bindTexture = function (target, tex) {
+      if (tex && window.__deletedTex.has(tex)) window.__badBinds++;
+      return bind.call(this, target, tex);
+    };
+    const create = WebGLRenderingContext.prototype.createTexture;
+    WebGLRenderingContext.prototype.createTexture = function () { window.__newTex++; return create.call(this); };
+  };
+  const graph = structuredClone(GRAPH);
+  graph.nodes = []; graph.edges = [];
+  graph.settings = { renderBackend: 'webgl', canvasBgColor: '#020617', graphDefaults: { labelsPolicy: 'on' } };
+  for (let i = 0; i < 880; i++) {
+    graph.nodes.push({
+      id: 'n' + i, label: 'Label ' + i,
+      x: (i % 37) * 24 - 432, y: Math.floor(i / 37) * 8.5 - 280,
+      order: i, shape: 'circle', color: '#0ea5e9', width: 10, height: 10, labelColor: '#ffffff', labelSize: 3,
+    });
+  }
+  const { page, consoleErrors } = await open(t, { graph, patch });
+  await settle(page, 6);
+  await hideHud(page);
+  // Labels off -> labels on: the churn that poisoned the old per-label texture
+  // cache with deleted-texture binds. The atlas keeps page-level allocations
+  // across the cycle (that is its job), so the lifecycle invariants are the
+  // bind guard below and zero texture allocations on later adds.
+  await page.evaluate(() => {
+    const el = document.getElementById('defLabelsPolicy');
+    el.value = 'off'; el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('defLabelsPolicy');
+    el.value = 'on'; el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 6);
+  // Two real adds so the memo serves hits across frames while the atlas holds
+  // the churned label set. Taps target rows found to be pure background at
+  // run time — the fitted label band moves with font metrics across browsers.
+  await page.evaluate(() => document.querySelector('[data-mode="node"]').click());
+  await settle(page, 4);
+  // Take the texture baseline as late as possible: atlas page flushes are
+  // frame-driven, and a flush landing between an early baseline and the taps
+  // would be misattributed to the adds.
+  await page.locator('#graphGlCanvas').screenshot();
+  await settle(page, 2);
+  const afterChurn = await page.evaluate(() => window.__newTex);
+  await tapEmpty(page, 0.35);
+  await settle(page, 4);
+  await tapEmpty(page, 0.65);
+  await settle(page, 6);
+  assert.match(await a11ySel(page), /882 nodes/, 'both taps added nodes (empty canvas rows)');
+
+  const bad = await page.evaluate(() => ({ badBinds: window.__badBinds, newTex: window.__newTex }));
+  assert.equal(bad.badBinds, 0, 'the text memo/atlas must never hand back a deleted texture');
+  assert.equal(bad.newTex - afterChurn, 0, `adds after the churn must allocate no textures (got ${bad.newTex - afterChurn})`);
+  const flags = await glFlags(page);
+  assert.equal(flags.glError, 0, 'no GL error after rendering >800 labels and adding nodes');
+  // Visibility check across white AND gray AA bands: 3px labels antialias
+  // soft in some browsers (system font vs bundled), so a near-white-only
+  // probe undercounts. The bands tile (134..255); a vanished label set is 0.
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#ffffff', '#d0d0d0', '#a0a0a0'] });
+  const labelPx = (px.blobs['#ffffff']?.count || 0) + (px.blobs['#d0d0d0']?.count || 0) + (px.blobs['#a0a0a0']?.count || 0);
+  assert.ok(labelPx > 30, `labels still painted after the off/on churn (${labelPx} label-toned sampled px across white/gray AA bands)`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
+  const graph = structuredClone(GRAPH);
+  // The weight-colour ramp's low end defaults to #22d3ee — the halo probe
+  // colour — so weight-tinted edges would masquerade as halo pixels. Steer
+  // the ramp (and e3's stock colour) clear of the probe tolerance.
+  graph.settings.canvasBgColor = '#020617';
+  graph.settings.graphDefaults = { edgeWeightColorLow: '#0f766e', edgeWeightColorHigh: '#d946ef' };
+  graph.nodes.push({ id: 'n4', label: 'Delta', x: 200, y: 180, order: 3, shape: 'circle', color: '#a78bfa', width: 90, height: 60 });
+  graph.edges[2].color = '#f43f5e';
+  const { page, consoleErrors } = await open(t, { graph });
+  await hideHud(page);
+  // Largest-component blobs: node colours can share the toolbar accent.
+  let b1 = await blob(page, '#graphGlCanvas', '#0ea5e9');
+  let b2 = await blob(page, '#graphGlCanvas', '#22c55e');
+  const b3 = await blob(page, '#graphGlCanvas', '#f59e0b');
+  assert.ok(b1 && b2 && b3, 'base nodes painted');
+  // e1 is the straight segment between the node centres: its midpoint is on
+  // the edge pixels regardless of label/weight overlays (hit test is geometry).
+  let mid = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+  const halo = () => regionCount(page, '#graphGlCanvas', { x0: mid.x - 60, x1: mid.x + 60, y0: mid.y - 30, y1: mid.y + 30 }, '#22d3ee');
+
+  // 1. Plain edge click: selection-only frame paints the halo.
+  await coalescedInput(page, { down: mid, up: mid });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 1 edges/);
+  assert.ok(await halo() > 20, 'edge halo painted after a plain edge click');
+
+  // 2. Combined replacing click (node on, edge off in one frame): ring on, halo off.
+  await coalescedInput(page, { down: { x: b3.x, y: b3.y }, up: { x: b3.x, y: b3.y } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/);
+  assert.ok(await halo() < 10, 'edge halo cleared by the combined replace');
+  const ring = await regionCount(page, '#graphGlCanvas', { x0: b3.x - 90, x1: b3.x + 90, y0: b3.y - 90, y1: b3.y + 90 }, '#22d3ee');
+  assert.ok(ring > 20, `node selection ring painted via the O(k) selection delta (${ring})`);
+
+  // 3. Coalesced edge click + camera move (selection-only is false on that
+  //    frame): the halo must still appear.
+  await coalescedInput(page, { down: mid, up: mid, wheel: { ...mid, deltaY: -240 } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 1 edges/);
+  b1 = await blob(page, '#graphGlCanvas', '#0ea5e9');
+  b2 = await blob(page, '#graphGlCanvas', '#22c55e');
+  const mid2 = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+  const halo2 = await regionCount(page, '#graphGlCanvas', { x0: mid2.x - 60, x1: mid2.x + 60, y0: mid2.y - 30, y1: mid2.y + 30 }, '#22d3ee');
+  assert.ok(halo2 > 20, `halo painted on a camera+selection combined frame (${halo2})`);
+
+  // 4. Coalesced empty click + camera move: the same frame must CLEAR the halo.
+  await coalescedInput(page, { down: { x: 30, y: 30 }, up: { x: 30, y: 30 }, wheel: { x: 30, y: 30, deltaY: -240 } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 0 edges/);
+  // Full-canvas count is safe with the HUD hidden (its accent highlights sit
+  // within the halo probe tolerance and would masquerade as a live halo).
+  const total = await regionCount(page, '#graphGlCanvas', { x0: 0, x1: 4000, y0: 0, y1: 4000 }, '#22d3ee');
+  assert.ok(total < 10, `halo cleared on a camera+selection combined frame (${total} stray halo px)`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
+  const patch = () => {
+    window.__textRasterHeights = [];
+    // The text atlas blits label rasters through a small dirty-rect scratch
+    // canvas + texSubImage2D (full-page 1024² texImage2D uploads are excluded);
+    // standalone label textures arrive via texImage2D with a label-sized
+    // canvas. Both carry the raster height we need to measure. The shape atlas
+    // (GlShapeAtlas) uploads scratch canvases through the same two calls and
+    // is NOT text — filter by the upload's call stack so the ratio below
+    // compares like with like.
+    const watch = (fn) => function (...args) {
+      const src = args.find(a => a && typeof a === 'object' && a.tagName === 'CANVAS' && typeof a.height === 'number');
+      if (src && src.height <= 512 && new Error().stack.includes('GlTextCache')) window.__textRasterHeights.push(src.height);
+      return fn.apply(this, args);
+    };
+    WebGLRenderingContext.prototype.texImage2D = watch(WebGLRenderingContext.prototype.texImage2D);
+    WebGLRenderingContext.prototype.texSubImage2D = watch(WebGLRenderingContext.prototype.texSubImage2D);
+  };
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [{ id: 'n1', label: 'Hi', x: 0, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 90, height: 60, labelColor: '#ffffff', labelSize: 13 }];
+  graph.edges = [];
+  // Plate mode lives in graphDefaults.labelOutline — top-level
+  // settings.labelOutlineMode is not read by labelOutlineConf() and silently
+  // tests 'outline' mode instead. The explicit viewBox pins the fit scale so
+  // raster heights are predictable across browsers and font sets.
+  graph.viewBox = { x: -150, y: -100, w: 300, h: 200 };
+  graph.settings = {
+    renderBackend: 'webgl',
+    canvasBgColor: '#020617',
+    graphDefaults: { labelsPolicy: 'on', labelOutline: 'plate', labelOutlineColor: '#020617' },
+  };
+  // Device-pixel stamping is asserted as a RATIO between dpr 1 and dpr 2:
+  // raster heights scale with the font metrics of whatever fallback font the
+  // environment resolves, so an absolute floor mis-derives across browsers —
+  // but h(dpr2)/h(dpr1) ≈ 2 whenever the memo stamps device pixels, and ≈ 1
+  // if it ever stamps CSS pixels again.
+  const probe = async (deviceScaleFactor) => {
+    const { page, consoleErrors } = await open(t, { graph, patch, deviceScaleFactor });
+    await settle(page, 5);
+    await hideHud(page);
+    const nodeBlob = await blob(page, '#graphGlCanvas', '#0ea5e9');
+    const heights = await page.evaluate(() => window.__textRasterHeights);
+    await page.close();
+    return { heights, nodeBlob, consoleErrors };
+  };
+  const r1 = await probe(1);
+  const r2 = await probe(2);
+  assert.ok(r1.nodeBlob && r1.nodeBlob.count > 800 && r1.nodeBlob.count < 60000, `node painted at the pinned fit scale (dpr1 ${r1.nodeBlob?.count} sampled px)`);
+  assert.ok(r1.heights.length > 0 && r2.heights.length > 0, `label rasters were produced (dpr1 ${r1.heights.length}, dpr2 ${r2.heights.length})`);
+  const h1 = Math.max(...r1.heights), h2 = Math.max(...r2.heights);
+  const ratio = h2 / h1;
+  assert.ok(ratio > 1.6 && ratio < 2.4,
+    `plate pass must stamp device pixels (max raster h1=${h1}, h2=${h2}, ratio=${ratio.toFixed(2)} — a CSS-pixel raster gives ratio ~1)`);
+  assert.deepEqual(r2.consoleErrors, []);
+});
+
+test('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
+  const graph = structuredClone(GRAPH);
+  // Colours chosen to avoid the UI chrome palette (#0ea5e9 accent, #94a3b8
+  // icons) so the largest-component blobs are the node/edge themselves.
+  graph.nodes = [
+    { id: 'n1', label: 'Anchor', x: -180, y: 0, order: 0, type: 'small', color: '#f97316' },
+    { id: 'n2', label: 'Target', x: 180, y: 0, order: 1, shape: 'square', width: 90, height: 60, color: '#22c55e' },
+    // Unlabeled + edgeless: only an actual repaint can show its type change.
+    { id: 'n3', label: '', x: 0, y: 230, order: 2, type: 'small', color: '#a78bfa' },
+  ];
+  graph.edges = [{ id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', type: '', color: '#f472b6' }];
+  graph.settings = {
+    renderBackend: 'webgl',
+    nodeTypeStyles: {
+      small: { width: 40, height: 40, shape: 'circle' },
+      big: { width: 150, height: 110, shape: 'rect' },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph });
+  await hideHud(page);
+  // Largest-component blobs keep the node/edge centroids clear of the
+  // cursor-following toolbar's same-coloured accent and icons.
+  const nodeBefore = await blob(page, '#graphGlCanvas', '#f97316');
+  const edgeBefore = await blob(page, '#graphGlCanvas', '#f472b6');
+  assert.ok(nodeBefore && edgeBefore, 'anchor node and its edge painted');
+  // Select the anchor node (synthetic tap) and change its type through the panel.
+  await coalescedInput(page, { down: { x: nodeBefore.x, y: nodeBefore.y }, up: { x: nodeBefore.x, y: nodeBefore.y } });
+  await settle(page, 3);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/, 'the anchor node is selected');
+  // Single-node selections edit through #selNodeType (#mulNodeType is the
+  // multi-selection batch field and only exists for 2+ selected items).
+  assert.ok(await page.locator('#selNodeType').count(), 'the type change control is rendered for typed nodes');
+  // Open the tools sidebar so the field is interactable; force the fill in
+  // case the selection section is not the active tab.
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#selNodeType').fill('big', { force: true });
+  await page.locator('#selNodeType').press('Tab', { force: true });
+  await settle(page, 5);
+  const nodeAfter = await blob(page, '#graphGlCanvas', '#f97316');
+  const edgeAfter = await blob(page, '#graphGlCanvas', '#f472b6');
+  assert.ok(nodeAfter.count > nodeBefore.count * 1.5, `the node grew with the big type style (${nodeBefore.count} -> ${nodeAfter.count} sampled px)`);
+  // The edge is anchored to the node boundary: growing the node 40 -> 150 wide
+  // shortens the edge and moves its centroid toward the target.
+  assert.ok(edgeAfter.x > edgeBefore.x + 8, `edge re-anchored to the new boundary (${edgeBefore.x} -> ${edgeAfter.x})`);
+
+  // Phase 2: an UNLABELED, edgeless node must repaint its type change with no
+  // other edit in between. A scene-key that ignores n.type swallows exactly
+  // this change (nothing else in the frame forces a repaint).
+  const n3Before = await blob(page, '#graphGlCanvas', '#a78bfa');
+  assert.ok(n3Before && n3Before.count > 120, `unlabeled node painted (${n3Before?.count} sampled px)`);
+  await coalescedInput(page, { down: { x: n3Before.x, y: n3Before.y }, up: { x: n3Before.x, y: n3Before.y } });
+  await settle(page, 3);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/, 'the unlabeled node is selected');
+  await page.locator('#selNodeType').fill('big', { force: true });
+  await page.locator('#selNodeType').press('Tab', { force: true });
+  await settle(page, 5);
+  const n3After = await blob(page, '#graphGlCanvas', '#a78bfa');
+  assert.ok(n3After.count > n3Before.count * 1.5,
+    `unlabeled node type change must repaint without any other edit (${n3Before.count} -> ${n3After.count} sampled px)`);
+
+  const flags = await glFlags(page);
+  assert.equal(flags.glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
