@@ -1391,11 +1391,16 @@ test('webgl: >800-label off/on churn rebinds from the atlas without deleted-text
   assert.equal(bad.newTex - afterChurn, 0, `adds after the churn must allocate no textures (got ${bad.newTex - afterChurn})`);
   const flags = await glFlags(page);
   assert.equal(flags.glError, 0, 'no GL error after rendering >800 labels and adding nodes');
-  // ORACLE: white-px assert temporarily disabled.
+  // Visibility check across white AND gray AA bands: 3px labels antialias
+  // soft in some browsers (system font vs bundled), so a near-white-only
+  // probe undercounts. The bands tile (134..255); a vanished label set is 0.
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#ffffff', '#d0d0d0', '#a0a0a0'] });
+  const labelPx = (px.blobs['#ffffff']?.count || 0) + (px.blobs['#d0d0d0']?.count || 0) + (px.blobs['#a0a0a0']?.count || 0);
+  assert.ok(labelPx > 30, `labels still painted after the off/on churn (${labelPx} label-toned sampled px across white/gray AA bands)`);
   assert.deepEqual(consoleErrors, []);
 });
 
-test.skip('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
+test('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
   const graph = structuredClone(GRAPH);
   // The weight-colour ramp's low end defaults to #22d3ee — the halo probe
   // colour — so weight-tinted edges would masquerade as halo pixels. Steer
@@ -1452,7 +1457,7 @@ test.skip('webgl: edge halos track selection on camera+selection frames and comb
   assert.deepEqual(consoleErrors, []);
 });
 
-test.skip('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
+test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
   const patch = () => {
     window.__textRasterHeights = [];
     // The text atlas blits label rasters through a small dirty-rect scratch
@@ -1508,7 +1513,7 @@ test.skip('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text
   assert.deepEqual(r2.consoleErrors, []);
 });
 
-test.skip('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
+test('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
   const graph = structuredClone(GRAPH);
   // Colours chosen to avoid the UI chrome palette (#0ea5e9 accent, #94a3b8
   // icons) so the largest-component blobs are the node/edge themselves.
