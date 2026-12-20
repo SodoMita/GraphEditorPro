@@ -103,6 +103,7 @@ inv('supported faces are gated on an explicit outline problem before rasterising
 inv('tessellated pixels stage through putImageData and count as tessellated', /c2\.putImageData\(image, absX, absY\)/.test(webgl) && /glyphRasterStats\.tessellated\+\+/.test(webgl));
 inv('the Canvas text fallback is explicit and only runs when tessellation fails', /if \(!blitTessellated\(c2, 0, 0\)\) paintGlyph\(c2\)/.test(webgl) && /if \(!blitTessellated\(p\.ctx, ox, oy\)\)/.test(webgl));
 inv('the fill rule comes from the face (glyphFillRuleFor), overridable per call', /options\.fillRule \|\| glyphFillRuleFor\(font, glyph\)/.test(tess));
+inv('triangulated output is validated against the fill rule, with a winding-rule trapezoid fallback', /function glyphWindingAt/.test(tess) && /function tessellateGlyphTraps/.test(tess) && /glyphRasterStats\.scanlineFallback\+\+/.test(tess));
 inv('the IIFE bundle exports both opentype.js parse and earcut', /export \{ parse \} from 'opentype\.js'/.test(buildSrc) && /export \{ default as earcut \} from 'earcut'/.test(buildSrc));
 
 if (failures.length) {

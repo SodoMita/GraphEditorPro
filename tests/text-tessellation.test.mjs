@@ -32,6 +32,7 @@ const FONT_FAMILY = 'TessQA';
 const HOOK = `
 globalThis.__tess = {
   flattenGlyphContours, tessellateGlyphContours, tessellateGlyphStroke,
+  tessellateGlyphTraps, glyphWindingAt,
   rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
   GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
@@ -262,6 +263,20 @@ function centroidInRings(tris, rings) {
   return hits;
 }
 
+/** Triangulated centroids the nonzero fill rule calls empty (slivers skipped). */
+function offInk(tris, rings) {
+  const ink = makeNonzeroTest(rings);
+  let n = 0;
+  for (let i = 0; i + 5 < tris.length; i += 6) {
+    const area = Math.abs((tris[i + 2] - tris[i]) * (tris[i + 5] - tris[i + 1]) - (tris[i + 4] - tris[i]) * (tris[i + 3] - tris[i + 1])) / 2;
+    if (area < 1e-9) continue;
+    const cx = (tris[i] + tris[i + 2] + tris[i + 4]) / 3;
+    const cy = (tris[i + 1] + tris[i + 3] + tris[i + 5]) / 3;
+    if (!ink(cx, cy)) n++;
+  }
+  return n;
+}
+
 test('counters, holes and islands survive triangulation (O, B, e)', async () => {
   const { hook, errors } = await boot();
   const font = parsedTessFont();
@@ -278,31 +293,59 @@ test('counters, holes and islands survive triangulation (O, B, e)', async () => 
     `O area ${triangleSoupArea(oTris).toFixed(3)} ~= outer-counter ${oExpected.toFixed(3)}`);
   assert.equal(centroidInRings(oTris, [oRings[1]]), 0, 'no triangle centroid lies in the O counter');
 
-  // B: two counters.
+  // B: two counters. earcut's hole bridging is heuristic and gets this shape
+  // wrong (one bridge triangle clips a counter, another double-covers it —
+  // reproduced with earcut 2.x and 3.x), so the validation above must route it
+  // to the winding-rule trapezoid fill; either way the triangulated area has
+  // to be the exact outer-minus-counters region.
   const bRings = ringsFor('B');
   assert.equal(bRings.length, 3, 'B has an outer ring and two counters');
   const bTris = hook.tessellateGlyphContours(bRings, 'nonzero');
   const bExpected = Math.abs(ringArea(bRings[0])) - Math.abs(ringArea(bRings[1])) - Math.abs(ringArea(bRings[2]));
-  // earcut's hole bridging is not exact on this outer plus two elliptical
-  // counters: one bridge triangle double-covers ~0.9px² and pokes ~0.8px² into
-  // the lower counter at fontPx 60 (0.28% of the glyph area; reproduced with
-  // earcut 2.x and 3.x, both hole orders and every start-vertex rotation).
-  // The error is sub-pixel at label sizes, so the area is asserted within 0.5%,
-  // the upper counter must stay untouched and the lower counter's centre must
-  // stay open; the pixel tests below check the rendered counters directly.
   const bArea = triangleSoupArea(bTris);
-  assert.ok(Math.abs(bArea - bExpected) / bExpected < 0.005,
-    `B area ${bArea.toFixed(3)} ~= outer-2 counters ${bExpected.toFixed(3)} (within 0.5%)`);
-  assert.equal(centroidInRings(bTris, [bRings[1]]), 0, 'no triangle centroid lies in the upper B counter');
+  assert.ok(Math.abs(bArea - bExpected) / bExpected < 1e-3,
+    `B area ${bArea.toFixed(3)} ~= outer-2 counters ${bExpected.toFixed(3)}`);
+  // Every triangle has to sit on ink. A plain centroid-in-counter test is too
+  // strict here: the flattened counter pokes ~0.15px past the flattened outer
+  // near the concave waist, and the winding rule (correctly) keeps that sliver.
+  assert.equal(offInk(bTris, bRings), 0, 'no B triangle centroid lands where the fill rule says empty');
+  assert.ok(hook.glyphRasterStats.scanlineFallback >= 1, 'the guard re-triangulated the glyph earcut got wrong');
+
+  // The trapezoid triangulator on its own: exact area, counters still holes.
+  const bTraps = hook.tessellateGlyphTraps(bRings, 'nonzero');
+  const bTrapArea = triangleSoupArea(bTraps);
+  assert.ok(Math.abs(bTrapArea - bExpected) / bExpected < 1e-3,
+    `trapezoid fill area ${bTrapArea.toFixed(3)} ~= ${bExpected.toFixed(3)}`);
+  assert.equal(offInk(bTraps, bRings), 0, 'trapezoid triangles all sit on ink');
+  assert.equal(centroidInRings(bTraps, [bRings[1]]), 0, 'trapezoid fill keeps the upper counter open');
   const lower = bRings[2];
   let lx0 = Infinity, ly0 = Infinity, lx1 = -Infinity, ly1 = -Infinity;
   for (let i = 0; i < lower.length; i += 2) {
     lx0 = Math.min(lx0, lower[i]); lx1 = Math.max(lx1, lower[i]);
     ly0 = Math.min(ly0, lower[i + 1]); ly1 = Math.max(ly1, lower[i + 1]);
   }
-  const pcx = (lx0 + lx1) / 2, pcy = (ly0 + ly1) / 2, pr = 0.5;
-  const centreProbe = [pcx - pr, pcy - pr, pcx + pr, pcy - pr, pcx + pr, pcy + pr, pcx - pr, pcy + pr];
-  assert.equal(centroidInRings(bTris, [centreProbe]), 0, 'the lower B counter centre stays a hole');
+  assert.equal(hook.glyphWindingAt(bRings, 'nonzero', (lx0 + lx1) / 2, (ly0 + ly1) / 2), 0,
+    'the winding rule calls the lower counter empty');
+  assert.notEqual(hook.glyphWindingAt(bRings, 'nonzero', lx0 - 4, (ly0 + ly1) / 2), 0,
+    'the winding rule calls the ink beside the counter filled');
+
+  // Self-touching contour (GNU Unifont's shape): ONE ring that walks out to
+  // the counter, around it and back, relying on the nonzero rule to punch the
+  // hole. Ear clipping keeps the total area but relocates it — the spanning
+  // ear fills the counter — so only the centroid winding check catches it.
+  const P = [200, 0], X = [200, 100];
+  const pinch = [
+    P[0], P[1],
+    400, 0, 400, 400, 0, 400, 0, 0, P[0], P[1],
+    X[0], X[1], 150, 150, 250, 150, X[0], X[1],
+  ];
+  const pinchExpected = Math.abs(ringArea(pinch)); // outer square minus the counter
+  const pinchTris = hook.tessellateGlyphContours([pinch], 'nonzero');
+  const pinchArea = triangleSoupArea(pinchTris);
+  assert.ok(Math.abs(pinchArea - pinchExpected) / pinchExpected < 1e-3,
+    `pinched contour fills the nonzero region (${pinchArea.toFixed(1)} vs ${pinchExpected.toFixed(1)})`);
+  assert.equal(centroidInRings(pinchTris, [[150, 150, 250, 150, 200, 100]]), 0,
+    'the pinched contour\'s counter stays a hole');
 
   // e: counter plus an island bar inside the counter (depth 2).
   const eRings = ringsFor('e');

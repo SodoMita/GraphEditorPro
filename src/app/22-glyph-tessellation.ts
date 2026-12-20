@@ -7,8 +7,10 @@
   //
   // Pipeline: commands -> adaptive curve flattening (tolerance tied to the
   // target raster size) -> nested rings -> earcut triangulation with counters /
-  // holes -> analytic per-pixel triangle coverage -> RGBA layer compositing
-  // (outline under fill, matching Canvas stroke-then-fill).
+  // holes, validated against the fill rule (area identity + centroid winding)
+  // with a winding-rule trapezoid fill as the always-correct fallback ->
+  // analytic per-pixel triangle coverage -> RGBA layer compositing (outline
+  // under fill, matching Canvas stroke-then-fill).
 
   type GlyphFillRule = 'nonzero' | 'evenodd';
   type GlyphPathCommand = {
@@ -25,6 +27,11 @@
   const glyphRasterStats = {
     tessellated: 0,
     canvasFallback: 0,
+    // Glyphs whose earcut output failed validation and were re-triangulated by
+    // the winding-rule trapezoid fill instead (self-touching contours, bridge
+    // artefacts). The pixels are correct either way; this only says which
+    // triangulator produced them.
+    scanlineFallback: 0,
     fallbackReason: '',
   };
 
@@ -191,6 +198,123 @@
   }
 
   /**
+   * Winding of a point against the flattened ring set: cast a ray to +x and
+   * sum the crossing directions (evenodd returns the crossing parity as 0/1).
+   * Zero means both fill rules leave the point empty. This is the ground truth
+   * the triangulated output is verified against — a triangle whose centroid
+   * lands on winding zero is filling a region the glyph does not have (the
+   * classic hole-spanning ear), and a self-touching contour's spanning ear
+   * keeps the total area while putting it in the wrong place, so area alone
+   * cannot catch it.
+   */
+  function glyphWindingAt(rings: readonly number[][], fillRule: GlyphFillRule, x: number, y: number): number {
+    let w = 0;
+    for (const ring of rings) {
+      const n = ring.length / 2;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const ay = ring[j * 2 + 1], by = ring[i * 2 + 1];
+        if ((ay <= y) === (by <= y)) continue;
+        const ax = ring[j * 2], bx = ring[i * 2];
+        const xi = ax + ((y - ay) * (bx - ax)) / (by - ay);
+        if (xi > x) w += by > ay ? 1 : -1;
+      }
+    }
+    return fillRule === 'evenodd' ? (((w % 2) + 2) % 2) : w;
+  }
+
+  /**
+   * Last-resort triangulator: an x-monotone trapezoid decomposition of the
+   * whole ring set under the fill rule, two triangles per span. Sort the
+   * vertex y values, walk the bands, sort each band's edge crossings and emit
+   * the spans where the accumulated winding (nonzero) or crossing parity
+   * (evenodd) says there is ink. No bridging, no ear finding: every band
+   * boundary is a vertex y, so no vertex lies strictly inside a band, each
+   * bounding edge spans the band exactly, and the trapezoid sides are the real
+   * flattened outline. Adjacent spans and bands share their edges, so the
+   * decomposition is exact — it cannot fail on any input, which is the point:
+   * a glyph that defeats the ear clipper still gets correct geometry instead
+   * of a hole-spanning ear.
+   */
+  function tessellateGlyphTraps(rings: readonly number[][], fillRule: GlyphFillRule): Float32Array {
+    const eax: number[] = [], eay: number[] = [], ebx: number[] = [], eby: number[] = [], edir: number[] = [];
+    const ys: number[] = [];
+    for (const ring of rings) {
+      const n = ring.length / 2;
+      for (let i = 0; i < n; i++) {
+        const ax = ring[i * 2], ay = ring[i * 2 + 1];
+        const bx = ring[((i + 1) % n) * 2], by = ring[((i + 1) % n) * 2 + 1];
+        ys.push(ay);
+        if (Math.abs(by - ay) < 1e-12) continue; // horizontal: never a crossing
+        eax.push(ax); eay.push(ay); ebx.push(bx); eby.push(by); edir.push(by > ay ? 1 : -1);
+      }
+    }
+    if (!eax.length) return new Float32Array(0);
+    // Band boundaries must include every place two edges cross: inside a band
+    // that contains an intersection the two edges of a span swap places, the
+    // trapezoid turns inside out and covers ink the winding rule leaves empty.
+    // Flattened rings really do cross — a chord across a concave stretch of a
+    // flattened outer can cut inside a flattened counter by a fraction of the
+    // tolerance — so this is not hypothetical.
+    for (let i = 0; i < eax.length; i++) {
+      const ax0 = Math.min(eax[i], ebx[i]), ax1 = Math.max(eax[i], ebx[i]);
+      const ay0 = Math.min(eay[i], eby[i]), ay1 = Math.max(eay[i], eby[i]);
+      const rx = ebx[i] - eax[i], ry = eby[i] - eay[i];
+      for (let j = i + 1; j < eax.length; j++) {
+        if (Math.min(eax[j], ebx[j]) > ax1 || Math.max(eax[j], ebx[j]) < ax0) continue;
+        if (Math.min(eay[j], eby[j]) > ay1 || Math.max(eay[j], eby[j]) < ay0) continue;
+        const sx = ebx[j] - eax[j], sy = eby[j] - eay[j];
+        const den = rx * sy - ry * sx;
+        if (Math.abs(den) < 1e-12) continue; // parallel or collinear
+        const t = ((eax[j] - eax[i]) * sy - (eay[j] - eay[i]) * sx) / den;
+        const u = ((eax[j] - eax[i]) * ry - (eay[j] - eay[i]) * rx) / den;
+        // Strictly inside both segments; shared endpoints are already vertices.
+        if (t <= 0 || t >= 1 || u <= 0 || u >= 1) continue;
+        ys.push(eay[i] + t * ry);
+      }
+    }
+    ys.sort((a, b) => a - b);
+    const bands: number[] = [];
+    for (const y of ys) if (!bands.length || y - bands[bands.length - 1] > 1e-6) bands.push(y);
+    const xAt = (e: number, y: number) => {
+      const dy = eby[e] - eay[e];
+      if (Math.abs(dy) < 1e-12) return eax[e];
+      return eax[e] + ((y - eay[e]) * (ebx[e] - eax[e])) / dy;
+    };
+    const crossings: { x: number; dir: number; e: number }[] = [];
+    const out: number[] = [];
+    for (let b = 0; b + 1 < bands.length; b++) {
+      const y0 = bands[b], y1 = bands[b + 1];
+      if (y1 - y0 < 1e-6) continue;
+      const ym = 0.5 * (y0 + y1);
+      crossings.length = 0;
+      for (let e = 0; e < eax.length; e++) {
+        const lo = eay[e] < eby[e] ? eay[e] : eby[e];
+        const hi = eay[e] < eby[e] ? eby[e] : eay[e];
+        if (ym <= lo || ym >= hi) continue;
+        crossings.push({ x: xAt(e, ym), dir: edir[e], e });
+      }
+      if (crossings.length < 2) continue;
+      crossings.sort((a, b2) => a.x - b2.x);
+      let w = 0, start = -1;
+      for (let i = 0; i < crossings.length; i++) {
+        if (w === 0) start = i;
+        if (fillRule === 'evenodd') w ^= 1; else w += crossings[i].dir;
+        if (w !== 0 || start < 0) continue;
+        const el = crossings[start].e, er = crossings[i].e;
+        const blx = xAt(el, y0), brx = xAt(er, y0), trx = xAt(er, y1), tlx = xAt(el, y1);
+        // Each half of the trapezoid degenerates to a point where its own
+        // boundary meets (the bowl of a B sits on a vertex); emit only the
+        // halves that have area so no zero-area triangle carries a centroid
+        // nobody can interpret.
+        if (Math.abs(brx - blx) > 1e-9) out.push(blx, y0, brx, y0, trx, y1);
+        if (Math.abs(trx - tlx) > 1e-9) out.push(blx, y0, trx, y1, tlx, y1);
+        start = -1;
+      }
+    }
+    return Float32Array.from(out);
+  }
+
+  /**
    * Triangulate flattened rings into a triangle soup (6 floats per triangle).
    *
    * Rings are nested by containment: a ring's region is filled when its winding
@@ -199,6 +323,12 @@
    * children as earcut holes, so counters in `O`, `B`, `P`, `e` become holes
    * rather than filled disks, and an island inside a counter is a component of
    * its own. Assumes properly nested rings, which is what font outlines are.
+   *
+   * earcut's hole bridging is heuristic, so its output is validated before it
+   * is trusted: every component's triangles must sum to the component's area
+   * (outer minus its holes) and every triangle centroid must sit where the
+   * fill rule says there is ink. A failure re-triangulates the whole glyph
+   * with tessellateGlyphTraps, which is winding-rule correct by construction.
    */
   function tessellateGlyphContours(contours: readonly number[][], fillRule: GlyphFillRule): Float32Array {
     const rings: number[][] = [];
@@ -232,7 +362,8 @@
     const filled = (i: number) => (fillRule === 'evenodd' ? depth[i] % 2 === 0 : winding[i] !== 0);
 
     const triangles: number[] = [];
-    for (let i = 0; i < count; i++) {
+    let valid = true;
+    for (let i = 0; i < count && valid; i++) {
       if (!filled(i)) continue;
       // A filled ring whose parent is filled already sits inside the parent's
       // component (it is not one of its holes), so triangulating it again would
@@ -252,12 +383,32 @@
       } catch {
         indices = [];
       }
+      // Area identity: a correct triangulation of (component outer minus its
+      // holes) sums to exactly that area, so a bridge that clips a counter or
+      // double-covers a region shows up here. A self-touching contour instead
+      // keeps the total area while relocating it, which is what the centroid
+      // check below is for.
+      let expected = magnitudes[i];
+      for (let j = 0; j < count; j++) if (parent[j] === i && !filled(j)) expected -= magnitudes[j];
+      let actual = 0;
       for (let t = 0; t + 2 < indices.length; t += 3) {
-        for (let c = 0; c < 3; c++) {
-          const offset = indices[t + c] * 2;
-          triangles.push(flat[offset], flat[offset + 1]);
-        }
+        const p = indices[t] * 2, q = indices[t + 1] * 2, r = indices[t + 2] * 2;
+        actual += Math.abs((flat[q] - flat[p]) * (flat[r + 1] - flat[p + 1]) - (flat[r] - flat[p]) * (flat[q + 1] - flat[p + 1])) * 0.5;
+        triangles.push(flat[p], flat[p + 1], flat[q], flat[q + 1], flat[r], flat[r + 1]);
       }
+      if (!indices.length) { valid = false; break; }
+      if (expected > 1e-9 && Math.abs(actual - expected) > 1e-4 * expected) { valid = false; break; }
+    }
+    if (valid) {
+      for (let t = 0; t + 5 < triangles.length; t += 6) {
+        const cx = (triangles[t] + triangles[t + 2] + triangles[t + 4]) / 3;
+        const cy = (triangles[t + 1] + triangles[t + 3] + triangles[t + 5]) / 3;
+        if (glyphWindingAt(rings, fillRule, cx, cy) === 0) { valid = false; break; }
+      }
+    }
+    if (!valid) {
+      glyphRasterStats.scanlineFallback++;
+      return tessellateGlyphTraps(rings, fillRule);
     }
     return Float32Array.from(triangles);
   }
