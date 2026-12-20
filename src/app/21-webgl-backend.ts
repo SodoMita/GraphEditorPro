@@ -435,8 +435,86 @@
       return name ? JSON.stringify(name) : 'sans-serif';
     }).join(', ');
   }
-  type RuntimeGlyphMesh = { commands: Array<{ type: string; x?: number; y?: number }>; straight: boolean };
+  type RuntimeGlyphMesh = { commands: Array<{ type: string; x?: number; y?: number }>; straight: boolean; triangles: Float32Array; facePath: Path2D | null; outlinePath: Path2D | null };
+  type GlyphContour = { points: number[]; area: number; parent: number; depth: number };
   const runtimeGlyphMeshes = new WeakMap<object, Map<number, RuntimeGlyphMesh>>();
+  function glyphPointInContour(x: number, y: number, points: number[]): boolean {
+    let inside = false;
+    for (let i = 0, j = points.length / 2 - 1; i < points.length / 2; j = i++) {
+      const xi = points[i * 2], yi = points[i * 2 + 1], xj = points[j * 2], yj = points[j * 2 + 1];
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-30) + xi) inside = !inside;
+    }
+    return inside;
+  }
+  function glyphContourArea(points: number[]): number {
+    let area = 0;
+    for (let i = 0, j = points.length - 2; i < points.length; j = i, i += 2) area += points[j] * points[i + 1] - points[i] * points[j + 1];
+    return area / 2;
+  }
+  function tessellateStraightGlyph(commands: RuntimeGlyphMesh['commands']): Float32Array {
+    const contours: GlyphContour[] = [];
+    let points: number[] = [];
+    const finishContour = () => {
+      if (points.length >= 6) {
+        const last = points.length - 2;
+        if (points[0] === points[last] && points[1] === points[last + 1]) points.splice(last, 2);
+        if (points.length >= 6) contours.push({ points, area: glyphContourArea(points), parent: -1, depth: 0 });
+      }
+      points = [];
+    };
+    for (const command of commands) {
+      if (command.type === 'M') {
+        finishContour();
+        points.push(Number(command.x) || 0, Number(command.y) || 0);
+      } else if (command.type === 'L') points.push(Number(command.x) || 0, Number(command.y) || 0);
+      else if (command.type === 'Z') finishContour();
+    }
+    finishContour();
+    if (!contours.length) return new Float32Array(0);
+
+    // Font contours are nested: even-depth rings are filled components, odd
+    // depth rings are counters (holes). Earcut receives each component and its
+    // direct holes together; nested islands are triangulated as separate rings.
+    for (let i = 0; i < contours.length; i++) {
+      const ring = contours[i];
+      let parentArea = Infinity;
+      for (let j = 0; j < contours.length; j++) {
+        if (i === j) continue;
+        const candidate = contours[j], area = Math.abs(candidate.area);
+        if (area > Math.abs(ring.area) && area < parentArea && glyphPointInContour(ring.points[0], ring.points[1], candidate.points)) {
+          parentArea = area;
+          ring.parent = j;
+        }
+      }
+    }
+    const getDepth = (index: number): number => {
+      const ring = contours[index];
+      return ring.parent < 0 ? 0 : 1 + getDepth(ring.parent);
+    };
+    for (let i = 0; i < contours.length; i++) contours[i].depth = getDepth(i);
+
+    const triangles: number[] = [];
+    for (let outerIndex = 0; outerIndex < contours.length; outerIndex++) {
+      const outer = contours[outerIndex];
+      if (outer.depth % 2 !== 0) continue;
+      const holes: number[] = [];
+      let flat: number[] = outer.points.slice();
+      for (let i = 0; i < contours.length; i++) {
+        const hole = contours[i];
+        if (hole.parent !== outerIndex || hole.depth !== outer.depth + 1) continue;
+        holes.push(flat.length / 2);
+        flat = flat.concat(hole.points);
+      }
+      const indices = GepOpenTypeModule.earcut(flat, holes, 2);
+      for (let i = 0; i + 2 < indices.length; i += 3) {
+        for (let j = 0; j < 3; j++) {
+          const offset = indices[i + j] * 2;
+          triangles.push(flat[offset], flat[offset + 1]);
+        }
+      }
+    }
+    return new Float32Array(triangles);
+  }
   function runtimeGlyphMesh(font: any, glyph: any): RuntimeGlyphMesh {
     let meshes = runtimeGlyphMeshes.get(font);
     if (!meshes) { meshes = new Map(); runtimeGlyphMeshes.set(font, meshes); }
@@ -445,10 +523,27 @@
     if (cached) return cached;
     const commands = glyph?.path?.commands || [];
     let straight = true;
-    for (const command of commands) {
-      if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') straight = false;
+    for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') straight = false;
+    const triangles = straight ? tessellateStraightGlyph(commands) : new Float32Array(0);
+    let facePath: Path2D | null = null, outlinePath: Path2D | null = null;
+    if (straight && typeof Path2D !== 'undefined') {
+      try {
+        facePath = new Path2D();
+        outlinePath = new Path2D();
+        for (const command of commands) {
+          if (command.type === 'M') outlinePath.moveTo(Number(command.x) || 0, Number(command.y) || 0);
+          else if (command.type === 'L') outlinePath.lineTo(Number(command.x) || 0, Number(command.y) || 0);
+          else if (command.type === 'Z') outlinePath.closePath();
+        }
+        for (let i = 0; i + 5 < triangles.length; i += 6) {
+          facePath.moveTo(triangles[i], triangles[i + 1]);
+          facePath.lineTo(triangles[i + 2], triangles[i + 3]);
+          facePath.lineTo(triangles[i + 4], triangles[i + 5]);
+          facePath.closePath();
+        }
+      } catch { facePath = null; outlinePath = null; }
     }
-    const mesh = { commands, straight };
+    const mesh: RuntimeGlyphMesh = { commands, straight, triangles, facePath, outlinePath };
     meshes.set(index, mesh);
     return mesh;
   }
@@ -718,27 +813,50 @@
     });
   }
   function renderCachedFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
-    let hasPath = false;
     const scale = fontPx / font.unitsPerEm;
-    ctx.beginPath();
+    const placed: Array<{ mesh: RuntimeGlyphMesh; x: number; y: number }> = [];
     const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number) => {
-      const mesh = runtimeGlyphMesh(font, glyph);
-      for (const command of mesh.commands) {
-        if (command.type === 'M') ctx.moveTo(glyphX + Number(command.x || 0) * scale, glyphY - Number(command.y || 0) * scale);
-        else if (command.type === 'L') { ctx.lineTo(glyphX + Number(command.x || 0) * scale, glyphY - Number(command.y || 0) * scale); hasPath = true; }
-        else if (command.type === 'Z') ctx.closePath();
-        else throw new Error('Curved outline is not eligible for the polygon text path');
-      }
+      placed.push({ mesh: runtimeGlyphMesh(font, glyph), x: glyphX, y: glyphY });
     });
-    if (hasPath) {
-      if (outlineWidth > 0) {
-        ctx.lineJoin = 'round';
-        ctx.miterLimit = 2;
-        ctx.strokeStyle = outlineColor || '#020617';
-        ctx.lineWidth = outlineWidth;
-        ctx.stroke();
+    if (outlineWidth > 0) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.strokeStyle = outlineColor || '#020617';
+      ctx.lineWidth = outlineWidth / scale;
+      for (const entry of placed) {
+        if (entry.mesh.outlinePath) {
+          ctx.save(); ctx.translate(entry.x, entry.y); ctx.scale(scale, -scale);
+          ctx.stroke(entry.mesh.outlinePath); ctx.restore();
+        } else {
+          ctx.beginPath();
+          for (const command of entry.mesh.commands) {
+            if (command.type === 'M') ctx.moveTo(entry.x + Number(command.x || 0) * scale, entry.y - Number(command.y || 0) * scale);
+            else if (command.type === 'L') ctx.lineTo(entry.x + Number(command.x || 0) * scale, entry.y - Number(command.y || 0) * scale);
+            else if (command.type === 'Z') ctx.closePath();
+          }
+          ctx.lineWidth = outlineWidth;
+          ctx.stroke();
+          ctx.lineWidth = outlineWidth / scale;
+        }
       }
-      ctx.fill();
+      ctx.restore();
+    }
+    for (const entry of placed) {
+      if (entry.mesh.facePath) {
+        ctx.save(); ctx.translate(entry.x, entry.y); ctx.scale(scale, -scale);
+        ctx.fill(entry.mesh.facePath); ctx.restore();
+      } else {
+        const triangles = entry.mesh.triangles;
+        ctx.beginPath();
+        for (let i = 0; i + 5 < triangles.length; i += 6) {
+          ctx.moveTo(entry.x + triangles[i] * scale, entry.y - triangles[i + 1] * scale);
+          ctx.lineTo(entry.x + triangles[i + 2] * scale, entry.y - triangles[i + 3] * scale);
+          ctx.lineTo(entry.x + triangles[i + 4] * scale, entry.y - triangles[i + 5] * scale);
+          ctx.closePath();
+        }
+        if (triangles.length) ctx.fill();
+      }
     }
     return endX - x;
   }
