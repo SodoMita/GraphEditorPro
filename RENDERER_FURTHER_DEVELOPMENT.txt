@@ -4,7 +4,8 @@ Graph Editor Pro — Renderer Further-Development Notes
 Current branch and checkpoint
 -----------------------------
 Branch: arena/6e748108-grapheditorpro
-Latest pushed commit: 9c622d5 — Cache glyph triangle geometry across labels
+Latest pushed code commit: 9c622d5 — Cache glyph triangle geometry across labels
+Latest pushed documentation commit: 69105c6 — Document renderer follow-up plan
 The requested renderer redesign is NOT complete. This checkpoint only reduces repeated glyph-outline work; it retains the existing renderer architecture and should not be described as the single-pass implementation.
 
 What the user wants next
@@ -29,6 +30,34 @@ Current implementation and limitation
 - This geometry cache is a localized performance optimization, not a replacement for whole-label textures, not direct per-symbol WebGL triangle rendering, and not a single-pass renderer.
 - The generated single-file deliverable `index.html` was rebuilt to include the TypeScript changes.
 
+Detailed design nuances and guardrails
+---------------------------------------
+
+Meaning of “simpler single pass”
+- Prefer a direct scene render to the visible WebGL target over rendering the graph into a cached scene FBO and then compositing/blitting that FBO. The intended simplification is architectural: remove the expensive/fragile extra scene composition and its invalidation machinery rather than layering further fast paths onto it.
+- Keep the necessary ordering explicit: background/grid, edge bodies and selection treatment, nodes/shapes, labels, and interactive overlays must remain visually correct. A deliberately separate transparent-text pass is allowed and required where transparency is needed; do not turn that exception into a general multi-stage scene renderer.
+- “Single pass” does not mean merging primitives in a way that breaks painter order, selection, or alpha blending, nor does it require one GL draw call when different texture pages or the required transparent pass make that impossible. Prefer a small, predictable number of draws and shared shader/buffer conventions over the current collection of retained/FBO-specific paths.
+- Preserve the SVG backend and fallback behavior. Keep the WebGL rewrite opt-in until visual and interaction parity tests pass.
+
+Glyph and symbol representation
+- Use real tessellation for outline-font glyphs when that is the selected path. Geometry or a cached outline may be reused, but a Canvas path/fillText call is not a substitute for tessellated glyph rendering.
+- Honor the request for one sufficiently large triangle covering each symbol as the intended primitive/batching direction. Do not silently replace a glyph with a solid triangle: arbitrary glyphs have counters and non-triangular silhouettes. The implementation must preserve the symbol's shape using its texture/coverage mask (and suitable UV mapping) or another demonstrably equivalent representation; verify with letters such as O, B, and e, plus punctuation and color glyphs.
+- Preserve advances, kerning, baseline, anchor/alignment, label placement, outline, and fill order. Glyph-by-glyph rendering must not space characters by a crude fixed width. Exercise Unicode, missing-glyph fallback, color-font layers, and any shaping limitations explicitly.
+- Per-symbol caching should be justified by measured work saved. Whole-label textures remain a valid fast path for cases where they are cheaper; the core requirement is to avoid repeatedly rebuilding/rasterizing every long, distinct string during zoom, not to ban whole-string textures categorically.
+
+Resolution, filtering, color, and alpha
+- Never lower canvas/device-pixel resolution as a shortcut. Keep the existing high-DPR guarantees (including DPR 4 where supported) and test the actual backing dimensions, not only CSS size.
+- For bitmap/strike fonts, inspect font metadata and select an actual supported strike at least as detailed as the requested output. Do not synthesize unsupported strike sizes or quietly choose a lower-resolution strike. For outline fonts, retain pixel-scale-aware tessellation/raster quality.
+- Labels on opaque backgrounds may be composed as opaque pixels/geometry. Labels requiring transparent backgrounds belong in the dedicated transparent pass with correct premultiplied-alpha blending; do not pay transparent compositing costs for opaque-backed text.
+- “Untextured” shape appearance does not forbid a texture: the renderer may use a texture as the source of a solid color or coverage. Keep color, alpha, and texture interpretation consistent in the common shader path.
+
+Performance and correctness evidence
+- Benchmark zooming across many long, distinct labels, not just repeated short strings or warm-cache pans. Include both repeated glyph vocabularies and mostly unique glyphs, and report raster/tessellation work, texture uploads, draw calls, and frame duration where practical.
+- Separate cold-cache, warm-cache, zoom-in, zoom-out, pan, DPR-change, and label-edit cases. A cache hit on idle frames alone does not prove the zoom-freeze problem is solved.
+- Pair performance checks with screenshot/pixel tests for glyph counters, text color, opaque plates, transparent text over graph content, node/edge overlap order, shape textures, and selection overlays. Assert no GL errors and no blanking at texture-size limits.
+- Keep a small work-count regression test deterministic in CI; use timing benchmarks as supplementary evidence rather than a flaky pass/fail threshold.
+- Remove obsolete FBO/cache/incremental branches only after the new direct path is covered, then delete dead code and its stale tests. Do not leave two competing renderer architectures indefinitely.
+
 Recommended next work
 --------------------
 1. Start from the current pushed branch and inspect the latest `src/app/21-webgl-backend.ts`, `src/app/22-glyph-tessellation.ts`, and relevant tests before making architectural changes.
@@ -48,4 +77,4 @@ Verification at this checkpoint
 
 Repository history warning
 --------------------------
-An earlier `git reset --hard origin/main` discarded pre-existing local modifications across app and test files. They were not restored and are not included in commit 9c622d5. Do not claim those edits remain, and do not perform destructive resets or cleanup without explicit authorization.
+An earlier `git reset --hard origin/main` discarded pre-existing local modifications across app and test files. They were not restored and are not included in code commit 9c622d5 or the subsequent documentation commit 69105c6. Do not claim those edits remain, and do not perform destructive resets or cleanup without explicit authorization.
