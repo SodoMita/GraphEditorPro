@@ -1168,23 +1168,13 @@ test('webgl: ResizeObserver-cached viewport updates on pane toggle and flip keep
   assert.equal(flipDisabled, false, 'edge hit-test succeeded after viewport resize');
   await page.evaluate(() => document.getElementById('btnFlipEdges')?.click());
   await settle(page, 4);
-  await page.waitForTimeout(450);
-  const afterFlip = await page.evaluate(() => {
-    const raw = localStorage.getItem('graph-editor-pro-v2');
-    const e = raw ? JSON.parse(raw).edges?.[0] : null;
-    return e ? `${e.from}->${e.to}` : '';
-  });
-  assert.equal(afterFlip, 'n2->n1', 'flipped edge persisted as n2->n1');
+  const afterFlipGraph = await savedGraph(page, g => g.edges?.[0]?.from === 'n2' && g.edges?.[0]?.to === 'n1');
+  assert.equal(`${afterFlipGraph.edges[0].from}->${afterFlipGraph.edges[0].to}`, 'n2->n1', 'flipped edge persisted as n2->n1');
   // Undo in WebGL restores n1->n2 cleanly with zero GL errors.
   await page.click('#btnUndo');
   await settle(page, 4);
-  await page.waitForTimeout(450);
-  const afterUndo = await page.evaluate(() => {
-    const raw = localStorage.getItem('graph-editor-pro-v2');
-    const e = raw ? JSON.parse(raw).edges?.[0] : null;
-    return e ? `${e.from}->${e.to}` : '';
-  });
-  assert.equal(afterUndo, 'n1->n2', 'undo restored flipped edge to n1->n2');
+  const afterUndoGraph = await savedGraph(page, g => g.edges?.[0]?.from === 'n1' && g.edges?.[0]?.to === 'n2');
+  assert.equal(`${afterUndoGraph.edges[0].from}->${afterUndoGraph.edges[0].to}`, 'n1->n2', 'undo restored flipped edge to n1->n2');
   const glErr = await page.evaluate(() => {
     const c = document.getElementById('graphGlCanvas');
     const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
