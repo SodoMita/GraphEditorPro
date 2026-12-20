@@ -817,3 +817,35 @@ test('a real COLRv0 face rasterises its palette layers through the tessellator',
 });
 
 
+
+test('oversized labels fail fast instead of allocating unbounded raster buffers', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+
+  // Direct call: a 100000x100000 box would be ~40 GB of Float32+RGBA if the
+  // buffers were allocated — the guard must refuse before touching memory,
+  // which the assertion itself proves (an allocation attempt would not
+  // return).
+  const huge = hook.rasterizeTessellatedGlyphText({
+    font: parsedTessFont(),
+    text: 'A',
+    fontPx: 40,
+    width: 100000,
+    height: 100000,
+    originX: 0,
+    originY: 0,
+    fill: [255, 255, 255, 255],
+    outline: null,
+    outlineWidth: 0,
+  });
+  assert.equal(huge, null, 'oversized raster box is refused');
+
+  // Through the cache: a deep-zoom-sized font must be rejected before the
+  // rasteriser and the standalone backing canvas are ever sized.
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('huge'), 'A', 1e7, FONT_FAMILY, '#ffffff', 'none', '#000000', 0, 400);
+  assert.equal(entry, null, 'oversized label produces no texture entry');
+  assert.equal(hook.glyphRasterStats.fallbackReason, 'label-too-large');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 }, 'nothing was painted');
+  assert.deepEqual(recorder.calls.putImageData, [], 'no staging for the refused label');
+  assert.deepEqual(errors, []);
+});

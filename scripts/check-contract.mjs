@@ -108,6 +108,7 @@ inv('the IIFE bundle exports both opentype.js parse and earcut', /export \{ pars
 inv('colour layer glyphs rasterise through the tessellator (COLR/CPAL, not Canvas)', /function parseColorFont/.test(webgl) && /__gepColor/.test(webgl) && /function glyphColorLayers/.test(tess) && /glyphColorLayers\(font, glyph\.index\)/.test(tess));
 inv('faces whose glyphs carry no outlines are gated to the Canvas fallback (bitmap emoji)', /!outline\.commands \|\| !outline\.commands\.length/.test(webgl) && /\/\\s\/u\.test\(ch\)/.test(webgl));
 inv('COLRv1 paint graphs evaluate into the same layer pipeline as v0 (transforms + gradients)', /evalColorV1/.test(webgl) && /glyphGradientAt/.test(tess) && /invertGlyphMatrix/.test(tess));
+inv('oversized labels are refused before any raster or canvas allocation', webgl.includes("'label-too-large'") && tess.includes('!(w * h <= 4194304)'));
 
 if (failures.length) {
   console.error(`\nContract check failed: ${failures.length} invariant(s) broken:\n- ${failures.join('\n- ')}`);

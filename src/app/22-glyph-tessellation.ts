@@ -897,6 +897,12 @@
     const h = Math.floor(options.height);
     if (!font || !(fontPx > 0) || !(w > 0) || !(h > 0)) return null;
     if (!Number.isFinite(options.originX) || !Number.isFinite(options.originY)) return null;
+    // Allocation bound: every buffer below is sized w*h (the coverage
+    // Float32Array and the RGBA Uint8ClampedArray). The texture ceiling is
+    // 2048², so refuse anything larger — including NaN, via the negated
+    // comparison — before the first allocation: an oversized caller fails
+    // fast instead of asking for gigabytes.
+    if (!(w * h <= 4194304)) return null;
     const tolerance = glyphFlattenTolerance(fontPx);
     const wantOutline = Boolean(options.outline && options.outlineWidth > 0);
     // Per-glyph chunks are merged with one typed-array copy at the end; pushing

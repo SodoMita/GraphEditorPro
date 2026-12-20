@@ -1165,6 +1165,17 @@
       const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
+      // Bounded label path: the box must fit a texture (maxTexSize is clamped
+      // to 2048) before anything is allocated for it. Without this preflight a
+      // long label at deep zoom or high DPR would size the rasteriser's
+      // Float32/RGBA intermediates and the standalone backing canvas from the
+      // raw box — multi-gigabyte proportions — long before the atlas fit
+      // decision below. Oversized labels fail explicitly instead. The negated
+      // comparisons also reject NaN dimensions.
+      if (!(w <= this.maxTexSize) || !(h <= this.maxTexSize) || !(w * h <= this.maxTexSize * this.maxTexSize)) {
+        glyphFallback('label-too-large');
+        return null;
+      }
       const nearest = Boolean(record?.nearest);
       const wantOutline = outlineMode === 'outline' && outlineWidthPx > 0;
 
