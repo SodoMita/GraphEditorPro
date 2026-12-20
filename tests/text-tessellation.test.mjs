@@ -7,6 +7,7 @@
 // independent reference implementations (dense curve sampling, supersampled
 // scanline fill, distance-field stroke) and pins the explicit fallback.
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { JSDOM, VirtualConsole } from 'jsdom';
@@ -37,7 +38,7 @@ globalThis.__tess = {
   rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
   GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
-  ensureRuntimeFont, parseRuntimeFont,
+  ensureRuntimeFont, parseRuntimeFont, parseColorFont,
 };`;
 
 function instrumentedHtml() {
@@ -709,5 +710,56 @@ test('glyphs with no obtainable outline (bitmap-emoji faces) fall back instead o
   assert.deepEqual(recorder.calls.putImageData, [], 'no blank tessellated pixels are staged');
   assert.equal(hook.glyphRasterStats.canvasFallback, 1);
   assert.equal(hook.glyphRasterStats.fallbackReason, 'glyph-coverage');
+  assert.deepEqual(errors, []);
+});
+
+// End-to-end proof against a real-world COLRv0 face (OpenMoji's colour font,
+// 4565 base glyphs / 63447 layer records). The font lives outside the repo —
+// a 2.7 MB fixture does not belong in git — so the test skips when it is not
+// present; the synthetic buildColorFont suite above covers the same pipeline
+// in CI.
+const OPENMOJI_TTF = process.env.OPENMOJI_TTF || '/tmp/openmoji-colr0.ttf';
+test('a real COLRv0 face rasterises its palette layers through the tessellator', { skip: !existsSync(OPENMOJI_TTF) }, async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const bytes = readFileSync(OPENMOJI_TTF);
+  hook.sessionFonts.push({ family: 'OpenMojiColor', weight: 400, font: null, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), nearest: false, fontFace: null });
+
+  const emoji = String.fromCodePoint(0x1f600);
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('openmoji'), emoji, 48, 'OpenMojiColor', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(entry, 'real colour face produces an atlas entry');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 }, 'layers come from triangles, never Canvas text');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 0, 'no fallback: the face parses and its glyphs are covered');
+  const shot = recorder.calls.putImageData.at(-1);
+  assert.ok(shot && shot.width > 0, 'a rasterised label');
+
+  // The face carried its layers into the runtime map...
+  const parsed = hook.runtimeParsedFonts.get('openmojicolor:400');
+  assert.ok(parsed, 'face parsed once');
+  // The map is built inside the jsdom realm, so compare structurally, not
+  // with instanceof (a foreign realm's Map fails that check).
+  const colorMap = parsed.__gepColor;
+  assert.ok(colorMap && typeof colorMap.get === 'function' && colorMap.size > 0, 'COLR layers attached');
+  const gid = parsed.charToGlyphIndex(emoji);
+  const layers = colorMap.get(gid);
+  assert.ok(layers && layers.length > 1, `emoji has ${layers?.length ?? 0} colour layers`);
+
+  // ...and the pixels are genuinely multi-coloured, with at least one palette
+  // colour actually present in the raster (not a monochrome tint of the fill).
+  let ink = 0, colourful = 0;
+  const wanted = layers.filter(l => !l.fg).slice(0, 6).map(l => [l.r, l.g, l.b]);
+  const hits = wanted.map(() => 0);
+  for (let i = 0; i < shot.data.length; i += 4) {
+    const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+    if (shot.data[i + 3] < 8) continue;
+    ink++;
+    if (Math.max(r, g, b) - Math.min(r, g, b) > 60) colourful++;
+    wanted.forEach(([wr, wg, wb], k) => {
+      if (Math.abs(r - wr) < 40 && Math.abs(g - wg) < 40 && Math.abs(b - wb) < 40) hits[k]++;
+    });
+  }
+  assert.ok(ink > 200, `label has ink (${ink}px)`);
+  assert.ok(colourful > ink * 0.3, `most ink is coloured (${colourful}/${ink})`);
+  assert.ok(Math.max(...hits) > 5, `a palette colour appears verbatim (hits ${hits.join(',')})`);
   assert.deepEqual(errors, []);
 });
