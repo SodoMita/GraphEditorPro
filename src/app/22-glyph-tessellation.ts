@@ -27,6 +27,8 @@
   const glyphRasterStats = {
     tessellated: 0,
     canvasFallback: 0,
+    geometryCacheHits: 0,
+    geometryCacheBuilds: 0,
     // Glyphs whose earcut output failed validation and were re-triangulated by
     // the winding-rule trapezoid fill instead (self-touching contours, bridge
     // artefacts). The pixels are correct either way; this only says which
@@ -875,6 +877,51 @@
     return out;
   }
 
+  // Tessellation is glyph-local: labels that share letters at the same raster
+  // size can reuse symbol geometry even when their complete strings differ.
+  // Keep the cache per parsed face and bounded so zooming through many sizes
+  // cannot turn it into an unbounded second font atlas.
+  type GlyphGeometry = { fill: Float32Array; stroke: Float32Array };
+  type GlyphGeometryCache = Map<string, GlyphGeometry> & { totalFloats: number };
+  const glyphGeometryByFont = new WeakMap<object, GlyphGeometryCache>();
+  const GLYPH_GEOMETRY_CACHE_LIMIT = 4096;
+  const GLYPH_GEOMETRY_FLOAT_LIMIT = 524288; // 2 MiB per face
+
+  function glyphGeometryFor(font: any, glyph: any, fontPx: number, outlineWidth: number, fillRule: GlyphFillRule): GlyphGeometry {
+    let cache = glyphGeometryByFont.get(font as object);
+    if (!cache) {
+      cache = Object.assign(new Map<string, GlyphGeometry>(), { totalFloats: 0 }) as GlyphGeometryCache;
+      glyphGeometryByFont.set(font as object, cache);
+    }
+    const key = `${glyph.index}|${fontPx}|${outlineWidth}|${fillRule}`;
+    const cached = cache.get(key);
+    if (cached) {
+      cache.delete(key); cache.set(key, cached);
+      glyphRasterStats.geometryCacheHits++;
+      return cached;
+    }
+    const path = glyph.getPath(0, 0, fontPx, undefined, font);
+    const contours = flattenGlyphContours(path && path.commands, glyphFlattenTolerance(fontPx));
+    const fill = contours.length ? tessellateGlyphContours(contours, fillRule) : new Float32Array(0);
+    const stroke = outlineWidth > 0 && contours.length
+      ? tessellateGlyphStroke(contours, outlineWidth, glyphFlattenTolerance(fontPx))
+      : new Float32Array(0);
+    const value = { fill, stroke };
+    glyphRasterStats.geometryCacheBuilds++;
+    const cost = fill.length + stroke.length;
+    if (cost > 0 && cost <= GLYPH_GEOMETRY_FLOAT_LIMIT) {
+      while (cache.size >= GLYPH_GEOMETRY_CACHE_LIMIT || cache.totalFloats + cost > GLYPH_GEOMETRY_FLOAT_LIMIT) {
+        const first = cache.entries().next();
+        if (first.done) break;
+        cache.totalFloats -= first.value[1].fill.length + first.value[1].stroke.length;
+        cache.delete(first.value[0]);
+      }
+      cache.set(key, value);
+      cache.totalFloats += cost;
+    }
+    return value;
+  }
+
   /**
    * Rasterise a whole placed string: advances and kerning come from the font's
    * own forEachGlyph walk (the same call the previous vector path used), each
@@ -917,15 +964,35 @@
     // colour descriptor and placement for the source-over pass at the end.
     const colorLayersOut: Array<{ tris: Float32Array; layer: GlyphColorLayer; gx: number; gy: number }> = [];
     let fillLen = 0, strokeLen = 0;
+    const appendAt = (parts: Float32Array[], triangles: Float32Array, gx: number, gy: number): number => {
+      if (!triangles.length) return 0;
+      const placed = new Float32Array(triangles.length);
+      for (let i = 0; i < triangles.length; i += 2) {
+        placed[i] = triangles[i] + gx;
+        placed[i + 1] = triangles[i + 1] + gy;
+      }
+      parts.push(placed);
+      return placed.length;
+    };
     try {
       font.forEachGlyph(String(options.text || ''), options.originX, options.originY, fontPx, { kerning: true }, (glyph: any, gx: number, gy: number) => {
-        const path = glyph.getPath(gx, gy, fontPx, undefined, font);
-        const contours = flattenGlyphContours(path && path.commands, tolerance);
-        if (wantOutline && contours.length) {
-          const stroke = tessellateGlyphStroke(contours, options.outlineWidth, tolerance);
-          if (stroke.length) { strokeParts.push(stroke); strokeLen += stroke.length; }
-        }
         const colorLayers = glyphColorLayers(font, glyph.index);
+        if (!colorLayers) {
+          const fillRule = options.fillRule || glyphFillRuleFor(font, glyph);
+          const geometry = glyphGeometryFor(font, glyph, fontPx, wantOutline ? options.outlineWidth : 0, fillRule);
+          fillLen += appendAt(fillParts, geometry.fill, gx, gy);
+          if (wantOutline) strokeLen += appendAt(strokeParts, geometry.stroke, gx, gy);
+        } else {
+          // COLR layer transforms can vary by paint node, so keep their
+          // placement-specific geometry on the existing path. Monochrome
+          // symbols use the bounded face-local cache above.
+          const path = glyph.getPath(gx, gy, fontPx, undefined, font);
+          const contours = flattenGlyphContours(path && path.commands, tolerance);
+          if (wantOutline && contours.length) {
+            const stroke = tessellateGlyphStroke(contours, options.outlineWidth, tolerance);
+            if (stroke.length) { strokeParts.push(stroke); strokeLen += stroke.length; }
+          }
+        }
         if (colorLayers) {
           // COLR glyph: paint the layer outlines in palette order instead of
           // the base silhouette (the spec's monochrome fallback). Geometry is
@@ -959,9 +1026,6 @@
             if (!ltris.length) continue;
             colorLayersOut.push({ tris: ltris, layer, gx, gy });
           }
-        } else if (contours.length) {
-          const triangles = tessellateGlyphContours(contours, options.fillRule || glyphFillRuleFor(font, glyph));
-          if (triangles.length) { fillParts.push(triangles); fillLen += triangles.length; }
         }
       });
     } catch {

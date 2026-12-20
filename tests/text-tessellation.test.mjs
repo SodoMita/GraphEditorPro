@@ -449,6 +449,19 @@ test('GlTextCache rasterises supported text through tessellation, never Canvas t
   assert.deepEqual(errors, []);
 });
 
+test('distinct strings reuse bounded glyph-local triangle geometry', async () => {
+  const { hook, cache, errors } = await boot();
+  const before = { ...hook.glyphRasterStats };
+  cache.make(key('geometry-a'), 'OBe', 44, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  cache.make(key('geometry-b'), 'eBO', 44, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(hook.glyphRasterStats.geometryCacheBuilds > before.geometryCacheBuilds,
+    `first uses build symbol triangles (${JSON.stringify(before)} -> ${JSON.stringify(hook.glyphRasterStats)})`);
+  assert.ok(hook.glyphRasterStats.geometryCacheHits > before.geometryCacheHits,
+    `shared symbols hit across distinct label strings (${JSON.stringify(before)} -> ${JSON.stringify(hook.glyphRasterStats)})`);
+  cache.dispose();
+  assert.deepEqual(errors, []);
+});
+
 test('advances, kerning and placement come from the face itself', async () => {
   const { hook, cache, recorder, errors } = await boot();
   const font = parsedTessFont();

@@ -323,6 +323,28 @@ test('tessellated labels stage reference-matching pixels with no Canvas text/pat
   assert.deepEqual(consoleErrors, []);
 });
 
+test('different long labels reuse cached per-glyph triangle geometry', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 10);
+  const result = await page.evaluate(({ family }) => {
+    const gl = document.getElementById('graphGlCanvas').getContext('webgl');
+    const cache = new window.__tess.GlTextCache(gl);
+    const before = { ...window.__tess.glyphRasterStats };
+    // Deliberately use different strings at the same raster size. The common
+    // symbols should hit the geometry cache even though each whole label is a
+    // distinct texture entry.
+    cache.make('geometry-label-a', 'OBe', 44, family, '#fff', 'none', '#000', 0);
+    cache.make('geometry-label-b', 'eBO', 44, family, '#fff', 'none', '#000', 0);
+    const after = { ...window.__tess.glyphRasterStats };
+    cache.dispose();
+    return { before, after };
+  }, { family: FONT_FAMILY });
+  assert.ok(result.after.geometryCacheBuilds > result.before.geometryCacheBuilds, 'first labels build symbol triangles');
+  assert.ok(result.after.geometryCacheHits > result.before.geometryCacheHits, 'the second distinct string reuses shared symbol triangles');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('the live WebGL renderer draws fixture-font labels through tessellation', async t => {
   const { page, consoleErrors } = await open(t);
   const pre = await snapshot(page);
