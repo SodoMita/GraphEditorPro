@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import opentype from 'opentype.js';
 
 const GRAPH = {
   version: 2,
@@ -1569,5 +1570,83 @@ test('webgl: changing a node type re-anchors incident edges and repaints unlabel
 
   const flags = await glFlags(page);
   assert.equal(flags.glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: straight glyphs rasterize from cached triangulated meshes while curves keep browser fallback', async t => {
+  const triangle = new opentype.Path();
+  triangle.moveTo(0, 0); triangle.lineTo(600, 0); triangle.lineTo(300, 700); triangle.close();
+  const aOutline = new opentype.Path();
+  aOutline.moveTo(0, 0); aOutline.lineTo(600, 0); aOutline.lineTo(300, 700); aOutline.close();
+  // A counter (hole) inside the A verifies that triangulation honors nested
+  // contours instead of filling every outline independently.
+  aOutline.moveTo(250, 220); aOutline.lineTo(350, 220); aOutline.lineTo(300, 380); aOutline.close();
+  const curved = new opentype.Path();
+  curved.moveTo(0, 0); curved.curveTo(0, 700, 600, 700, 600, 0);
+  curved.curveTo(600, -700, 0, -700, 0, 0); curved.close();
+  const font = new opentype.Font({
+    familyName: 'QA Mesh Font', styleName: 'Regular', unitsPerEm: 1000, ascender: 800, descender: -200,
+    glyphs: [
+      new opentype.Glyph({ name: '.notdef', unicode: 0, advanceWidth: 600, path: triangle }),
+      new opentype.Glyph({ name: 'space', unicode: 32, advanceWidth: 300, path: new opentype.Path() }),
+      new opentype.Glyph({ name: 'A', unicode: 65, advanceWidth: 600, path: aOutline }),
+      new opentype.Glyph({ name: 'O', unicode: 79, advanceWidth: 600, path: curved }),
+    ],
+  });
+  const fontBuffer = Buffer.from(font.toArrayBuffer());
+  const graph = structuredClone(GRAPH);
+  graph.edges = [];
+  graph.settings = { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } };
+  graph.nodes[0] = { ...graph.nodes[0], label: 'A', labelFont: 'QA Mesh Font', labelSize: 48, labelPosition: 'right', labelColor: '#ffffff', color: '#020617', strokeColor: '#020617', strokeSize: 0 };
+  graph.nodes[1] = { ...graph.nodes[1], label: 'O', labelFont: 'QA Mesh Font', labelSize: 48, labelPosition: 'right', labelColor: '#ffffff', color: '#020617', strokeColor: '#020617', strokeSize: 0 };
+  graph.nodes[2] = { ...graph.nodes[2], label: '', color: '#020617', strokeSize: 0 };
+  const trackRasterMethods = () => {
+    window.__glyphRasterOps = { fillText: [], fill: 0, pathFill: 0 };
+    const proto = CanvasRenderingContext2D.prototype;
+    const fillText = proto.fillText;
+    proto.fillText = function (text, ...args) {
+      if (text === 'A' || text === 'O') window.__glyphRasterOps.fillText.push(text);
+      return fillText.call(this, text, ...args);
+    };
+    const fill = proto.fill;
+    proto.fill = function (...args) {
+      window.__glyphRasterOps.fill++;
+      if (typeof Path2D !== 'undefined' && args[0] instanceof Path2D) window.__glyphRasterOps.pathFill++;
+      return fill.apply(this, args);
+    };
+  };
+  const { page, consoleErrors } = await open(t, { graph, patch: trackRasterMethods });
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#tab-style').click();
+  await page.evaluate(() => { const details = document.querySelector('#panel-style details'); if (details) details.open = true; });
+  await page.locator('#sessionFontFamily').fill('QA Mesh Font');
+  await page.locator('#sessionFontFile').setInputFiles({ name: 'qa-mesh-font.ttf', mimeType: 'font/ttf', buffer: fontBuffer });
+  await page.waitForFunction(() => document.querySelector('#sessionFontStatus')?.textContent.includes('QA Mesh Font'));
+  await page.waitForFunction(() => Array.from(document.fonts).some(face => face.family.replace(/["']|["']/g, '') === 'QA Mesh Font' && face.status === 'loaded'));
+  await settle(page, 8);
+  await page.evaluate(() => document.getElementById('toolsPanel')?.classList.remove('open'));
+
+  // Reraster at a new resolution after warm-up: the A should use the cached
+  // triangles, while the curved O must remain on native fillText fallback.
+  await page.evaluate(() => { window.__glyphRasterOps = { fillText: [], fill: 0, pathFill: 0 }; });
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 8);
+  const ops = await page.evaluate(() => window.__glyphRasterOps);
+  assert.ok(ops.fillText.includes('O'), 'curved glyph O uses browser fillText fallback');
+  assert.ok(ops.pathFill > 0, 'straight glyph A uses its cached tessellated Path2D');
+  const rendered = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  let brightTextPixels = 0;
+  for (let i = 0; i < rendered.data.length; i += rendered.channels) {
+    if (rendered.data[i] > 225 && rendered.data[i + 1] > 225 && rendered.data[i + 2] > 225) brightTextPixels++;
+  }
+  assert.ok(brightTextPixels > 20, `both glyph paths produce visible pixels (${brightTextPixels})`);
+  assert.equal((await glFlags(page)).glError, 0);
   assert.deepEqual(consoleErrors, []);
 });

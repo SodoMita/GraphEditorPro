@@ -11,7 +11,7 @@ const [template, styles, compiledScript, compiledCore] = await Promise.all([
   readFile('dist/core/graph-patch.js', 'utf8'),
 ]);
 const parserBuild = await build({
-  stdin: { contents: "export { parse } from 'opentype.js';", resolveDir: process.cwd(), sourcefile: 'font-parser-entry.js' },
+  stdin: { contents: "export { parse } from 'opentype.js'; export { default as earcut } from 'earcut';", resolveDir: process.cwd(), sourcefile: 'font-parser-entry.js' },
   bundle: true, minify: true, write: false, format: 'iife', globalName: 'GepOpenTypeModule',
 });
 const parserBundle = parserBuild.outputFiles[0].text;

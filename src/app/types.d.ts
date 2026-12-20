@@ -1,4 +1,7 @@
-declare const GepOpenTypeModule: { parse(data: ArrayBuffer, options?: any): any };
+declare const GepOpenTypeModule: {
+  parse(data: ArrayBuffer, options?: any): any;
+  earcut(data: number[], holes?: number[], dimensions?: number): number[];
+};
 type Translation = Readonly<{
   en: string;
   ru: string;
