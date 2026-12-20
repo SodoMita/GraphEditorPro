@@ -435,16 +435,47 @@
       return name ? JSON.stringify(name) : 'sans-serif';
     }).join(', ');
   }
-  function fontHasOnlyStraightGlyphs(font: any, text: string): boolean {
-    if (!/^[\x20-\x7e]*$/.test(text)) return false;
-    const glyphs = font.stringToGlyphs(text);
-    if (!glyphs.length) return false;
-    for (const glyph of glyphs) {
-      if (!glyph || glyph.index === 0) return false;
-      const commands = glyph.path?.commands || [];
-      for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') return false;
+  // The tessellated glyph path needs a face we parsed ourselves (opentype.js
+  // reads TTF/OTF/WOFF but not WOFF2) whose outlines cover every glyph in the
+  // string. Returns null when usable, otherwise the explicit fallback reason.
+  function fontOutlineProblem(font: any, text: string): string | null {
+    if (!font || typeof font.forEachGlyph !== 'function' || typeof font.getAdvanceWidth !== 'function') return 'face-metrics';
+    if (!(Number(font.unitsPerEm) > 0) || !Number.isFinite(Number(font.ascender)) || !Number.isFinite(Number(font.descender))) return 'face-metrics';
+    let glyphs: any[] = [];
+    try { glyphs = font.stringToGlyphs(String(text || '')); } catch { return 'glyph-coverage'; }
+    if (String(text || '').length && !glyphs.length) return 'glyph-coverage';
+    // stringToGlyphs is one glyph per code point (no shaping), so it zips with
+    // the text's code points: a glyph with no outline at all — bitmap-only
+    // emoji faces, ZWJ joiners, and the empty base glyphs COLR colour faces
+    // use — has nothing to tessellate and must take the Canvas fallback
+    // instead of rasterising blank. Whitespace carries no outline by design
+    // and is exempt, or every label with a space would fall back. A glyph
+    // with a colour-layer map is covered when any of its layer outlines can
+    // be tessellated: those layers, not the empty base, are what paint it.
+    const chars = Array.from(String(text || ''));
+    const colorMap = font && font.__gepColor;
+    for (let i = 0; i < glyphs.length; i++) {
+      const glyph = glyphs[i];
+      if (!glyph || glyph.index === 0 || typeof glyph.getPath !== 'function') return 'glyph-coverage';
+      const ch = chars[i];
+      if (ch !== undefined && /\s/u.test(ch)) continue;
+      const colorLayers = colorMap && typeof colorMap.get === 'function' ? colorMap.get(glyph.index) : null;
+      if (colorLayers && colorLayers.length) {
+        let covered = false;
+        for (const layer of colorLayers) {
+          if (!layer) continue;
+          const lg = font.glyphs && typeof font.glyphs.get === 'function' ? font.glyphs.get(layer.gid) : null;
+          if (!lg) continue;
+          const lp = typeof lg.path === 'function' ? lg.path() : lg.path;
+          if (lp && lp.commands && lp.commands.length) { covered = true; break; }
+        }
+        if (covered) continue;
+        return 'glyph-coverage';
+      }
+      const outline = typeof glyph.path === 'function' ? glyph.path() : glyph.path;
+      if (!outline || !outline.commands || !outline.commands.length) return 'glyph-coverage';
     }
-    return true;
+    return null;
   }
   function nearestSamplingFace(font: any): boolean {
     if (!font || font.numGlyphs > 4096 || !Number.isFinite(font.tables?.head?.lowestRecPPEM) || font.tables.head.lowestRecPPEM < 6) return false;
@@ -465,6 +496,262 @@
       return face.load().then(() => { invalidateRuntimeFontCaches(); return true; }, () => false);
     } catch { return Promise.resolve(false); }
   }
+  // === COLR/CPAL colour layers ==============================================
+  // opentype.js reads outlines but not the colour tables, so the two tables
+  // that carry layered vector colour are read straight from the face bytes:
+  // COLR v0 lists, per base glyph, the layer glyphs in paint order with a
+  // palette index, and CPAL stores the palette as BGRA bytes (palette 0 is
+  // the default). Index 0xFFFF means "use the text foreground colour", which
+  // the rasteriser resolves against the label colour at draw time. The result
+  // attaches to the parsed face as `__gepColor`: glyph index -> layer list.
+  type ColorGrad = { k: number; p: number[]; e: number; s: Array<{ o: number; fg?: boolean; r?: number; g?: number; b?: number; a?: number }> };
+  type GlyphColorLayer = { gid: number; fg?: boolean; r?: number; g?: number; b?: number; a?: number; m?: number[]; grad?: ColorGrad };
+  type GlyphColorPart = { gid?: number; m: number[]; fg?: boolean; r?: number; g?: number; b?: number; a?: number; grad?: ColorGrad };
+  type GlyphColorMap = Map<number, GlyphColorLayer[]>;
+  type ColorTableRef = { dv: DataView; off: number; len: number };
+
+  function parseColorFont(bytes: ArrayBuffer): GlyphColorMap | null {
+    try {
+      const view = new DataView(bytes);
+      const tagAt = (off: number): string =>
+        String.fromCharCode(view.getUint8(off), view.getUint8(off + 1), view.getUint8(off + 2), view.getUint8(off + 3));
+      let colr: ColorTableRef | null = null;
+      let cpal: ColorTableRef | null = null;
+      const readEntry = (dv: DataView, tag: string, off: number, len: number) => {
+        if (tag === 'COLR') colr = { dv, off, len };
+        else if (tag === 'CPAL') cpal = { dv, off, len };
+      };
+      const sig = tagAt(0);
+      if (sig === String.fromCharCode(0, 1, 0, 0) || sig === 'true' || sig === 'OTTO' || sig === 'typ1') {
+        // sfnt container (TTF/OTF):16-byte directory records from offset 12.
+        const numTables = view.getUint16(4);
+        if (numTables > 4096 || 12 + numTables * 16 > bytes.byteLength) return null;
+        for (let i = 0; i < numTables; i++) {
+          const rec = 12 + i * 16;
+          readEntry(view, tagAt(rec), view.getUint32(rec + 8), view.getUint32(rec + 12));
+        }
+      } else if (sig === 'wOFF') {
+        // WOFF1:20-byte records from offset44; compressed tables inflate with
+        // the same zlib-framed deflate opentype.js uses. WOFF2 never reaches
+        // here — opentype.js cannot parse it, so the face falls back first.
+        const numTables = view.getUint16(12);
+        if (numTables > 4096 || 44 + numTables * 20 > bytes.byteLength) return null;
+        for (let i = 0; i < numTables; i++) {
+          const rec = 44 + i * 20;
+          const tag = tagAt(rec);
+          if (tag !== 'COLR' && tag !== 'CPAL') continue;
+          const offset = view.getUint32(rec + 4);
+          const compLength = view.getUint32(rec + 8);
+          const origLength = view.getUint32(rec + 12);
+          if (offset + compLength > bytes.byteLength || origLength > 1 << 24) return null;
+          if (compLength < origLength) {
+            const out = new Uint8Array(origLength);
+            GepOpenTypeModule.inflate(new Uint8Array(bytes, offset + 2, compLength - 2), out);
+            readEntry(new DataView(out.buffer), tag, 0, origLength);
+          } else {
+            readEntry(view, tag, offset, origLength);
+          }
+        }
+      } else {
+        return null;
+      }
+      if (!colr || !cpal) return null;
+      const co = colr, cp = cpal;
+      const u16 = (t: ColorTableRef, at: number): number => t.dv.getUint16(t.off + at);
+      const u32 = (t: ColorTableRef, at: number): number => t.dv.getUint32(t.off + at);
+      const u8a = (t: ColorTableRef, at: number): number => t.dv.getUint8(t.off + at);
+      const i16 = (t: ColorTableRef, at: number): number => t.dv.getInt16(t.off + at);
+      const f2d14 = (t: ColorTableRef, at: number): number => t.dv.getInt16(t.off + at) / 16384;
+      // CPAL: version, numPaletteEntries, numPalettes, numColorRecords,
+      // offsetFirstColorRecord, colorRecordIndices[]. v1 only appends fields
+      // after the indices, so the v0 header reads the same either way.
+      if (cp.len < 14) return null;
+      const numPaletteEntries = u16(cp, 2);
+      const numPalettes = u16(cp, 4);
+      const numColorRecords = u16(cp, 6);
+      const firstColorRecord = u32(cp, 8);
+      if (!numPaletteEntries || !numPalettes || !numColorRecords) return null;
+      if (cp.len < 12 + numPalettes * 2) return null;
+      const palette0 = cp.dv.getUint16(cp.off + 12); // colorRecordIndices[0]
+      const colorAt = (index: number): [number, number, number, number] | null => {
+        if (index >= numPaletteEntries) return null;
+        const rec = firstColorRecord + (palette0 + index) * 4;
+        if (rec + 4 > cp.len) return null;
+        const b = cp.dv.getUint8(cp.off + rec);
+        const g = cp.dv.getUint8(cp.off + rec + 1);
+        const r = cp.dv.getUint8(cp.off + rec + 2);
+        const a = cp.dv.getUint8(cp.off + rec + 3);
+        return [r, g, b, a];
+      };
+      // COLR v1 stores a paint DAG per base glyph instead of flat records.
+      // The graph is evaluated once, at parse time, into the same flat layer
+      // list v0 produces: a glyph outline, the accumulated transform (font
+      // design space, y-up; omitted for identity) and a colour — solid,
+      // foreground, or a gradient whose parameters stay in the glyph's local
+      // space (the rasteriser maps pixels back through the inverse matrix).
+      // Variable paints, composites, sweeps and colr-glyph references are not
+      // evaluated; those base glyphs are left out, so they keep the existing
+      // monochrome/Canvas fallback.
+      const readColorLine = (cl: number): { e: number; s: ColorGrad['s'] } | null => {
+        if (cl < 0 || cl + 3 > co.len) return null;
+        const e = u8a(co, cl);
+        const count = u16(co, cl + 1);
+        if (cl + 3 + count * 6 > co.len) return null;
+        const stops: ColorGrad['s'] = [];
+        for (let i = 0; i < count; i++) {
+          const at = cl + 3 + i * 6;
+          const o = f2d14(co, at);
+          const pal = u16(co, at + 2);
+          const alpha = f2d14(co, at + 4);
+          // Foreground stops keep the label colour at sample time; the alpha
+          // multiplier is stored in the rasteriser's 0..255 convention.
+          if (pal === 0xffff) { stops.push({ o, fg: true, a: alpha * 255 }); continue; }
+          const c = colorAt(pal);
+          stops.push(c ? { o, r: c[0], g: c[1], b: c[2], a: c[3] * alpha } : { o, r: 0, g: 0, b: 0, a: 0 });
+        }
+        stops.sort((x, y) => x.o - y.o);
+        return { e, s: stops };
+      };
+      const evalColorV1 = (off: number, m: number[], depth: number, onPath: Set<number>): GlyphColorPart[] => {
+        if (depth > 30 || off < 0 || off >= co.len || onPath.has(off)) return [];
+        const f = u8a(co, off);
+        const u24 = (at: number): number => (u8a(co, at) << 16) | (u8a(co, at + 1) << 8) | u8a(co, at + 2);
+        const mul = (a: number[], b: number[]): number[] => [
+          a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+          a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+          a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+        ];
+        const descend = (child: number, mm: number[]): GlyphColorPart[] => {
+          onPath.add(off);
+          const parts = evalColorV1(child, mm, depth + 1, onPath);
+          onPath.delete(off);
+          return parts;
+        };
+        switch (f) {
+          case 1: { // PaintColrLayers: layer list entries in bottom-up paint order
+            const n = u8a(co, off + 1);
+            const first = u32(co, off + 2);
+            const layerListOff = u32(co, 18);
+            const out: GlyphColorPart[] = [];
+            for (let i = 0; i < n; i++) {
+              const entry = layerListOff + 4 + (first + i) * 4;
+              if (!layerListOff || entry + 4 > co.len) return [];
+              out.push(...descend(layerListOff + u32(co, entry), m));
+            }
+            return out;
+          }
+          case 2: { // PaintSolid
+            const part: GlyphColorPart = { m };
+            const pal = u16(co, off + 1);
+            const alpha = f2d14(co, off + 3);
+            // Foreground paints take the label colour, but their own alpha
+            // multiplier still applies — keep it (0..255) on the part.
+            if (pal === 0xffff) { part.fg = true; part.a = alpha * 255; }
+            else {
+              const c = colorAt(pal);
+              if (c) { part.r = c[0]; part.g = c[1]; part.b = c[2]; part.a = c[3] * alpha; }
+              else { part.r = 0; part.g = 0; part.b = 0; part.a = 0; }
+            }
+            return [part];
+          }
+          case 4: case 6: { // PaintLinearGradient / PaintRadialGradient
+            const line = readColorLine(off + u24(off + 1));
+            if (!line) return [];
+            const p: number[] = [];
+            for (let i = 0; i < 6; i++) p.push(i16(co, off + 4 + i * 2));
+            return [{ m, grad: { k: f === 4 ? 0 : 1, p, e: line.e, s: line.s } }];
+          }
+          case 10: { // PaintGlyph: colour below, this glyph's outline as the shape
+            const parts = descend(off + u24(off + 1), m);
+            const gid = u16(co, off + 4);
+            const out: GlyphColorPart[] = [];
+            for (const p of parts) if (p.gid === undefined) out.push({ ...p, gid });
+            return out;
+          }
+          case 12: { // PaintTransform: Affine2x3 of 16.16 Fixed, order xx,yx,xy,yy,dx,dy
+            const tr = off + u24(off + 4);
+            if (tr + 24 > co.len) return [];
+            const b = co.off + tr;
+            const A = [0, 1, 2, 3, 4, 5].map(i => co.dv.getInt32(b + i * 4) / 65536);
+            return descend(off + u24(off + 1), mul(m, A));
+          }
+          case 14: // PaintTranslate: int16 dx, dy
+            return descend(off + u24(off + 1), mul(m, [1, 0, 0, 1, i16(co, off + 4), i16(co, off + 6)]));
+          case 16: { // PaintScale: F2Dot14 scaleX, scaleY
+            const sx = f2d14(co, off + 4), sy = f2d14(co, off + 6);
+            return descend(off + u24(off + 1), mul(m, [sx, 0, 0, sy, 0, 0]));
+          }
+          case 18: { // PaintScaleAroundCenter: F2Dot14 scales, int16 centre
+            const sx = f2d14(co, off + 4), sy = f2d14(co, off + 6);
+            const cx = i16(co, off + 8), cy = i16(co, off + 10);
+            return descend(off + u24(off + 1), mul(m, [sx, 0, 0, sy, cx * (1 - sx), cy * (1 - sy)]));
+          }
+          default: return []; // Var*, sweep, composite, colr-glyph: unsupported
+        }
+      };
+      // COLR v0 header: version, numBaseGlyphRecords, offsets to the base and
+      // layer record arrays, numLayerRecords — v1 keeps this v0 header intact
+      // (numBaseGlyphRecords is 0 on v1-only faces) and appends the paint-DAG
+      // list offsets after it, so both layouts are read from one header.
+      if (co.len < 14) return null;
+      const version = u16(co, 0);
+      const numBase = u16(co, 2);
+      const offBase = u32(co, 4);
+      const offLayer = u32(co, 8);
+      const numLayer = u16(co, 12);
+      if (version > 1) return null;
+      const map: GlyphColorMap = new Map();
+      if (numBase) {
+        if (offBase + numBase * 6 > co.len || offLayer + numLayer * 4 > co.len) return null;
+        for (let i = 0; i < numBase; i++) {
+          const base = co.off + offBase + i * 6;
+          const gid = co.dv.getUint16(base);
+          const first = co.dv.getUint16(base + 2);
+          const count = co.dv.getUint16(base + 4);
+          if (first + count > numLayer) continue; // malformed record: skip glyph
+          const layers: GlyphColorLayer[] = [];
+          for (let j = 0; j < count; j++) {
+            const rec = co.off + offLayer + (first + j) * 4;
+            const lgid = co.dv.getUint16(rec);
+            const paletteIndex = co.dv.getUint16(rec + 2);
+            if (paletteIndex === 0xffff) { layers.push({ gid: lgid, fg: true }); continue; }
+            const rgba = colorAt(paletteIndex);
+            if (rgba) layers.push({ gid: lgid, r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3] });
+          }
+          if (layers.length) map.set(gid, layers);
+        }
+      }
+      if (version === 1 && co.len >= 18) {
+        const baseListOff = u32(co, 14);
+        if (baseListOff && baseListOff + 4 <= co.len) {
+          const countV1 = u32(co, baseListOff);
+          if (baseListOff + 4 + countV1 * 6 <= co.len) {
+            for (let i = 0; i < countV1; i++) {
+              const rec = baseListOff + 4 + i * 6;
+              const gid = u16(co, rec);
+              const parts = evalColorV1(baseListOff + u32(co, rec + 2), [1, 0, 0, 1, 0, 0], 0, new Set());
+              const layers: GlyphColorLayer[] = [];
+              for (const p of parts) {
+                if (p.gid === undefined) continue;
+                const layer: GlyphColorLayer = { gid: p.gid };
+                const mm = p.m;
+                if (mm[0] !== 1 || mm[1] !== 0 || mm[2] !== 0 || mm[3] !== 1 || mm[4] !== 0 || mm[5] !== 0) layer.m = mm;
+                if (p.fg) { layer.fg = true; if (p.a !== undefined) layer.a = p.a; }
+                else if (p.grad) layer.grad = p.grad;
+                else { layer.r = p.r; layer.g = p.g; layer.b = p.b; layer.a = p.a; }
+                layers.push(layer);
+              }
+              if (layers.length) map.set(gid, layers);
+            }
+          }
+        }
+      }
+      return map.size ? map : null;
+    } catch {
+      return null; // colour tables are optional; never fail the face over them
+    }
+  }
+
   function parseRuntimeFont(record: RuntimeFontRecord): any | null {
     const id = `${record.family.toLowerCase()}:${record.weight}`;
     if (runtimeParsedFonts.has(id)) {
@@ -475,6 +762,10 @@
     }
     try {
       const parsed = record.bytes ? GepOpenTypeModule.parse(record.bytes, { lowMemory: true }) : null;
+      if (parsed && record.bytes) {
+        const colorMap = parseColorFont(record.bytes);
+        if (colorMap) parsed.__gepColor = colorMap;
+      }
       record.font = parsed;
       record.nearest = nearestSamplingFace(parsed);
       runtimeParsedFonts.set(id, parsed);
@@ -665,30 +956,9 @@
       }
     });
   }
-  function renderStraightFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
-    let hasPath = false;
-    ctx.beginPath();
-    const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number, size: number) => {
-      const path = glyph.getPath(glyphX, glyphY, size, undefined, font);
-      for (const command of path.commands) {
-        if (command.type === 'M') ctx.moveTo(command.x, command.y);
-        else if (command.type === 'L') { ctx.lineTo(command.x, command.y); hasPath = true; }
-        else if (command.type === 'Z') ctx.closePath();
-        else throw new Error('Curved outline is not eligible for the polygon text path');
-      }
-    });
-    if (hasPath) {
-      if (outlineWidth > 0) {
-        ctx.lineJoin = 'round';
-        ctx.miterLimit = 2;
-        ctx.strokeStyle = outlineColor || '#020617';
-        ctx.lineWidth = outlineWidth;
-        ctx.stroke();
-      }
-      ctx.fill();
-    }
-    return endX - x;
-  }
+  // NOTE: glyph rasterisation moved to src/app/22-glyph-tessellation.ts.
+  // Supported faces are flattened, triangulated and coverage-rasterised there;
+  // the browser's text/path rasteriser is only the explicit fallback.
 
   type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; u0: number; v0: number; u1: number; v1: number; key: string; lastUse: number; standalone?: boolean; };
   type TextAtlasPage = {
@@ -872,22 +1142,86 @@
       const ctx = this.ctx;
       const record = ensureRuntimeFont(fontFamily, weight, text);
       const parsed = record ? parseRuntimeFont(record) : null;
-      const vectorFastPath = Boolean(parsed && fontHasOnlyStraightGlyphs(parsed, text));
+      // Supported path: a face we parsed ourselves whose outlines cover every
+      // glyph. Anything else takes the explicit Canvas fallback below, with the
+      // reason recorded in glyphRasterStats.fallbackReason so the fallback
+      // stays visible and bounded instead of silent.
+      const outlineProblem = parsed ? fontOutlineProblem(parsed, text) : null;
+      const tessFont = parsed && !outlineProblem ? parsed : null;
+      if (!tessFont) glyphFallback(!parsed ? (record ? 'face-not-parseable' : 'no-font-face') : (outlineProblem || 'glyph-coverage'));
       const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
       const font = `${weight} ${fontPx}px ${family}`;
-      ctx.font = font;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      const metrics = ctx.measureText(text);
-      const vectorWidth = vectorFastPath ? parsed.getAdvanceWidth(text, fontPx, { kerning: true }) : 0;
-      const textW = Math.ceil(Math.max(1, vectorFastPath ? vectorWidth : ((metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6)));
-      const overhang = vectorFastPath ? Math.ceil(fontPx * 0.35) : Math.max(metrics.actualBoundingBoxLeft || 0, (metrics.actualBoundingBoxRight || 0) - textW);
+      let metrics: TextMetrics | null = null;
+      if (!tessFont) {
+        ctx.font = font;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        metrics = ctx.measureText(text);
+      }
+      // Advances and kerning come from the face itself on the supported path,
+      // exactly as the previous vector path did, so placement is unchanged.
+      const textW = Math.ceil(Math.max(1, tessFont
+        ? tessFont.getAdvanceWidth(text, fontPx, { kerning: true })
+        : ((metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6)));
+      const overhang = tessFont
+        ? Math.ceil(fontPx * 0.35)
+        : Math.max((metrics && metrics.actualBoundingBoxLeft) || 0, ((metrics && metrics.actualBoundingBoxRight) || 0) - textW);
       const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
+      // Bounded label path: the box must fit a texture (maxTexSize is clamped
+      // to 2048) before anything is allocated for it. Without this preflight a
+      // long label at deep zoom or high DPR would size the rasteriser's
+      // Float32/RGBA intermediates and the standalone backing canvas from the
+      // raw box — multi-gigabyte proportions — long before the atlas fit
+      // decision below. Oversized labels fail explicitly instead. The negated
+      // comparisons also reject NaN dimensions.
+      if (!(w <= this.maxTexSize) || !(h <= this.maxTexSize) || !(w * h <= this.maxTexSize * this.maxTexSize)) {
+        glyphFallback('label-too-large');
+        return null;
+      }
       const nearest = Boolean(record?.nearest);
+      const wantOutline = outlineMode === 'outline' && outlineWidthPx > 0;
+
+      // Tessellated pixels for this box: contours -> triangles -> analytic
+      // coverage -> RGBA. Null means the Canvas fallback paints below.
+      let tessPixels: GlyphRasterPixels | null = null;
+      if (tessFont) {
+        const baseline = h / 2 + ((tessFont.ascender + tessFont.descender) / 2) * fontPx / tessFont.unitsPerEm;
+        if (Number.isFinite(baseline)) {
+          const toRgba255 = (value: string, fallbackColor: string): [number, number, number, number] => {
+            const c = parseCssColorToRgba(value, fallbackColor);
+            return [c[0] * 255, c[1] * 255, c[2] * 255, c[3] * 255];
+          };
+          tessPixels = rasterizeTessellatedGlyphText({
+            font: tessFont,
+            text,
+            fontPx,
+            width: w,
+            height: h,
+            originX: pad,
+            originY: baseline,
+            fill: toRgba255(color || '#f8fafc', '#f8fafc'),
+            outline: wantOutline ? toRgba255(outlineColor || '#020617', '#020617') : null,
+            outlineWidth: wantOutline ? outlineWidthPx : 0,
+          });
+        }
+        if (!tessPixels) glyphFallback('tessellate-failed');
+      }
+      // Staging only: the pixels were produced by the tessellation rasteriser,
+      // putImageData merely copies them into the atlas/standalone backing store
+      // that flush() uploads to WebGL.
+      const blitTessellated = (c2: CanvasRenderingContext2D, absX: number, absY: number): boolean => {
+        if (!tessPixels) return false;
+        const image = glyphImageData(c2, tessPixels.data, tessPixels.width, tessPixels.height);
+        if (!image) { glyphFallback('pixel-staging'); return false; }
+        c2.putImageData(image, absX, absY);
+        glyphRasterStats.tessellated++;
+        return true;
+      };
 
       const paintGlyph = (c2: CanvasRenderingContext2D) => {
+        // Explicit fallback for faces without obtainable outlines only.
         c2.font = font;
         c2.textBaseline = 'middle';
         c2.textAlign = 'left';
@@ -895,19 +1229,15 @@
         const y = h / 2;
         if (outlineMode === 'plate') {
           // plate drawn as geometry behind text
-        } else if (outlineMode === 'outline' && outlineWidthPx > 0) {
+        } else if (wantOutline) {
           c2.lineJoin = 'round';
           c2.miterLimit = 2;
           c2.strokeStyle = outlineColor || '#020617';
           c2.lineWidth = outlineWidthPx;
-          if (!vectorFastPath) c2.strokeText(text, x, y);
+          c2.strokeText(text, x, y);
         }
         c2.fillStyle = color || '#f8fafc';
-        if (vectorFastPath) {
-          const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
-          try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
-          catch { c2.fillText(text, x, y); }
-        } else c2.fillText(text, x, y);
+        c2.fillText(text, x, y);
       };
 
       const slot = (w <= 512 && h <= 256) ? this.alloc(w, h, nearest) : null;
@@ -916,11 +1246,13 @@
         p.ctx.save();
         p.ctx.setTransform(1, 0, 0, 1, 0, 0);
         p.ctx.clearRect(ox - 2, oy - 2, w + 4, h + 4);
-        p.ctx.beginPath();
-        p.ctx.rect(ox, oy, w, h);
-        p.ctx.clip();
-        p.ctx.translate(ox, oy);
-        paintGlyph(p.ctx);
+        if (!blitTessellated(p.ctx, ox, oy)) {
+          p.ctx.beginPath();
+          p.ctx.rect(ox, oy, w, h);
+          p.ctx.clip();
+          p.ctx.translate(ox, oy);
+          paintGlyph(p.ctx);
+        }
         p.ctx.restore();
         this.markDirty(p, ox - 2, oy - 2, w + 4, h + 4);
         const entry: TextTex = {
@@ -940,7 +1272,7 @@
       const c2 = sc.getContext('2d');
       if (!c2) return null;
       c2.clearRect(0, 0, w, h);
-      paintGlyph(c2);
+      if (!blitTessellated(c2, 0, 0)) paintGlyph(c2);
       const gl = this.gl;
       const tex = gl.createTexture();
       if (!tex) return null;
