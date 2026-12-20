@@ -14,6 +14,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 import {
   buildTessFont,
   buildColorFont,
+  buildColorFontV1,
   parsedTessFont,
   flattenReference,
   placeReferenceContours,
@@ -847,5 +848,43 @@ test('oversized labels fail fast instead of allocating unbounded raster buffers'
   assert.equal(hook.glyphRasterStats.fallbackReason, 'label-too-large');
   assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 }, 'nothing was painted');
   assert.deepEqual(recorder.calls.putImageData, [], 'no staging for the refused label');
+  assert.deepEqual(errors, []);
+});
+
+test('COLRv1 foreground alpha survives: semi-transparent solid and gradient stops', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const { bytes } = buildColorFontV1();
+  hook.sessionFonts.push({ family: 'TessColorV1', weight: 400, font: null, bytes, nearest: false, fontFace: null });
+
+  // Unit: parseColorFont keeps the paint alpha in the 0..255 convention for
+  // both a foreground PaintSolid and a foreground gradient stop.
+  const map = hook.parseColorFont(bytes);
+  assert.ok(map && map.size >= 2, 'v1 graphs parsed');
+  const solidLayers = map.get(2);
+  assert.ok(solidLayers && solidLayers.length === 1 && solidLayers[0].fg, 'solid foreground layer');
+  assert.ok(Math.abs(solidLayers[0].a - 127.5) < 1, `50% paint alpha stored (${solidLayers[0].a})`);
+  const gradLayers = map.get(3);
+  assert.ok(gradLayers && gradLayers.length === 1 && gradLayers[0].grad, 'gradient foreground layer');
+  const stop = gradLayers[0].grad.s[0];
+  assert.ok(stop.fg, 'stop is foreground');
+  assert.ok(Math.abs(stop.a - 255) < 1, `opaque stop alpha stored as 255 (${stop.a})`);
+
+  // Raster: the label fill is opaque white, so the rendered peak alpha must
+  // be the paint's — half for the 0.5 solid, full for the 1.0 stop. The old
+  // bugs rendered 255 (solid) and ~1 (stop) respectively.
+  const peakAlpha = shot => {
+    let peak = 0;
+    for (let i = 3; i < shot.data.length; i += 4) if (shot.data[i] > peak) peak = shot.data[i];
+    return peak;
+  };
+  resetRasterCalls(recorder);
+  assert.ok(cache.make(key('v1solid'), 'A', 40, 'TessColorV1', '#ffffff', 'none', '#020617', 0, 400), 'solid glyph entry');
+  const solidPeak = peakAlpha(recorder.calls.putImageData.at(-1));
+  assert.ok(solidPeak >= 110 && solidPeak <= 145, `50% foreground solid renders at half alpha (peak ${solidPeak})`);
+
+  resetRasterCalls(recorder);
+  assert.ok(cache.make(key('v1grad'), 'V', 40, 'TessColorV1', '#ffffff', 'none', '#020617', 0, 400), 'gradient glyph entry');
+  const gradPeak = peakAlpha(recorder.calls.putImageData.at(-1));
+  assert.ok(gradPeak >= 230, `opaque foreground stop renders full alpha (peak ${gradPeak})`);
   assert.deepEqual(errors, []);
 });

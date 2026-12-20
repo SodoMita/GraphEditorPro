@@ -603,7 +603,9 @@
           const o = f2d14(co, at);
           const pal = u16(co, at + 2);
           const alpha = f2d14(co, at + 4);
-          if (pal === 0xffff) { stops.push({ o, fg: true, a: alpha }); continue; }
+          // Foreground stops keep the label colour at sample time; the alpha
+          // multiplier is stored in the rasteriser's 0..255 convention.
+          if (pal === 0xffff) { stops.push({ o, fg: true, a: alpha * 255 }); continue; }
           const c = colorAt(pal);
           stops.push(c ? { o, r: c[0], g: c[1], b: c[2], a: c[3] * alpha } : { o, r: 0, g: 0, b: 0, a: 0 });
         }
@@ -642,7 +644,9 @@
             const part: GlyphColorPart = { m };
             const pal = u16(co, off + 1);
             const alpha = f2d14(co, off + 3);
-            if (pal === 0xffff) part.fg = true;
+            // Foreground paints take the label colour, but their own alpha
+            // multiplier still applies — keep it (0..255) on the part.
+            if (pal === 0xffff) { part.fg = true; part.a = alpha * 255; }
             else {
               const c = colorAt(pal);
               if (c) { part.r = c[0]; part.g = c[1]; part.b = c[2]; part.a = c[3] * alpha; }
@@ -732,7 +736,7 @@
                 const layer: GlyphColorLayer = { gid: p.gid };
                 const mm = p.m;
                 if (mm[0] !== 1 || mm[1] !== 0 || mm[2] !== 0 || mm[3] !== 1 || mm[4] !== 0 || mm[5] !== 0) layer.m = mm;
-                if (p.fg) layer.fg = true;
+                if (p.fg) { layer.fg = true; if (p.a !== undefined) layer.a = p.a; }
                 else if (p.grad) layer.grad = p.grad;
                 else { layer.r = p.r; layer.g = p.g; layer.b = p.b; layer.a = p.a; }
                 layers.push(layer);

@@ -109,6 +109,7 @@ inv('colour layer glyphs rasterise through the tessellator (COLR/CPAL, not Canva
 inv('faces whose glyphs carry no outlines are gated to the Canvas fallback (bitmap emoji)', /!outline\.commands \|\| !outline\.commands\.length/.test(webgl) && /\/\\s\/u\.test\(ch\)/.test(webgl));
 inv('COLRv1 paint graphs evaluate into the same layer pipeline as v0 (transforms + gradients)', /evalColorV1/.test(webgl) && /glyphGradientAt/.test(tess) && /invertGlyphMatrix/.test(tess));
 inv('oversized labels are refused before any raster or canvas allocation', webgl.includes("'label-too-large'") && tess.includes('!(w * h <= 4194304)'));
+inv('COLRv1 foreground paint alpha is preserved for solids and gradient stops', webgl.includes('part.a = alpha * 255') && webgl.includes('fg: true, a: alpha * 255') && tess.includes('(fill[3] * (layer.a === undefined ? 255 : layer.a)) / 255') && tess.includes('(fill[3] * (s.a === undefined ? 255 : s.a)) / 255'));
 
 if (failures.length) {
   console.error(`\nContract check failed: ${failures.length} invariant(s) broken:\n- ${failures.join('\n- ')}`);

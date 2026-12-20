@@ -278,6 +278,57 @@ export function buildColorFont() {
   return { bytes, byteLength: bytes.byteLength };
 }
 
+/**
+ * COLR v1 fixture for foreground alpha: two base glyphs whose paints carry a
+ * 0xFFFF (label colour) reference WITH a non-opaque alpha multiplier —
+ *   gid2 ('A') -> PaintGlyph(PaintSolid fg, alpha 0.5,      shape 'O')
+ *   gid3 ('V') -> PaintGlyph(PaintLinearGradient with one fg stop alpha 1.0,
+ *                             shape 'O')
+ * The v0 records are empty (numBaseGlyphRecords = 0); the paint graph sits
+ * after an empty LayerList, with all offsets laid out by hand so the byte
+ * layout stays inspectable:
+ *   header 34 | layerList 4 | BaseGlyphList: count+2 records (16) |
+ *   PaintGlyph(6) PaintSolid(5) PaintGlyph(6) PaintLinearGradient(16)
+ *   ColorLine(9)
+ */
+function buildColrV1AlphaTable() {
+  const be16 = v => [(v >> 8) & 255, v & 255];
+  const be32 = v => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+  const off24 = v => [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  const HEADER = 34;
+  const LAYER_LIST = HEADER;          // empty LayerList: uint32 0
+  const BL = HEADER + 4;              // BaseGlyphList follows
+  const paintSolidGid = 16, solid = 22, paintGradGid = 27, grad = 33, line = 49;
+  const header = [
+    ...be16(1), ...be16(0),          // version 1, numBaseGlyphRecords 0
+    ...be32(0), ...be32(0), ...be16(0), // v0 base/layer offsets + count
+    ...be32(BL), ...be32(LAYER_LIST),// baseGlyphList, layerList
+    ...be32(0), ...be32(0), ...be32(0), // clipList, varIndexMap, itemVarStore
+  ];
+  const baseGlyphList = [
+    ...be32(2),
+    ...be16(2), ...be32(paintSolidGid), // 'A' -> solid paint
+    ...be16(3), ...be32(paintGradGid),  // 'V' -> gradient paint
+    // PaintGlyph -> PaintSolid(fg, alpha 0.5), shape glyph 5 ('O')
+    0x0a, ...off24(solid - paintSolidGid), ...be16(5),
+    0x02, 0xff, 0xff, ...be16(0x2000),
+    // PaintGlyph -> PaintLinearGradient (p0..p2 = 0; one stop decides it)
+    0x0a, ...off24(grad - paintGradGid), ...be16(5),
+    0x04, ...off24(line - grad), ...new Array(12).fill(0),
+    // ColorLine: PAD, 1 stop — offset 0, palette 0xFFFF (fg), alpha 1.0
+    0x00, ...be16(1),
+    ...be16(0), ...be16(0xffff), ...be16(0x4000),
+  ];
+  return Uint8Array.from([...header, ...be32(0), ...baseGlyphList]);
+}
+
+export function buildColorFontV1() {
+  const glyphs = tessGlyphs();
+  const base = tessFont(glyphs).toArrayBuffer();
+  const bytes = appendTables(base, [['COLR', buildColrV1AlphaTable()], ['CPAL', buildCpalTable()]]);
+  return { bytes, byteLength: bytes.byteLength };
+}
+
 // ---------------------------------------------------------------------------
 // Independent reference implementations (deliberately not shared with the app):
 // a dense-sampling curve flattener, a supersampled scanline rasteriser and a

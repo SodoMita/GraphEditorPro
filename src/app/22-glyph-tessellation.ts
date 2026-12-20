@@ -784,7 +784,11 @@
   function glyphColorLineAt(line: ColorGrad, t: number, fill: [number, number, number, number]): [number, number, number, number] {
     const stops = line.s;
     const stopRGBA = (s: ColorGrad['s'][number]): [number, number, number, number] =>
-      s.fg ? [fill[0], fill[1], fill[2], s.a === undefined ? fill[3] : s.a] : [s.r as number, s.g as number, s.b as number, s.a as number];
+      // Foreground stops sample the label colour; the stop's alpha (0..255)
+      // multiplies the label alpha so semi-transparent stops stay that way.
+      s.fg
+        ? [fill[0], fill[1], fill[2], (fill[3] * (s.a === undefined ? 255 : s.a)) / 255]
+        : [s.r as number, s.g as number, s.b as number, s.a as number];
     if (!stops.length) return [0, 0, 0, 0];
     const first = stops[0], last = stops[stops.length - 1];
     const span = last.o - first.o;
@@ -999,9 +1003,13 @@
       const grad = layer.grad;
       const inv = grad ? invertGlyphMatrix(layer.m || [1, 0, 0, 1, 0, 0]) : null;
       const gradK = fontPx / (font.unitsPerEm || 1000); // pixel -> raw font units
+      // A foreground solid is the label colour scaled by the paint's own
+      // alpha (v0 layers carry none and keep the label alpha as-is).
       const flat: [number, number, number, number] | null = grad
         ? null
-        : (layer.fg ? fill : [layer.r as number, layer.g as number, layer.b as number, layer.a as number]);
+        : (layer.fg
+          ? [fill[0], fill[1], fill[2], (fill[3] * (layer.a === undefined ? 255 : layer.a)) / 255]
+          : [layer.r as number, layer.g as number, layer.b as number, layer.a as number]);
       if (flat && flat[3] <= 0) continue;
       for (let i = 0; i < w * h; i++) {
         const coverBase = cov[i];
