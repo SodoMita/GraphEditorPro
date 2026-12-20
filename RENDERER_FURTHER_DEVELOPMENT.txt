@@ -1,0 +1,51 @@
+Graph Editor Pro — Renderer Further-Development Notes
+====================================================
+
+Current branch and checkpoint
+-----------------------------
+Branch: arena/6e748108-grapheditorpro
+Latest pushed commit: 9c622d5 — Cache glyph triangle geometry across labels
+The requested renderer redesign is NOT complete. This checkpoint only reduces repeated glyph-outline work; it retains the existing renderer architecture and should not be described as the single-pass implementation.
+
+What the user wants next
+------------------------
+Replace the slow, buggy, overengineered WebGL renderer with a simpler rendering path aligned with the user's original single-pass goal. Do not keep adding optional caches and fast paths in place of that architectural change.
+
+Requirements and decisions to preserve:
+- Do not reduce render resolution.
+- Shapes that appear untextured may still use textures to obtain color.
+- Whole-label raster textures can be useful, but zooming freezes with many long, distinct labels. Avoid a design that must freshly rasterize every entire label on every zoom step; evaluate symbol/glyph-level work where it is faster.
+- The user specified a sufficiently large triangle covering each symbol. Preserve that direction, but verify that the chosen geometry actually renders complete symbols (a lone untextured triangle cannot represent arbitrary glyph contours).
+- Text over an opaque background does not need transparency. Transparent text should be rendered in a separate pass.
+- For bitmap/strike fonts, select a raster size supported by the font's metadata; do not invent unsupported strike resolutions.
+- PR #74's Canvas 2D path/fillText approach did not meet the user's glyph-tessellation requirement. Caching outline commands or Canvas paths is not tessellation.
+- PR #75 is already merged into main; do not treat its audit as the current task.
+
+Current implementation and limitation
+-------------------------------------
+- `src/app/21-webgl-backend.ts` still contains the existing retained-buffer, text-atlas, cached-scene-FBO renderer. Text uses cached whole-label textures and textured quads. The FBO scene path and numerous renderer fast paths remain.
+- `src/app/22-glyph-tessellation.ts` tessellates supported font outlines, rasterizes coverage, and stages the resulting label pixels for WebGL textures. Unsupported fonts/glyphs retain explicit Canvas fallback behavior.
+- Commit 9c622d5 adds a bounded per-parsed-font glyph triangle cache in `src/app/22-glyph-tessellation.ts` (up to 4096 entries / 2 MiB of triangle floats per font, LRU eviction). Different strings sharing a glyph at the same raster size reuse its local fill/stroke triangle geometry; per-label placement and coverage rasterization still occur.
+- This geometry cache is a localized performance optimization, not a replacement for whole-label textures, not direct per-symbol WebGL triangle rendering, and not a single-pass renderer.
+- The generated single-file deliverable `index.html` was rebuilt to include the TypeScript changes.
+
+Recommended next work
+--------------------
+1. Start from the current pushed branch and inspect the latest `src/app/21-webgl-backend.ts`, `src/app/22-glyph-tessellation.ts`, and relevant tests before making architectural changes.
+2. Design and implement the simplest viable single-pass path that meets the user's visual constraints. Make a deliberate call on symbol geometry and batching; do not simply add another cache around the whole-label texture pipeline.
+3. Keep opaque/background-backed text and transparent text in the appropriate separate rendering paths. Ensure shape color/textures and ordering are correct.
+4. Preserve full requested resolution and use supported font strike sizes when applicable.
+5. Add tests that prove output correctness and exercise many long, distinct labels through zoom, including frame-time or work-count evidence that zoom no longer triggers expensive full-string rerasterization per label.
+6. Run typecheck, build, the complete `npm test` suite, and Chromium rendering tests when a browser binary is available. The Chromium tests previously could not launch because `/opt/google/chrome/chrome` was absent.
+7. Push all requested changes to the current branch. Do not force-push or switch branches.
+
+Verification at this checkpoint
+-------------------------------
+- `npm test`: passed, 741 passed and 1 skipped.
+- `npm run typecheck` and `npm run build`: passed.
+- `node --test tests/chromium/text-tessellation.test.mjs`: could not execute browser assertions because the configured Chrome binary is missing in this environment.
+- The source test `tests/text-tessellation.test.mjs` includes coverage that distinct supported strings reuse cached glyph geometry.
+
+Repository history warning
+--------------------------
+An earlier `git reset --hard origin/main` discarded pre-existing local modifications across app and test files. They were not restored and are not included in commit 9c622d5. Do not claim those edits remain, and do not perform destructive resets or cleanup without explicit authorization.
