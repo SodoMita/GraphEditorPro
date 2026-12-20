@@ -748,6 +748,18 @@
     return coverage;
   }
 
+  /**
+   * Layer list from the face's COLR table for this glyph, if it has one. The
+   * map is attached by parseColorFont when the face bytes carry COLR/CPAL;
+   * absent or empty means the glyph paints through the monochrome path.
+   */
+  function glyphColorLayers(font: any, glyphIndex: number): GlyphColorLayer[] | null {
+    const map = font && font.__gepColor;
+    if (!map || typeof map.get !== 'function') return null;
+    const layers = map.get(glyphIndex);
+    return layers && layers.length ? layers : null;
+  }
+
   /** Concatenate per-glyph triangle chunks with a single typed-array copy. */
   function glyphMergeTriangles(parts: Float32Array[], total: number): Float32Array {
     if (parts.length === 1) return parts[0];
@@ -789,17 +801,40 @@
     // every coordinate into a JS array first would box and unbox them all.
     const fillParts: Float32Array[] = [];
     const strokeParts: Float32Array[] = [];
+    // One entry per COLR layer, in paint order: each keeps its own triangles
+    // and palette colour for the source-over pass at the end.
+    const colorLayersOut: Array<{ tris: Float32Array; rgba: [number, number, number, number] }> = [];
     let fillLen = 0, strokeLen = 0;
     try {
       font.forEachGlyph(String(options.text || ''), options.originX, options.originY, fontPx, { kerning: true }, (glyph: any, gx: number, gy: number) => {
         const path = glyph.getPath(gx, gy, fontPx, undefined, font);
         const contours = flattenGlyphContours(path && path.commands, tolerance);
-        if (!contours.length) return;
-        const triangles = tessellateGlyphContours(contours, options.fillRule || glyphFillRuleFor(font, glyph));
-        if (triangles.length) { fillParts.push(triangles); fillLen += triangles.length; }
-        if (wantOutline) {
+        if (wantOutline && contours.length) {
           const stroke = tessellateGlyphStroke(contours, options.outlineWidth, tolerance);
           if (stroke.length) { strokeParts.push(stroke); strokeLen += stroke.length; }
+        }
+        const colorLayers = glyphColorLayers(font, glyph.index);
+        if (colorLayers) {
+          // COLR glyph: paint the layer outlines in palette order instead of
+          // the base silhouette (the spec's monochrome fallback). Geometry is
+          // each layer glyph's own outline at this glyph's placement; colour
+          // is the palette entry, or the label colour for0xFFFF foreground.
+          for (const layer of colorLayers) {
+            const lg = layer.gid === glyph.index ? glyph : font.glyphs.get(layer.gid);
+            if (!lg || typeof lg.getPath !== 'function') continue;
+            const lpath = lg.getPath(gx, gy, fontPx, undefined, font);
+            const lcontours = flattenGlyphContours(lpath && lpath.commands, tolerance);
+            if (!lcontours.length) continue;
+            const ltris = tessellateGlyphContours(lcontours, glyphFillRuleFor(font, lg));
+            if (!ltris.length) continue;
+            const rgba: [number, number, number, number] = layer.fg
+              ? options.fill
+              : [layer.r as number, layer.g as number, layer.b as number, layer.a as number];
+            colorLayersOut.push({ tris: ltris, rgba });
+          }
+        } else if (contours.length) {
+          const triangles = tessellateGlyphContours(contours, options.fillRule || glyphFillRuleFor(font, glyph));
+          if (triangles.length) { fillParts.push(triangles); fillLen += triangles.length; }
         }
       });
     } catch {
@@ -829,6 +864,28 @@
       data[o + 1] = g;
       data[o + 2] = b;
       data[o + 3] = alpha * 255;
+    }
+    // Colour layers composite source-over in paint order, over whatever the
+    // monochrome pass left (usually nothing: a pure COLR label has no base
+    // fill). Same coverage rasteriser, per-layer palette colour.
+    for (const layer of colorLayersOut) {
+      const cov = rasterizeGlyphTriangles(layer.tris, w, h);
+      const rgba = layer.rgba;
+      const layerAlpha = rgba[3] / 255;
+      if (layerAlpha <= 0) continue;
+      for (let i = 0; i < w * h; i++) {
+        const cover = cov[i] * layerAlpha;
+        if (cover <= 0) continue;
+        const o = i * 4;
+        const dstAlpha = data[o + 3] / 255;
+        const outAlpha = cover + dstAlpha * (1 - cover);
+        if (outAlpha <= 0) continue;
+        const keep = dstAlpha * (1 - cover);
+        data[o] = (rgba[0] * cover + data[o] * keep) / outAlpha;
+        data[o + 1] = (rgba[1] * cover + data[o + 1] * keep) / outAlpha;
+        data[o + 2] = (rgba[2] * cover + data[o + 2] * keep) / outAlpha;
+        data[o + 3] = outAlpha * 255;
+      }
     }
     return { data, width: w, height: h };
   }

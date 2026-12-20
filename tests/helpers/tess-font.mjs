@@ -65,7 +65,7 @@ function rect(x0, y0, x1, y1) {
  *   e — curved outer + counter + an island bar inside the counter (depth 2)
  *   A/V — straight outlines, kerned pair; I — straight bar (stroke measuring)
  */
-export function buildTessFont() {
+function tessGlyphs() {
   const notdefPath = path();
   notdefPath.moveTo(50, 0);
   notdefPath.lineTo(450, 0);
@@ -128,7 +128,7 @@ export function buildTessFont() {
   vPath.lineTo(190, 0);
   vPath.close();
 
-  const glyphs = [
+  return [
     new opentype.Glyph({ name: '.notdef', unicode: 0, advanceWidth: 500, path: notdefPath }),
     new opentype.Glyph({ name: 'space', unicode: 32, advanceWidth: 260, path: path() }),
     new opentype.Glyph({ name: 'A', unicode: 65, advanceWidth: 500, path: aPath }),
@@ -138,7 +138,10 @@ export function buildTessFont() {
     new opentype.Glyph({ name: 'B', unicode: 66, advanceWidth: 620, path: bPath }),
     new opentype.Glyph({ name: 'e', unicode: 101, advanceWidth: 560, path: ePath }),
   ];
-  const font = new opentype.Font({
+}
+
+function tessFont(glyphs) {
+  return new opentype.Font({
     familyName: 'TessQA',
     styleName: 'Regular',
     unitsPerEm: UP,
@@ -146,7 +149,10 @@ export function buildTessFont() {
     descender: -200,
     glyphs,
   });
-  const bytes = font.toArrayBuffer();
+}
+
+export function buildTessFont() {
+  const bytes = tessFont(tessGlyphs()).toArrayBuffer();
   return { bytes, byteLength: bytes.byteLength };
 }
 
@@ -162,6 +168,114 @@ export function parsedTessFont({ kern = false } = {}) {
   const parsed = opentype.parse(bytes);
   if (kern) injectKerning(parsed);
   return parsed;
+}
+
+// --- Colour fixture (COLR/CPAL v0) -----------------------------------------
+//
+// The same glyph set plus an outline-less emoji-mapped glyph (index 8), with
+// two colour tables appended: 'A' (index 2) is a COLR base glyph whose layers
+// are O in red (palette 0), I in blue (palette 1) and V in the text foreground
+// colour (palette index 0xFFFF). The empty-path glyph exists so the suite can
+// pin the "no outline -> Canvas fallback" gate for bitmap-emoji faces.
+
+function buildCpalTable() {
+  const b = new Uint8Array(14 + 8);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, 0);      // version 0
+  v.setUint16(2, 2);      // numPaletteEntries
+  v.setUint16(4, 1);      // numPalettes
+  v.setUint16(6, 2);      // numColorRecords
+  v.setUint32(8, 14);     // offsetFirstColorRecord
+  v.setUint16(12, 0);     // colorRecordIndices[0] = 0
+  b.set([0, 0, 255, 255], 14);   // entry 0: red   (BGRA)
+  b.set([255, 0, 0, 255], 18);   // entry 1: blue  (BGRA)
+  return b;
+}
+
+function buildColrTable() {
+  const b = new Uint8Array(14 + 6 + 3 * 4);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, 0);      // version 0
+  v.setUint16(2, 1);      // numBaseGlyphRecords
+  v.setUint32(4, 14);     // offsetBaseGlyphRecords
+  v.setUint32(8, 20);     // offsetLayerRecords
+  v.setUint16(12, 3);     // numLayerRecords
+  v.setUint16(14, 2);     // base glyph: A
+  v.setUint16(16, 0);     // firstLayerIndex
+  v.setUint16(18, 3);     // numLayers
+  v.setUint16(20, 5); v.setUint16(22, 0);       // O, palette 0 (red)
+  v.setUint16(24, 4); v.setUint16(26, 1);       // I, palette 1 (blue)
+  v.setUint16(28, 3); v.setUint16(30, 0xffff);  // V, foreground colour
+  return b;
+}
+
+function tableChecksum(data, paddedLength) {
+  let sum = 0;
+  for (let i = 0; i < paddedLength; i += 4) {
+    const b0 = i < data.length ? data[i] : 0;
+    const b1 = i + 1 < data.length ? data[i + 1] : 0;
+    const b2 = i + 2 < data.length ? data[i + 2] : 0;
+    const b3 = i + 3 < data.length ? data[i + 3] : 0;
+    sum = (sum + (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0)) >>> 0;
+  }
+  return sum;
+}
+
+/** Append tables to a built sfnt, rewriting the (tag-sorted) directory. */
+function appendTables(bytes, additions) {
+  const src = new Uint8Array(bytes);
+  const dv = new DataView(bytes);
+  const numTables = dv.getUint16(4);
+  const entries = [];
+  for (let i = 0; i < numTables; i++) {
+    const rec = 12 + i * 16;
+    const tag = String.fromCharCode(src[rec], src[rec + 1], src[rec + 2], src[rec + 3]);
+    entries.push({ tag, data: src.subarray(dv.getUint32(rec + 8), dv.getUint32(rec + 8) + dv.getUint32(rec + 12)) });
+  }
+  for (const [tag, data] of additions) entries.push({ tag, data });
+  entries.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+  const n = entries.length;
+  let end = 12 + 16 * n;
+  const located = [];
+  for (const e of entries) {
+    end += (4 - (end % 4)) % 4;
+    located.push({ ...e, off: end });
+    end += e.data.length;
+  }
+  const out = new Uint8Array(end);
+  const odv = new DataView(out.buffer);
+  out.set(src.subarray(0, 4), 0); // scaler tag (OTTO)
+  odv.setUint16(4, n);
+  const pow2 = 1 << Math.floor(Math.log2(n));
+  odv.setUint16(6, 16 * pow2);
+  odv.setUint16(8, Math.log2(pow2));
+  odv.setUint16(10, n * 16 - 16 * pow2);
+  located.forEach((e, i) => {
+    const rec = 12 + i * 16;
+    for (let c = 0; c < 4; c++) out[rec + c] = e.tag.charCodeAt(c);
+    odv.setUint32(rec + 4, tableChecksum(e.data, Math.ceil(e.data.length / 4) * 4));
+    odv.setUint32(rec + 8, e.off);
+    odv.setUint32(rec + 12, e.data.length);
+    out.set(e.data, e.off);
+  });
+  // head.checkSumAdjustment over the finished file (spec-hygienic; parsers
+  // ignore it, but the fixture should still be a well-formed sfnt).
+  const head = located.find(e => e.tag === 'head');
+  if (head) {
+    odv.setUint32(head.off + 8, 0);
+    const sum = tableChecksum(out, out.length);
+    odv.setUint32(head.off + 8, (0xb1b0afba - sum) >>> 0);
+  }
+  return out.buffer;
+}
+
+/** Fixture face with COLR/CPAL colour layers and an outline-less emoji glyph. */
+export function buildColorFont() {
+  const glyphs = tessGlyphs();
+  glyphs.push(new opentype.Glyph({ name: 'emoji', unicode: 0x1f600, advanceWidth: 500, path: path() }));
+  const base = tessFont(glyphs).toArrayBuffer();
+  const bytes = appendTables(base, [['COLR', buildColrTable()], ['CPAL', buildCpalTable()]]);
+  return { bytes, byteLength: bytes.byteLength };
 }
 
 // ---------------------------------------------------------------------------

@@ -444,8 +444,20 @@
     let glyphs: any[] = [];
     try { glyphs = font.stringToGlyphs(String(text || '')); } catch { return 'glyph-coverage'; }
     if (String(text || '').length && !glyphs.length) return 'glyph-coverage';
-    for (const glyph of glyphs) {
+    // stringToGlyphs is one glyph per code point (no shaping), so it zips with
+    // the text's code points: a glyph with no outline at all — bitmap-only
+    // emoji faces, ZWJ joiners — has nothing to tessellate and must take the
+    // Canvas fallback instead of rasterising blank. Whitespace carries no
+    // outline by design and is exempt, or every label with a space would fall
+    // back.
+    const chars = Array.from(String(text || ''));
+    for (let i = 0; i < glyphs.length; i++) {
+      const glyph = glyphs[i];
       if (!glyph || glyph.index === 0 || typeof glyph.getPath !== 'function') return 'glyph-coverage';
+      const ch = chars[i];
+      if (ch !== undefined && /\s/u.test(ch)) continue;
+      const outline = typeof glyph.path === 'function' ? glyph.path() : glyph.path;
+      if (!outline || !outline.commands || !outline.commands.length) return 'glyph-coverage';
     }
     return null;
   }
@@ -468,6 +480,124 @@
       return face.load().then(() => { invalidateRuntimeFontCaches(); return true; }, () => false);
     } catch { return Promise.resolve(false); }
   }
+  // === COLR/CPAL colour layers ==============================================
+  // opentype.js reads outlines but not the colour tables, so the two tables
+  // that carry layered vector colour are read straight from the face bytes:
+  // COLR v0 lists, per base glyph, the layer glyphs in paint order with a
+  // palette index, and CPAL stores the palette as BGRA bytes (palette 0 is
+  // the default). Index 0xFFFF means "use the text foreground colour", which
+  // the rasteriser resolves against the label colour at draw time. The result
+  // attaches to the parsed face as `__gepColor`: glyph index -> layer list.
+  type GlyphColorLayer = { gid: number; fg?: boolean; r?: number; g?: number; b?: number; a?: number };
+  type GlyphColorMap = Map<number, GlyphColorLayer[]>;
+  type ColorTableRef = { dv: DataView; off: number; len: number };
+
+  function parseColorFont(bytes: ArrayBuffer): GlyphColorMap | null {
+    try {
+      const view = new DataView(bytes);
+      const tagAt = (off: number): string =>
+        String.fromCharCode(view.getUint8(off), view.getUint8(off + 1), view.getUint8(off + 2), view.getUint8(off + 3));
+      let colr: ColorTableRef | null = null;
+      let cpal: ColorTableRef | null = null;
+      const readEntry = (dv: DataView, tag: string, off: number, len: number) => {
+        if (tag === 'COLR') colr = { dv, off, len };
+        else if (tag === 'CPAL') cpal = { dv, off, len };
+      };
+      const sig = tagAt(0);
+      if (sig === String.fromCharCode(0, 1, 0, 0) || sig === 'true' || sig === 'OTTO' || sig === 'typ1') {
+        // sfnt container (TTF/OTF):16-byte directory records from offset 12.
+        const numTables = view.getUint16(4);
+        if (numTables > 4096 || 12 + numTables * 16 > bytes.byteLength) return null;
+        for (let i = 0; i < numTables; i++) {
+          const rec = 12 + i * 16;
+          readEntry(view, tagAt(rec), view.getUint32(rec + 8), view.getUint32(rec + 12));
+        }
+      } else if (sig === 'wOFF') {
+        // WOFF1:20-byte records from offset44; compressed tables inflate with
+        // the same zlib-framed deflate opentype.js uses. WOFF2 never reaches
+        // here — opentype.js cannot parse it, so the face falls back first.
+        const numTables = view.getUint16(12);
+        if (numTables > 4096 || 44 + numTables * 20 > bytes.byteLength) return null;
+        for (let i = 0; i < numTables; i++) {
+          const rec = 44 + i * 20;
+          const tag = tagAt(rec);
+          if (tag !== 'COLR' && tag !== 'CPAL') continue;
+          const offset = view.getUint32(rec + 4);
+          const compLength = view.getUint32(rec + 8);
+          const origLength = view.getUint32(rec + 12);
+          if (offset + compLength > bytes.byteLength || origLength > 1 << 24) return null;
+          if (compLength < origLength) {
+            const out = new Uint8Array(origLength);
+            GepOpenTypeModule.inflate(new Uint8Array(bytes, offset + 2, compLength - 2), out);
+            readEntry(new DataView(out.buffer), tag, 0, origLength);
+          } else {
+            readEntry(view, tag, offset, origLength);
+          }
+        }
+      } else {
+        return null;
+      }
+      if (!colr || !cpal) return null;
+      const co = colr, cp = cpal;
+      const u16 = (t: ColorTableRef, at: number): number => t.dv.getUint16(t.off + at);
+      const u32 = (t: ColorTableRef, at: number): number => t.dv.getUint32(t.off + at);
+      // CPAL: version, numPaletteEntries, numPalettes, numColorRecords,
+      // offsetFirstColorRecord, colorRecordIndices[]. v1 only appends fields
+      // after the indices, so the v0 header reads the same either way.
+      if (cp.len < 14) return null;
+      const numPaletteEntries = u16(cp, 2);
+      const numPalettes = u16(cp, 4);
+      const numColorRecords = u16(cp, 6);
+      const firstColorRecord = u32(cp, 8);
+      if (!numPaletteEntries || !numPalettes || !numColorRecords) return null;
+      if (cp.len < 12 + numPalettes * 2) return null;
+      const palette0 = cp.dv.getUint16(cp.off + 12); // colorRecordIndices[0]
+      const colorAt = (index: number): [number, number, number, number] | null => {
+        if (index >= numPaletteEntries) return null;
+        const rec = firstColorRecord + (palette0 + index) * 4;
+        if (rec + 4 > cp.len) return null;
+        const b = cp.dv.getUint8(cp.off + rec);
+        const g = cp.dv.getUint8(cp.off + rec + 1);
+        const r = cp.dv.getUint8(cp.off + rec + 2);
+        const a = cp.dv.getUint8(cp.off + rec + 3);
+        return [r, g, b, a];
+      };
+      // COLR v0 header: version, numBaseGlyphRecords, offsets to the base and
+      // layer record arrays, numLayerRecords. Version1 keeps this v0 header
+      // intact but many v1-only faces set numBaseGlyphRecords to 0 — those
+      // have no layered fallback for us, so they render monochrome instead.
+      if (co.len < 14) return null;
+      const version = u16(co, 0);
+      const numBase = u16(co, 2);
+      const offBase = u32(co, 4);
+      const offLayer = u32(co, 8);
+      const numLayer = u16(co, 12);
+      if (version > 1 || !numBase) return null;
+      if (offBase + numBase * 6 > co.len || offLayer + numLayer * 4 > co.len) return null;
+      const map: GlyphColorMap = new Map();
+      for (let i = 0; i < numBase; i++) {
+        const base = co.off + offBase + i * 6;
+        const gid = co.dv.getUint16(base);
+        const first = co.dv.getUint16(base + 2);
+        const count = co.dv.getUint16(base + 4);
+        if (first + count > numLayer) continue; // malformed record: skip glyph
+        const layers: GlyphColorLayer[] = [];
+        for (let j = 0; j < count; j++) {
+          const rec = co.off + offLayer + (first + j) * 4;
+          const lgid = co.dv.getUint16(rec);
+          const paletteIndex = co.dv.getUint16(rec + 2);
+          if (paletteIndex === 0xffff) { layers.push({ gid: lgid, fg: true }); continue; }
+          const rgba = colorAt(paletteIndex);
+          if (rgba) layers.push({ gid: lgid, r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3] });
+        }
+        if (layers.length) map.set(gid, layers);
+      }
+      return map.size ? map : null;
+    } catch {
+      return null; // colour tables are optional; never fail the face over them
+    }
+  }
+
   function parseRuntimeFont(record: RuntimeFontRecord): any | null {
     const id = `${record.family.toLowerCase()}:${record.weight}`;
     if (runtimeParsedFonts.has(id)) {
@@ -478,6 +608,10 @@
     }
     try {
       const parsed = record.bytes ? GepOpenTypeModule.parse(record.bytes, { lowMemory: true }) : null;
+      if (parsed && record.bytes) {
+        const colorMap = parseColorFont(record.bytes);
+        if (colorMap) parsed.__gepColor = colorMap;
+      }
       record.font = parsed;
       record.nearest = nearestSamplingFace(parsed);
       runtimeParsedFonts.set(id, parsed);

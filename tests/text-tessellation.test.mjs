@@ -12,6 +12,7 @@ import test from 'node:test';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import {
   buildTessFont,
+  buildColorFont,
   parsedTessFont,
   flattenReference,
   placeReferenceContours,
@@ -634,5 +635,79 @@ test('atlas lifecycle: cached entries are reused, flushed, and cleaned up', asyn
   assert.equal(recorder.calls.putImageData.length, 1, 're-rasterised after cleanup');
   assert.equal(hook.glyphRasterStats.tessellated, 2);
   assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
+  assert.deepEqual(errors, []);
+});
+
+test('COLR colour layers rasterise through the tessellator with palette colours', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  hook.sessionFonts.push({ family: 'TessColor', weight: 400, font: null, bytes: buildColorFont().bytes, nearest: false, fontFace: null });
+
+  const size = 32;
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('color'), 'A', size, 'TessColor', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(entry, 'COLR face produces an atlas entry');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 }, 'colour pixels come from the tessellator, never Canvas text');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 0, 'no fallback for a layered colour face');
+  assert.equal(hook.glyphRasterStats.tessellated, 1);
+  const shot = recorder.calls.putImageData.at(-1);
+
+  // Independent expectation: the three layer outlines painted bottom-up (O in
+  // palette red, I in palette blue, V in the 0xFFFF foreground colour) with
+  // the supersampled reference coverage composited source-over.
+  const font = parsedTessFont();
+  const box = labelBoxLayout(font, 'A', size, 0);
+  assert.equal(shot.width, box.w, 'box is sized for the base glyph');
+  assert.equal(shot.height, box.h);
+  const cov = ch => referenceCoverage(placeReferenceContours(font, ch, box.originX, box.baseline, size), box.w, box.h, { supersample: 8 });
+  const layers = [
+    [cov('O'), [255, 0, 0, 255]],
+    [cov('I'), [0, 0, 255, 255]],
+    [cov('V'), [255, 255, 255, 255]],
+  ];
+  const expected = new Uint8ClampedArray(box.w * box.h * 4);
+  for (const [coverage, [r, g, b, a]] of layers) {
+    const layerAlpha = a / 255;
+    for (let i = 0; i < coverage.length; i++) {
+      const cover = coverage[i] * layerAlpha;
+      if (cover <= 0) continue;
+      const o = i * 4;
+      const dstAlpha = expected[o + 3] / 255;
+      const outAlpha = cover + dstAlpha * (1 - cover);
+      const keep = dstAlpha * (1 - cover);
+      expected[o] = (r * cover + expected[o] * keep) / outAlpha;
+      expected[o + 1] = (g * cover + expected[o + 1] * keep) / outAlpha;
+      expected[o + 2] = (b * cover + expected[o + 2] * keep) / outAlpha;
+      expected[o + 3] = outAlpha * 255;
+    }
+  }
+  const diff = rgbaDiff(shot.data, expected);
+  assert.ok(diff.mean < 6, `colour composite matches the reference (mean ${diff.mean.toFixed(2)})`);
+
+  // Each palette colour really shows: this is layered colour, not one tint.
+  let red = 0, blue = 0, white = 0;
+  for (let i = 0; i < shot.data.length; i += 4) {
+    const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+    if (r > 200 && g < 60 && b < 60) red++;
+    if (b > 200 && r < 60 && g < 60) blue++;
+    if (r > 200 && g > 200 && b > 200 && shot.data[i + 3] > 200) white++;
+  }
+  assert.ok(red > 50, `red layer present (${red}px)`);
+  assert.ok(blue > 10, `blue layer present (${blue}px)`);
+  assert.ok(white > 50, `foreground layer present (${white}px)`);
+  assert.deepEqual(errors, []);
+});
+
+test('glyphs with no obtainable outline (bitmap-emoji faces) fall back instead of rendering blank', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  hook.sessionFonts.push({ family: 'TessBitmap', weight: 400, font: null, bytes: buildColorFont().bytes, nearest: false, fontFace: null });
+
+  resetRasterCalls(recorder);
+  const emoji = String.fromCodePoint(0x1f600);
+  const entry = cache.make(key('bitmap'), emoji, 24, 'TessBitmap', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(entry, 'fallback still produces an atlas entry');
+  assert.equal(recorder.calls.fillText, 1, 'the outline-less glyph uses the Canvas fallback');
+  assert.deepEqual(recorder.calls.putImageData, [], 'no blank tessellated pixels are staged');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 1);
+  assert.equal(hook.glyphRasterStats.fallbackReason, 'glyph-coverage');
   assert.deepEqual(errors, []);
 });
