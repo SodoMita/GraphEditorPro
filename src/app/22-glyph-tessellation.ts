@@ -482,38 +482,129 @@
   // re-entered: rasterizeGlyphTriangles does not call back into itself).
   const glyphClipA = new Float64Array(32);
   const glyphClipB = new Float64Array(32);
+  // The current triangle's three edge halfplanes in general form: plane k is
+  // inside where glyphPlaneK[3k] * x + glyphPlaneK[3k+1] * y +
+  // glyphPlaneK[3k+2] >= 0 (the orientation sign folded in). rasterizeGlyphTriangles
+  // sets them once per triangle; glyphPixelClip reads them.
+  const glyphPlaneK = new Float64Array(9);
+  // The four corner distances of the pixel square for the single-cut fast
+  // path in glyphPixelClip (module scratch, same threading rules).
+  const glyphCornerD = new Float64Array(4);
 
-  // Exact area of the intersection between a triangle and the unit pixel square
-  // [px, px+1] x [py, py+1], by convex polygon clipping. Summing these areas
-  // over interior-disjoint triangles yields analytic antialiasing with no
-  // sampling grid and no dependency on a GPU or a canvas.
-  function glyphTrianglePixelCoverage(
-    ax: number, ay: number, bx: number, by: number, cx: number, cy: number, px: number, py: number,
-  ): number {
-    let src = glyphClipA, dst = glyphClipB;
-    src[0] = ax; src[1] = ay; src[2] = bx; src[3] = by; src[4] = cx; src[5] = cy;
-    let count = 3;
-    const minX = px, maxX = px + 1, minY = py, maxY = py + 1;
-    for (let plane = 0; plane < 4 && count > 0; plane++) {
-      let written = 0;
-      for (let i = 0; i < count; i++) {
-        const j = (i + 1) % count;
-        const x0 = src[i * 2], y0 = src[i * 2 + 1];
-        const x1 = src[j * 2], y1 = src[j * 2 + 1];
-        const d0 = plane === 0 ? x0 - minX : plane === 1 ? maxX - x0 : plane === 2 ? y0 - minY : maxY - y0;
-        const d1 = plane === 0 ? x1 - minX : plane === 1 ? maxX - x1 : plane === 2 ? y1 - minY : maxY - y1;
-        const in0 = d0 >= 0, in1 = d1 >= 0;
-        if (in0) { dst[written++] = x0; dst[written++] = y0; }
-        if (in0 !== in1) {
-          const t = d0 / (d0 - d1);
-          dst[written++] = x0 + (x1 - x0) * t;
-          dst[written++] = y0 + (y1 - y0) * t;
-        }
+  /**
+   * Exact area of the intersection between the unit pixel square
+   * [px, px+1] x [py, py+1] and the current triangle, for the pixels the fast
+   * tests in rasterizeGlyphTriangles could not decide. `cutMask` has bit k set
+   * when edge halfplane k (the ones in glyphPlaneK) cuts the square: planes
+   * that contain it whole contribute nothing and are skipped, a plane that
+   * excludes it never reaches here.
+   *
+   * When a single edge cuts — the common case for the thin trap triangles that
+   * outline glyphs are made of — the intersection is the unit square minus a
+   * corner cap bounded by that one line, and the cap is a triangle or a quad
+   * whose area follows algebraically from the four corner distances (the
+   * affine values f1/f2/f3 the caller already evaluated): no polygon is built
+   * at all. Otherwise a Sutherland–Hodgman clip of the square against the
+   * cutting planes runs, starting from the four pixel corners, whose distances
+   * cost one addition each; only vertices the clip itself creates need the
+   * general form in glyphPlaneK. Summing these areas over interior-disjoint
+   * triangles yields analytic antialiasing with no sampling grid and no
+   * dependency on a GPU or a canvas.
+   */
+  function glyphPixelClip(f1: number, f2: number, f3: number, px: number, py: number, cutMask: number): number {
+    if (cutMask === 1 || cutMask === 2 || cutMask === 4) {
+      const plane = cutMask === 1 ? 0 : cutMask === 2 ? 1 : 2;
+      const kx = glyphPlaneK[plane * 3];
+      const ky = glyphPlaneK[plane * 3 + 1];
+      const f = plane === 0 ? f1 : plane === 1 ? f2 : f3;
+      // Corner distances of the pixel square, in cyclic order.
+      const cd = glyphCornerD;
+      cd[0] = f;
+      cd[1] = f + kx;
+      cd[2] = f + kx + ky;
+      cd[3] = f + ky;
+      const o0 = cd[0] < 0, o1 = cd[1] < 0, o2 = cd[2] < 0, o3 = cd[3] < 0;
+      const nOut = (o0 ? 1 : 0) + (o1 ? 1 : 0) + (o2 ? 1 : 0) + (o3 ? 1 : 0);
+      if (nOut === 1 || nOut === 3) {
+        // A lone corner on one side of the line: the triangle between it and
+        // the two crossing points has legs along two perpendicular unit edges,
+        // so its area is half d^2 / ((dU - d)(dW - d)) over the neighbours.
+        const v = nOut === 1
+          ? (o0 ? 0 : o1 ? 1 : o2 ? 2 : 3)
+          : (o0 ? (o1 ? (o2 ? 3 : 2) : 1) : 0);
+        const dv = cd[v];
+        const du = cd[(v + 3) & 3];
+        const dw = cd[(v + 1) & 3];
+        const tri = 0.5 * dv * dv / ((du - dv) * (dw - dv));
+        const cov = nOut === 1 ? 1 - tri : tri;
+        return cov < 0 ? 0 : cov > 1 ? 1 : cov;
       }
-      count = written / 2;
+      if (nOut === 2) {
+        // Two adjacent corners outside (a line always isolates a contiguous
+        // run): the cap is the quad V1, V2, P2, P1 — in unit-edge parameters
+        // t1 (from the inside neighbour to V1) and t2 (from V2 to its inside
+        // neighbour) its area is (t2 + 1 - t1) / 2.
+        for (let i = 0; i < 4; i++) {
+          const oi = i === 0 ? o0 : i === 1 ? o1 : i === 2 ? o2 : o3;
+          const nj = (i + 1) & 3;
+          const oj = nj === 0 ? o0 : nj === 1 ? o1 : nj === 2 ? o2 : o3;
+          if (oi && oj) {
+            const dV1 = cd[i], dV2 = cd[nj];
+            const dU1 = cd[(i + 3) & 3], dU2 = cd[(i + 2) & 3];
+            const t1 = dU1 / (dU1 - dV1);
+            const t2 = dV2 / (dV2 - dU2);
+            const cov = 1 - 0.5 * (t2 + 1 - t1);
+            return cov < 0 ? 0 : cov > 1 ? 1 : cov;
+          }
+        }
+      } else if (nOut === 0) {
+        return 1;
+      } else if (nOut === 4) {
+        return 0;
+      }
+      // Fall through to the generic clip for patterns no straight line can
+      // produce; it answers correctly regardless.
+    }
+    let src = glyphClipA, dst = glyphClipB;
+    src[0] = px; src[1] = py;
+    src[2] = px + 1; src[3] = py;
+    src[4] = px + 1; src[5] = py + 1;
+    src[6] = px; src[7] = py + 1;
+    let count = 4;
+    let firstWalk = true;
+    for (let plane = 0; plane < 3; plane++) {
+      if ((cutMask & (1 << plane)) === 0) continue;
+      const kx = glyphPlaneK[plane * 3];
+      const ky = glyphPlaneK[plane * 3 + 1];
+      const k0 = glyphPlaneK[plane * 3 + 2];
+      const f = plane === 0 ? f1 : plane === 1 ? f2 : f3;
+      // The first walked plane always sees the untouched pixel square, so its
+      // corner distances are the affine offsets; later planes see the clipped
+      // polygon and evaluate the general form.
+      const fromSquare = firstWalk;
+      firstWalk = false;
+      let written = 0;
+      let ix = src[0], iy = src[1];
+      let id = fromSquare ? f : kx * ix + ky * iy + k0;
+      for (let i = 0; i < count; i++) {
+        const j = i + 1 === count ? 0 : i + 1;
+        const jx = src[j * 2], jy = src[j * 2 + 1];
+        const jd = fromSquare
+          ? f + (j === 1 ? kx : j === 2 ? kx + ky : j === 3 ? ky : 0)
+          : kx * jx + ky * jy + k0;
+        const inPrev = id >= 0, inCur = jd >= 0;
+        if (inPrev) { dst[written++] = ix; dst[written++] = iy; }
+        if (inPrev !== inCur) {
+          const t = id / (id - jd);
+          dst[written++] = ix + (jx - ix) * t;
+          dst[written++] = iy + (jy - iy) * t;
+        }
+        ix = jx; iy = jy; id = jd;
+      }
+      if (written < 6) return 0; // clipped away entirely
+      count = written >> 1;
       const swap = src; src = dst; dst = swap;
     }
-    if (count < 3) return 0;
     let area = 0;
     for (let i = 0, j = count - 1; i < count; j = i++) {
       area += src[j * 2] * src[i * 2 + 1] - src[i * 2] * src[j * 2 + 1];
@@ -528,6 +619,17 @@
    * values in [0, 1]. Contributions are summed and clamped: triangulated fill
    * regions are interior-disjoint, and stroke pieces only meet along shared
    * edges, so the sum is the exact covered area per pixel.
+   *
+   * Most pixels in a triangle's bounding box are decided without clipping:
+   * the pixel square is convex, so if all four of its corners lie inside all
+   * three edge halfplanes the square is inside the triangle (coverage 1), and
+   * if all four corners lie outside any single edge halfplane the square is
+   * disjoint from the triangle (coverage 0). The edge functions are affine in
+   * (x, y), so each corner costs a couple of additions and the row step is one
+   * subtraction per edge. Only pixels an edge actually cuts fall through to
+   * the exact clip, which reuses those same distances. Both fast paths return
+   * exactly what the clip returns (the unit square's shoelace area is exactly
+   * 1), so output is unchanged.
    */
   function rasterizeGlyphTriangles(triangles: ArrayLike<number>, width: number, height: number): Float32Array {
     const w = Math.max(0, Math.floor(width));
@@ -535,11 +637,31 @@
     const coverage = new Float32Array(w * h);
     if (!w || !h) return coverage;
     const n = triangles.length;
+    // Bounding box of every triangle actually visited: the final clamp only
+    // has to walk the pixels that could have received a contribution.
+    let clampMinX = w, clampMaxX = -1, clampMinY = h, clampMaxY = -1;
     for (let t = 0; t + 5 < n; t += 6) {
       const ax = triangles[t], ay = triangles[t + 1];
       const bx = triangles[t + 2], by = triangles[t + 3];
       const cx = triangles[t + 4], cy = triangles[t + 5];
       if (!(ax === ax && bx === bx && cx === cx && ay === ay && by === by && cy === cy)) continue;
+      const e1x = bx - ax, e1y = by - ay;
+      const e2x = cx - bx, e2y = cy - by;
+      const e3x = ax - cx, e3y = ay - cy;
+      const orient = e1x * (cy - ay) - e1y * (cx - ax);
+      if (orient === 0) continue; // zero area contributes nothing
+      // Edge function F(x, y) = ex * (y - Py) - ey * (x - Px) for the edge
+      // starting at P; a point is inside iff sign(F) matches sign(orient).
+      // Fold the sign in once so the corner tests are plain comparisons.
+      const s = orient > 0 ? 1 : -1;
+      const s1x = s * e1x, s1y = s * e1y, s1xy = s1x - s1y;
+      const s2x = s * e2x, s2y = s * e2y, s2xy = s2x - s2y;
+      const s3x = s * e3x, s3y = s * e3y, s3xy = s3x - s3y;
+      // Same three halfplanes in general form for glyphPixelClip's crossings:
+      // d(x, y) = kx * x + ky * y + k0, with kx = -ey, ky = ex.
+      glyphPlaneK[0] = -s1y; glyphPlaneK[1] = s1x; glyphPlaneK[2] = s1y * ax - s1x * ay;
+      glyphPlaneK[3] = -s2y; glyphPlaneK[4] = s2x; glyphPlaneK[5] = s2y * bx - s2x * by;
+      glyphPlaneK[6] = -s3y; glyphPlaneK[7] = s3x; glyphPlaneK[8] = s3y * cx - s3x * cy;
       let minX = ax < bx ? ax : bx; if (cx < minX) minX = cx;
       let maxX = ax > bx ? ax : bx; if (cx > maxX) maxX = cx;
       let minY = ay < by ? ay : by; if (cy < minY) minY = cy;
@@ -549,16 +671,90 @@
       const y0 = Math.max(0, Math.floor(minY));
       const x1 = Math.min(w, Math.ceil(maxX));
       const y1 = Math.min(h, Math.ceil(maxY));
+      if (x0 < clampMinX) clampMinX = x0;
+      if (x1 - 1 > clampMaxX) clampMaxX = x1 - 1;
+      if (y0 < clampMinY) clampMinY = y0;
+      if (y1 - 1 > clampMaxY) clampMaxY = y1 - 1;
+      // Per-edge inverse slope for the row x-span below. A horizontal edge
+      // constrains y rather than x and yields NaN, which the comparisons
+      // below ignore; at least two edges are non-horizontal (orient != 0), so
+      // the band is always finite.
+      const ix1 = e1y !== 0 ? e1x / e1y : NaN;
+      const ix2 = e2y !== 0 ? e2x / e2y : NaN;
+      const ix3 = e3y !== 0 ? e3x / e3y : NaN;
       for (let py = y0; py < y1; py++) {
         const row = py * w;
-        for (let px = x0; px < x1; px++) {
-          const area = glyphTrianglePixelCoverage(ax, ay, bx, by, cx, cy, px, py);
-          if (area > 0) coverage[row + px] += area;
+        // The triangle's cross-section over the row band [py, py + 1] lies
+        // between its edge lines evaluated at the band's two ends, so a pixel
+        // square outside [bandMin, bandMax] cannot overlap the triangle at
+        // all. Fat triangles iterate their whole bounding box as before;
+        // thin slivers — the trap fans that dominate outline glyphs — visit
+        // only the few pixels they actually touch.
+        let bandMin = Infinity, bandMax = -Infinity;
+        let xa = ax + (py - ay) * ix1, xb = ax + (py + 1 - ay) * ix1;
+        if (xa < bandMin) bandMin = xa; if (xa > bandMax) bandMax = xa;
+        if (xb < bandMin) bandMin = xb; if (xb > bandMax) bandMax = xb;
+        xa = bx + (py - by) * ix2; xb = bx + (py + 1 - by) * ix2;
+        if (xa < bandMin) bandMin = xa; if (xa > bandMax) bandMax = xa;
+        if (xb < bandMin) bandMin = xb; if (xb > bandMax) bandMax = xb;
+        xa = cx + (py - cy) * ix3; xb = cx + (py + 1 - cy) * ix3;
+        if (xa < bandMin) bandMin = xa; if (xa > bandMax) bandMax = xa;
+        if (xb < bandMin) bandMin = xb; if (xb > bandMax) bandMax = xb;
+        // A square [px, px+1] overlapping the band needs px >= floor(bandMin)
+        // and px < ceil(bandMax); anything else has exactly zero area.
+        let pxStart = Math.floor(bandMin); if (pxStart < x0) pxStart = x0;
+        let pxEnd = Math.ceil(bandMax); if (pxEnd > x1) pxEnd = x1;
+        if (pxStart >= pxEnd) continue;
+        // Edge functions at the row's first visited pixel; each pixel steps by -ey.
+        let f1 = s1x * (py - ay) - s1y * (pxStart - ax);
+        let f2 = s2x * (py - by) - s2y * (pxStart - bx);
+        let f3 = s3x * (py - cy) - s3y * (pxStart - cx);
+        for (let px = pxStart; px < pxEnd; px++) {
+          // Four corners of [px, px+1] x [py, py+1]: f, f-ey, f+ex, f+ex-ey.
+          let area = -1;
+          let a = f1, b = f1 - s1y, c = f1 + s1x, d = f1 + s1xy;
+          if (a < 0 && b < 0 && c < 0 && d < 0) area = 0;
+          else {
+            const in1 = a >= 0 && b >= 0 && c >= 0 && d >= 0;
+            a = f2; b = f2 - s2y; c = f2 + s2x; d = f2 + s2xy;
+            if (a < 0 && b < 0 && c < 0 && d < 0) area = 0;
+            else {
+              const in2 = a >= 0 && b >= 0 && c >= 0 && d >= 0;
+              a = f3; b = f3 - s3y; c = f3 + s3x; d = f3 + s3xy;
+              if (a < 0 && b < 0 && c < 0 && d < 0) area = 0;
+              else {
+                const in3 = a >= 0 && b >= 0 && c >= 0 && d >= 0;
+                if (in1 && in2 && in3) area = 1;
+                else {
+                  // Which edges cut the square (never: which exclude it —
+                  // those returned 0 above): the clip walks only those.
+                  area = glyphPixelClip(f1, f2, f3, px, py,
+                    (in1 ? 0 : 1) | (in2 ? 0 : 2) | (in3 ? 0 : 4));
+                }
+              }
+            }
+          }
+          coverage[row + px] += area;
+          f1 -= s1y; f2 -= s2y; f3 -= s3y;
         }
       }
     }
-    for (let i = 0; i < coverage.length; i++) if (coverage[i] > 1) coverage[i] = 1;
+    if (clampMaxX >= clampMinX) {
+      for (let py = clampMinY; py <= clampMaxY; py++) {
+        const row = py * w;
+        for (let px = clampMinX; px <= clampMaxX; px++) if (coverage[row + px] > 1) coverage[row + px] = 1;
+      }
+    }
     return coverage;
+  }
+
+  /** Concatenate per-glyph triangle chunks with a single typed-array copy. */
+  function glyphMergeTriangles(parts: Float32Array[], total: number): Float32Array {
+    if (parts.length === 1) return parts[0];
+    const out = new Float32Array(total);
+    let off = 0;
+    for (const part of parts) { out.set(part, off); off += part.length; }
+    return out;
   }
 
   /**
@@ -589,26 +785,29 @@
     if (!Number.isFinite(options.originX) || !Number.isFinite(options.originY)) return null;
     const tolerance = glyphFlattenTolerance(fontPx);
     const wantOutline = Boolean(options.outline && options.outlineWidth > 0);
-    const fillTris: number[] = [];
-    const strokeTris: number[] = [];
+    // Per-glyph chunks are merged with one typed-array copy at the end; pushing
+    // every coordinate into a JS array first would box and unbox them all.
+    const fillParts: Float32Array[] = [];
+    const strokeParts: Float32Array[] = [];
+    let fillLen = 0, strokeLen = 0;
     try {
       font.forEachGlyph(String(options.text || ''), options.originX, options.originY, fontPx, { kerning: true }, (glyph: any, gx: number, gy: number) => {
         const path = glyph.getPath(gx, gy, fontPx, undefined, font);
         const contours = flattenGlyphContours(path && path.commands, tolerance);
         if (!contours.length) return;
         const triangles = tessellateGlyphContours(contours, options.fillRule || glyphFillRuleFor(font, glyph));
-        for (let i = 0; i < triangles.length; i++) fillTris.push(triangles[i]);
+        if (triangles.length) { fillParts.push(triangles); fillLen += triangles.length; }
         if (wantOutline) {
           const stroke = tessellateGlyphStroke(contours, options.outlineWidth, tolerance);
-          for (let i = 0; i < stroke.length; i++) strokeTris.push(stroke[i]);
+          if (stroke.length) { strokeParts.push(stroke); strokeLen += stroke.length; }
         }
       });
     } catch {
       return null;
     }
-    const fillCoverage = rasterizeGlyphTriangles(Float32Array.from(fillTris), w, h);
-    const strokeCoverage = (wantOutline && strokeTris.length)
-      ? rasterizeGlyphTriangles(Float32Array.from(strokeTris), w, h)
+    const fillCoverage = rasterizeGlyphTriangles(glyphMergeTriangles(fillParts, fillLen), w, h);
+    const strokeCoverage = (wantOutline && strokeLen)
+      ? rasterizeGlyphTriangles(glyphMergeTriangles(strokeParts, strokeLen), w, h)
       : null;
     const fill = options.fill;
     const outline = (strokeCoverage && options.outline) ? options.outline : null;
