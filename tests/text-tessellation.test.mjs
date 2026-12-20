@@ -1,0 +1,595 @@
+// Tessellated glyph rendering regression suite (jsdom harness).
+//
+// The supported path (a parsed face whose outlines cover the text) must turn
+// glyph contours into triangles and rasterise them itself: no fillText(),
+// strokeText(), fill() or stroke() may produce those glyph pixels. This suite
+// proves that end to end through GlTextCache.make, checks the geometry against
+// independent reference implementations (dense curve sampling, supersampled
+// scanline fill, distance-field stroke) and pins the explicit fallback.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import {
+  buildTessFont,
+  parsedTessFont,
+  flattenReference,
+  placeReferenceContours,
+  referenceCoverage,
+  coverageDiff,
+  composeReference,
+  rgbaDiff,
+  edgeBoundErrors,
+  inkStats,
+  labelBoxLayout,
+  makeNonzeroTest,
+  makeEvenOddTest,
+} from './helpers/tess-font.mjs';
+
+const html = await readFile('index.html', 'utf8');
+const FONT_FAMILY = 'TessQA';
+
+const HOOK = `
+globalThis.__tess = {
+  flattenGlyphContours, tessellateGlyphContours, tessellateGlyphStroke,
+  rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
+  glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
+  GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
+  ensureRuntimeFont, parseRuntimeFont,
+};`;
+
+function instrumentedHtml() {
+  const at = html.lastIndexOf('})();');
+  assert.ok(at > 0, 'app script tail found');
+  const head = html.slice(0, at);
+  assert.ok(head.includes('init();'), 'test hook must land inside the app scope, after init()');
+  return head + HOOK + '\n' + html.slice(at);
+}
+
+function make2dRecorder() {
+  const calls = { fillText: 0, strokeText: 0, fill: 0, stroke: 0, measureText: 0, putImageData: [] };
+  const make = canvas => ({
+    canvas,
+    font: '',
+    textBaseline: 'middle',
+    textAlign: 'left',
+    lineJoin: 'round',
+    miterLimit: 2,
+    strokeStyle: '#000',
+    fillStyle: '#fff',
+    lineWidth: 1,
+    globalAlpha: 1,
+    measureText(text) {
+      calls.measureText++;
+      const width = String(text || '').length * 8;
+      return { width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width };
+    },
+    clearRect() {}, fillRect() {}, strokeRect() {},
+    fillText() { calls.fillText++; },
+    strokeText() { calls.strokeText++; },
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, rect() {}, clip() {},
+    arc() {}, arcTo() {}, save() {}, restore() {}, setTransform() {}, resetTransform() {},
+    translate() {}, scale() {}, rotate() {}, setLineDash() {}, drawImage() {},
+    getImageData() { return { data: new Uint8ClampedArray(4), width: 1, height: 1 }; },
+    createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
+    putImageData(img, dx, dy) {
+      calls.putImageData.push({ width: img.width, height: img.height, dx, dy, data: Uint8ClampedArray.from(img.data) });
+    },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+  });
+  return { calls, make };
+}
+
+function makeFakeGl() {
+  const calls = { texImage2D: 0, texSubImage2D: 0, createTexture: 0, deleteTexture: 0, boundAfterDelete: 0 };
+  let deleted = new Set();
+  let bound = null;
+  const gl = {
+    MAX_TEXTURE_SIZE: 0x0d33,
+    TEXTURE_2D: 0x0de1,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    getParameter(p) { return p === 0x0d33 ? 2048 : 0; },
+    createTexture() { calls.createTexture++; return { id: calls.createTexture }; },
+    bindTexture(_t, tex) { bound = tex || null; if (tex && deleted.has(tex)) calls.boundAfterDelete++; },
+    texParameteri() {},
+    pixelStorei() {},
+    texImage2D() { calls.texImage2D++; },
+    texSubImage2D() { calls.texSubImage2D++; },
+    deleteTexture(tex) { calls.deleteTexture++; if (tex) deleted.add(tex); },
+    reset() { deleted = new Set(); bound = null; },
+    get bound() { return bound; },
+  };
+  return { gl, calls };
+}
+
+async function boot() {
+  const recorder = make2dRecorder();
+  const errors = [];
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on('jsdomError', error => errors.push(error));
+  const dom = new JSDOM(instrumentedHtml(), {
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    url: 'https://offline.test/',
+    virtualConsole,
+    beforeParse(window) {
+      window.matchMedia = () => ({
+        media: '', matches: false, onchange: null,
+        addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent() { return true; },
+      });
+      window.alert = () => {};
+      window.confirm = () => true;
+      window.prompt = () => null;
+      window.URL.createObjectURL = () => 'blob:offline-test';
+      window.URL.revokeObjectURL = () => {};
+      const rect = () => ({
+        x: 0, y: 0, left: 0, top: 0, width: 1000, height: 660, right: 1000, bottom: 660, toJSON() { return this; },
+      });
+      const proto = window.Element.prototype;
+      const originalRect = proto.getBoundingClientRect;
+      proto.getBoundingClientRect = function () {
+        const id = this.id;
+        if (id === 'canvasWrap' || id === 'graphCanvas' || id === 'gridLayer' || id === 'graphGlCanvas') return rect();
+        return originalRect.call(this);
+      };
+      window.HTMLCanvasElement.prototype.getContext = function (type) {
+        if (type === '2d') return recorder.make(this);
+        return null; // no WebGL in jsdom: the app stays on its SVG backend
+      };
+    },
+  });
+  const { window } = dom;
+  await new Promise(resolve => window.setTimeout(resolve, 60));
+  await new Promise(resolve => window.setTimeout(resolve, 60));
+  assert.ok(window.__tess, 'test hook exposed by the app script');
+  assert.deepEqual(errors, [], 'app boots cleanly in jsdom');
+  const { __tess: hook } = window;
+  hook.sessionFonts.push({ family: FONT_FAMILY, weight: 400, font: null, bytes: buildTessFont().bytes, nearest: false, fontFace: null });
+  hook.runtimeParsedFonts.clear();
+  hook.runtimeFontResolution.clear();
+  const { gl, calls: glCalls } = makeFakeGl();
+  const cache = new hook.GlTextCache(gl);
+  return { dom, window, hook, cache, gl, glCalls, recorder, errors };
+}
+
+function rasterCalls(recorder) {
+  const c = recorder.calls;
+  return { fillText: c.fillText, strokeText: c.strokeText, fill: c.fill, stroke: c.stroke };
+}
+
+function resetRasterCalls(recorder) {
+  const c = recorder.calls;
+  c.fillText = 0;
+  c.strokeText = 0;
+  c.fill = 0;
+  c.stroke = 0;
+  c.putImageData.length = 0;
+}
+
+const key = name => `t:${name}|20|${FONT_FAMILY}|#ffffff|none|#000000|0|weight:400`;
+
+test('curve flattening is adaptive and stays within the raster-size tolerance', async () => {
+  const { window, hook, errors } = await boot();
+  const font = parsedTessFont();
+  const glyphs = { O: font.charToGlyph('O'), e: font.charToGlyph('e') };
+
+  for (const size of [13, 40, 200]) {
+    const tolerance = hook.glyphFlattenTolerance(size);
+    assert.ok(tolerance >= 0.05 && tolerance <= 0.3, `tolerance stays sub-pixel at ${size}px (${tolerance})`);
+    assert.ok(tolerance <= size * 0.01 + 1e-9, `tolerance scales with the raster size at ${size}px`);
+    for (const [name, glyph] of Object.entries(glyphs)) {
+      const commands = glyph.getPath(0, 0, size).commands;
+      const rings = hook.flattenGlyphContours(commands, tolerance);
+      assert.ok(rings.length >= 1, `${name}@${size} flattens to rings`);
+      // Independent dense sampler of the same commands.
+      const dense = flattenReference(commands, Math.min(tolerance, 0.01));
+      assert.ok(dense.length >= 1);
+      let worst = 0;
+      for (const denseRing of dense) {
+        for (let i = 0; i < denseRing.length; i += 2) {
+          worst = Math.max(worst, distanceToRings(rings, denseRing[i], denseRing[i + 1]));
+        }
+      }
+      assert.ok(worst <= tolerance + 1e-6, `${name}@${size} chord error ${worst.toFixed(4)} <= tolerance ${tolerance}`);
+      // Adaptive: a bigger raster resolves more of the same curve.
+      if (size === 13) window.__small = ringPoints(rings);
+      if (size === 200) {
+        assert.ok(ringPoints(rings) > window.__small * 2,
+          `${name}: ${ringPoints(rings)} points at 200px vs ${window.__small} at 13px`);
+      }
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+function ringPoints(rings) {
+  let n = 0;
+  for (const r of rings) n += r.length / 2;
+  return n;
+}
+
+function distanceToRings(rings, x, y) {
+  let best = Infinity;
+  for (const pts of rings) {
+    const n = pts.length / 2;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const ax = pts[i * 2], ay = pts[i * 2 + 1];
+      const bx = pts[j * 2], by = pts[j * 2 + 1];
+      const dx = bx - ax, dy = by - ay;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 < 1e-12 ? 0 : ((x - ax) * dx + (y - ay) * dy) / len2;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const d = Math.hypot(x - (ax + t * dx), y - (ay + t * dy));
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+function ringArea(points) {
+  let area = 0;
+  const n = points.length / 2;
+  for (let i = 0, j = n - 1; i < n; j = i++) area += points[j * 2] * points[i * 2 + 1] - points[i * 2] * points[j * 2 + 1];
+  return area / 2;
+}
+
+function triangleSoupArea(tris) {
+  let area = 0;
+  for (let i = 0; i + 5 < tris.length; i += 6) {
+    area += Math.abs((tris[i + 2] - tris[i]) * (tris[i + 5] - tris[i + 1]) - (tris[i + 4] - tris[i]) * (tris[i + 3] - tris[i + 1])) / 2;
+  }
+  return area;
+}
+
+function centroidInRings(tris, rings) {
+  let hits = 0;
+  for (let i = 0; i + 5 < tris.length; i += 6) {
+    const cx = (tris[i] + tris[i + 2] + tris[i + 4]) / 3;
+    const cy = (tris[i + 1] + tris[i + 3] + tris[i + 5]) / 3;
+    for (const ring of rings) if (makeNonzeroTest([ring])(cx, cy)) hits++;
+  }
+  return hits;
+}
+
+test('counters, holes and islands survive triangulation (O, B, e)', async () => {
+  const { hook, errors } = await boot();
+  const font = parsedTessFont();
+  const size = 60;
+  const ringsFor = name => hook.flattenGlyphContours(font.charToGlyph(name).getPath(0, 0, size).commands, hook.glyphFlattenTolerance(size));
+
+  // O: one counter — triangle area must equal outer minus counter, and no
+  // triangle may sit inside the counter (a naïve per-contour fill fails here).
+  const oRings = ringsFor('O');
+  assert.equal(oRings.length, 2, 'O has an outer ring and one counter');
+  const oTris = hook.tessellateGlyphContours(oRings, 'nonzero');
+  const oExpected = Math.abs(ringArea(oRings[0])) - Math.abs(ringArea(oRings[1]));
+  assert.ok(Math.abs(triangleSoupArea(oTris) - oExpected) / oExpected < 1e-3,
+    `O area ${triangleSoupArea(oTris).toFixed(3)} ~= outer-counter ${oExpected.toFixed(3)}`);
+  assert.equal(centroidInRings(oTris, [oRings[1]]), 0, 'no triangle centroid lies in the O counter');
+
+  // B: two counters.
+  const bRings = ringsFor('B');
+  assert.equal(bRings.length, 3, 'B has an outer ring and two counters');
+  const bTris = hook.tessellateGlyphContours(bRings, 'nonzero');
+  const bExpected = Math.abs(ringArea(bRings[0])) - Math.abs(ringArea(bRings[1])) - Math.abs(ringArea(bRings[2]));
+  // earcut's hole bridging is not exact on this outer plus two elliptical
+  // counters: one bridge triangle double-covers ~0.9px² and pokes ~0.8px² into
+  // the lower counter at fontPx 60 (0.28% of the glyph area; reproduced with
+  // earcut 2.x and 3.x, both hole orders and every start-vertex rotation).
+  // The error is sub-pixel at label sizes, so the area is asserted within 0.5%,
+  // the upper counter must stay untouched and the lower counter's centre must
+  // stay open; the pixel tests below check the rendered counters directly.
+  const bArea = triangleSoupArea(bTris);
+  assert.ok(Math.abs(bArea - bExpected) / bExpected < 0.005,
+    `B area ${bArea.toFixed(3)} ~= outer-2 counters ${bExpected.toFixed(3)} (within 0.5%)`);
+  assert.equal(centroidInRings(bTris, [bRings[1]]), 0, 'no triangle centroid lies in the upper B counter');
+  const lower = bRings[2];
+  let lx0 = Infinity, ly0 = Infinity, lx1 = -Infinity, ly1 = -Infinity;
+  for (let i = 0; i < lower.length; i += 2) {
+    lx0 = Math.min(lx0, lower[i]); lx1 = Math.max(lx1, lower[i]);
+    ly0 = Math.min(ly0, lower[i + 1]); ly1 = Math.max(ly1, lower[i + 1]);
+  }
+  const pcx = (lx0 + lx1) / 2, pcy = (ly0 + ly1) / 2, pr = 0.5;
+  const centreProbe = [pcx - pr, pcy - pr, pcx + pr, pcy - pr, pcx + pr, pcy + pr, pcx - pr, pcy + pr];
+  assert.equal(centroidInRings(bTris, [centreProbe]), 0, 'the lower B counter centre stays a hole');
+
+  // e: counter plus an island bar inside the counter (depth 2).
+  const eRings = ringsFor('e');
+  assert.equal(eRings.length, 3, 'e has an outer ring, a counter and an island');
+  const eTris = hook.tessellateGlyphContours(eRings, 'nonzero');
+  const eExpected = Math.abs(ringArea(eRings[0])) - Math.abs(ringArea(eRings[1])) + Math.abs(ringArea(eRings[2]));
+  assert.ok(Math.abs(triangleSoupArea(eTris) - eExpected) / eExpected < 1e-3,
+    `e area ${triangleSoupArea(eTris).toFixed(3)} ~= outer-counter+island ${eExpected.toFixed(3)}`);
+
+  // Fill rule: same-winding nesting is filled by non-zero and holed by even-odd.
+  const outer = [0, 0, 400, 0, 400, 400, 0, 400];
+  const innerSame = [100, 100, 300, 100, 300, 300, 100, 300]; // same direction as outer
+  assert.equal(makeNonzeroTest([outer, innerSame])(200, 200), true, 'non-zero winding counts agreeing rings');
+  assert.equal(makeEvenOddTest([outer, innerSame])(200, 200), false, 'even-odd parity empties agreeing rings');
+  const nonzeroArea = triangleSoupArea(hook.tessellateGlyphContours([outer, innerSame], 'nonzero'));
+  const evenoddArea = triangleSoupArea(hook.tessellateGlyphContours([innerSame, outer], 'evenodd'));
+  assert.ok(Math.abs(nonzeroArea - 400 * 400) / (400 * 400) < 1e-6, 'nonzero fills the inner ring when windings agree');
+  assert.ok(Math.abs(evenoddArea - (400 * 400 - 200 * 200)) / (400 * 400) < 1e-6, 'evenodd keeps it as a counter');
+  assert.equal(hook.glyphFillRuleFor({}, {}), 'nonzero', 'fonts default to the non-zero winding rule');
+  assert.equal(hook.glyphFillRuleFor({ fillRule: 'evenodd' }, {}), 'evenodd', 'an explicit face rule is honoured');
+  assert.deepEqual(errors, []);
+});
+
+test('coverage rasterisation matches an independent supersampled reference', async () => {
+  const { hook, errors } = await boot();
+  const font = parsedTessFont();
+  const width = 150, height = 80;
+  const rings = placeReferenceContours(font, 'OBe', 6, 62, 40);
+  const fillTris = hook.tessellateGlyphContours(rings, 'nonzero');
+  const fillCov = hook.rasterizeGlyphTriangles(fillTris, width, height);
+  const refFill = referenceCoverage(rings, width, height, { supersample: 8, mode: 'fill' });
+  const fillDiff = coverageDiff(fillCov, refFill);
+  assert.ok(fillDiff.mean < 0.01, `fill coverage mean error ${fillDiff.mean.toFixed(5)}`);
+  assert.equal(fillDiff.big, 0, `no pixel may be wholly wrong (worst ${fillDiff.max.toFixed(3)})`);
+
+  const strokeTris = hook.tessellateGlyphStroke(rings, 4, 0.4);
+  assert.ok(strokeTris.length > 0, 'outline mode produces stroke triangles');
+  const strokeCov = hook.rasterizeGlyphTriangles(strokeTris, width, height);
+  const refStroke = referenceCoverage(rings, width, height, { supersample: 8, mode: 'stroke', strokeWidth: 4 });
+  const strokeDiff = coverageDiff(strokeCov, refStroke);
+  assert.ok(strokeDiff.mean < 0.01, `stroke coverage mean error ${strokeDiff.mean.toFixed(5)}`);
+  assert.equal(strokeDiff.big, 0, `no pixel may be wholly wrong (worst ${strokeDiff.max.toFixed(3)})`);
+  assert.deepEqual(errors, []);
+});
+
+test('GlTextCache rasterises supported text through tessellation, never Canvas text/path APIs', async () => {
+  const { hook, cache, recorder, glCalls, errors } = await boot();
+  const font = parsedTessFont();
+  const text = 'OBe';
+  const fontPx = 24;
+  const box = labelBoxLayout(font, text, fontPx, 0);
+  const fill = [255, 255, 255, 255];
+  const stroke = [2, 6, 23, 255];
+
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('tess'), text, fontPx, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(entry, 'atlas entry produced');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 },
+    'the supported path never calls Canvas text or path rasterisation');
+  assert.equal(recorder.calls.putImageData.length, 1, 'pixels staged once with putImageData');
+  const shot = recorder.calls.putImageData[0];
+  assert.equal(shot.width, box.w, 'box width matches the layout formula');
+  assert.equal(shot.height, box.h, 'box height matches the layout formula');
+  assert.equal(hook.glyphRasterStats.tessellated, 1, 'tessellated counter incremented');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 0, 'no fallback on the supported path');
+
+  // Pixel comparison against the independent reference pipeline.
+  const rings = placeReferenceContours(font, text, box.originX, box.baseline, fontPx);
+  const refFill = referenceCoverage(rings, box.w, box.h, { supersample: 8 });
+  const expected = composeReference(refFill, null, fill, null);
+  const diff = rgbaDiff(shot.data, expected);
+  assert.ok(diff.mean < 4, `rendered pixels match the reference (mean ${diff.mean.toFixed(2)}/255, worst ${diff.max})`);
+  const structural = edgeBoundErrors(shot.data, expected, box.w, box.h, 64);
+  assert.equal(structural.offEdge, 0,
+    `every large difference sits on an antialiased edge, none in the interior (${JSON.stringify(structural)})`);
+
+  // Counters are really holes in the rendered pixels: the O counter centre is
+  // transparent, the ring around it is solid.
+  const o = inkStats(shot.data, shot.width, shot.height);
+  assert.ok(o.ink > 300, `glyph ink present (${o.ink}px)`);
+  const probe = (x, y) => shot.data[(y * shot.width + x) * 4 + 3];
+  // Walk the first glyph's box: centre of the O counter is transparent while
+  // the ring either side of it is opaque.
+  const oCx = Math.round(box.originX + 330 / 1000 * fontPx);
+  const oCy = Math.round(box.baseline - 360 / 1000 * fontPx);
+  assert.ok(probe(oCx, oCy) < 30, `O counter centre is a hole (alpha ${probe(oCx, oCy)})`);
+  let ringAlpha = 0;
+  for (let dx = -1; dx <= 1; dx++) ringAlpha = Math.max(ringAlpha, probe(oCx + Math.round(0.22 * fontPx) + dx, oCy));
+  assert.ok(ringAlpha > 200, `O ring is solid (alpha ${ringAlpha})`);
+
+  // Texture upload: flush() pushes the atlas page to WebGL (a page that is
+  // already resident is refreshed with texSubImage2D rather than texImage2D).
+  const before = glCalls.texImage2D + glCalls.texSubImage2D;
+  cache.flush();
+  const after = glCalls.texImage2D + glCalls.texSubImage2D;
+  assert.ok(after > before, `atlas flush uploads the staged pixels as a texture (+${after - before} uploads)`);
+  assert.deepEqual(errors, []);
+});
+
+test('advances, kerning and placement come from the face itself', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const font = parsedTessFont();
+  const text = 'AVI';
+  const fontPx = 22;
+
+  resetRasterCalls(recorder);
+  const unkerned = cache.make(key('av1'), text, fontPx, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(unkerned);
+  const parsed = hook.runtimeParsedFonts.get(`${FONT_FAMILY.toLowerCase()}:400`);
+  assert.ok(parsed, 'the app parsed the fixture face');
+  assert.equal(unkerned.textW, Math.ceil(parsed.getAdvanceWidth(text, fontPx, { kerning: true })),
+    'text width is the kerning-aware advance');
+
+  // Inject a real A→V kern pair into the face the app holds, then re-rasterise
+  // under a fresh cache key: the box must shrink and the V must move left.
+  parsed.kerningPairs = { '2,3': -80 };
+  const kerned = cache.make(key('av2'), text, fontPx, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(kerned);
+  assert.equal(kerned.textW, Math.ceil(parsed.getAdvanceWidth(text, fontPx, { kerning: true })));
+  assert.ok(kerned.textW < unkerned.textW, `kerning narrows the run (${unkerned.textW} -> ${kerned.textW})`);
+
+  const box = labelBoxLayout(parsed, text, fontPx, 0);
+  const rings = placeReferenceContours(parsed, text, box.originX, box.baseline, fontPx);
+  const expected = composeReference(referenceCoverage(rings, box.w, box.h, { supersample: 8 }), null, [255, 255, 255, 255], null);
+  const shot = recorder.calls.putImageData[recorder.calls.putImageData.length - 1];
+  assert.equal(shot.width, box.w);
+  const diff = rgbaDiff(shot.data, expected);
+  assert.ok(diff.mean < 4, `kerned placement matches the reference (mean ${diff.mean.toFixed(2)})`);
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
+  assert.deepEqual(errors, []);
+});
+
+test('outline mode strokes from geometry without Canvas stroke APIs', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const font = parsedTessFont();
+  const text = 'OB';
+  const fontPx = 26;
+  const outlineWidth = 3;
+  const box = labelBoxLayout(font, text, fontPx, outlineWidth);
+  const fill = [248, 250, 252, 255];
+  const outline = [2, 6, 23, 255];
+
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('outline'), text, fontPx, FONT_FAMILY, '#f8fafc', 'outline', '#020617', outlineWidth, 400);
+  assert.ok(entry);
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 },
+    'outline mode never calls stroke()/strokeText()');
+  const shot = recorder.calls.putImageData[0];
+  assert.equal(shot.width, box.w);
+  assert.equal(shot.height, box.h);
+
+  const rings = placeReferenceContours(font, text, box.originX, box.baseline, fontPx);
+  const refFill = referenceCoverage(rings, box.w, box.h, { supersample: 8 });
+  const refStroke = referenceCoverage(rings, box.w, box.h, { supersample: 8, mode: 'stroke', strokeWidth: outlineWidth });
+  const expected = composeReference(refFill, refStroke, fill, outline);
+  const diff = rgbaDiff(shot.data, expected);
+  assert.ok(diff.mean < 5, `outlined pixels match the reference (mean ${diff.mean.toFixed(2)}/255)`);
+  const structural = edgeBoundErrors(shot.data, expected, box.w, box.h, 72);
+  assert.equal(structural.offEdge, 0, `outlined differences are edge-only (${JSON.stringify(structural)})`);
+
+  // The outline really surrounds the glyph: outline-coloured pixels exist
+  // outside the bare fill silhouette, and the fill still covers the body.
+  const alphaAt = (x, y) => shot.data[(y * shot.width + x) * 4 + 3];
+  const rgbAt = (x, y) => [shot.data[(y * shot.width + x) * 4], shot.data[(y * shot.width + x) * 4 + 1], shot.data[(y * shot.width + x) * 4 + 2]];
+  const bare = inkStats(composeReference(refFill, null, fill, null), box.w, box.h);
+  const withOutline = inkStats(shot.data, box.w, box.h);
+  assert.ok(withOutline.ink > bare.ink * 1.15, `outline adds ink (${bare.ink} -> ${withOutline.ink})`);
+  const dark = { n: 0 };
+  for (let i = 0; i < shot.data.length; i += 4) {
+    if (shot.data[i + 3] > 120 && shot.data[i] < 60 && shot.data[i + 1] < 70) dark.n++;
+  }
+  assert.ok(dark.n > 100, `outline colour present (${dark.n}px)`);
+  assert.ok(alphaAt(0, 0) === 0);
+  assert.ok(rgbAt(0, 0)[0] === 0);
+  assert.deepEqual(errors, []);
+});
+
+test('DPR and zoom scale the tessellated raster (sharper, larger geometry)', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const font = parsedTessFont();
+  const text = 'OI';
+  resetRasterCalls(recorder);
+
+  const small = cache.make(key('dpr1'), text, 14, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  const large = cache.make(key('dpr2'), text, 28, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(small && large);
+  const [shotSmall, shotLarge] = recorder.calls.putImageData;
+  const inkSmall = inkStats(shotSmall.data, shotSmall.width, shotSmall.height);
+  const inkLarge = inkStats(shotLarge.data, shotLarge.width, shotLarge.height);
+
+  // 2x device pixel ratio: the box, the ink and the glyph extents double.
+  assert.ok(Math.abs(large.w - small.w * 2) <= 4, `box width scales with DPR (${small.w} -> ${large.w})`);
+  assert.ok(Math.abs(large.h - small.h * 2) <= 4, `box height scales with DPR (${small.h} -> ${large.h})`);
+  assert.ok(inkLarge.w > inkSmall.w * 1.8, `ink width scales (${inkSmall.w} -> ${inkLarge.w})`);
+  assert.ok(inkLarge.ink > inkSmall.ink * 2.5, ` ink area scales with the square of DPR (${inkSmall.ink} -> ${inkLarge.ink})`);
+
+  // Zoom: the same face at a larger raster size resolves the same shape.
+  const zoomed = cache.make(key('zoom'), 'O', 64, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(zoomed);
+  const shotZoom = recorder.calls.putImageData[recorder.calls.putImageData.length - 1];
+  const inkZoom = inkStats(shotZoom.data, shotZoom.width, shotZoom.height);
+  const zbox = labelBoxLayout(font, 'O', 64, 0);
+  assert.equal(shotZoom.width, zbox.w);
+  assert.equal(shotZoom.height, zbox.h);
+  const oRing = placeReferenceContours(font, 'O', zbox.originX, zbox.baseline, 64);
+  const refZoom = composeReference(referenceCoverage(oRing, shotZoom.width, shotZoom.height, { supersample: 8 }), null, [255, 255, 255, 255], null);
+  const zoomDiff = rgbaDiff(shotZoom.data, refZoom);
+  assert.ok(zoomDiff.mean < 4, `zoomed raster still matches the reference (mean ${zoomDiff.mean.toFixed(2)})`);
+  assert.equal(edgeBoundErrors(shotZoom.data, refZoom, shotZoom.width, shotZoom.height, 64).offEdge, 0, 'zoomed differences are edge-only');
+  assert.ok(inkZoom.ink > inkLarge.ink, 'zooming in grows the ink');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
+  assert.deepEqual(errors, []);
+});
+
+test('fallback is explicit and limited to faces without obtainable outlines', async () => {
+  const { hook, cache, recorder, errors } = await boot();
+
+  // 1. No session face for the family at all.
+  resetRasterCalls(recorder);
+  const unknown = cache.make(key('noface'), 'Hello', 18, 'Inter', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(unknown, 'fallback still produces an atlas entry');
+  assert.equal(recorder.calls.fillText, 1, 'Canvas fillText is the documented fallback');
+  assert.deepEqual(recorder.calls.putImageData, [], 'no tessellated pixels on the fallback');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 1);
+  assert.equal(hook.glyphRasterStats.fallbackReason, 'no-font-face');
+
+  // 2. A face opentype.js cannot read (WOFF2-shaped bytes) falls back too.
+  hook.sessionFonts.push({ family: 'BrokenQA', weight: 400, font: null, bytes: new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]).buffer, nearest: false, fontFace: null });
+  resetRasterCalls(recorder);
+  const broken = cache.make(key('broken'), 'Hello', 18, 'BrokenQA', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(broken);
+  assert.equal(recorder.calls.fillText, 1, 'unparseable face uses the Canvas fallback');
+  assert.equal(hook.glyphRasterStats.fallbackReason, 'face-not-parseable');
+
+  // 3. Glyphs the face does not cover (no .notdef substitution) fall back.
+  resetRasterCalls(recorder);
+  const missing = cache.make(key('coverage'), 'Ω', 18, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(missing);
+  assert.equal(recorder.calls.fillText, 1, 'uncovered glyph uses the Canvas fallback');
+  assert.ok(['no-font-face', 'glyph-coverage'].includes(hook.glyphRasterStats.fallbackReason));
+
+  // The supported path is unaffected by any of this.
+  resetRasterCalls(recorder);
+  cache.make(key('after'), 'OBe', 18, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
+  assert.equal(hook.glyphRasterStats.tessellated, 1);
+  assert.deepEqual(errors, []);
+});
+
+test('atlas lifecycle: cached entries are reused, flushed, and cleaned up', async () => {
+  const { hook, cache, recorder, glCalls, errors } = await boot();
+  const k = key('lifecycle');
+
+  resetRasterCalls(recorder);
+  const first = cache.make(k, 'OBe', 20, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(first);
+  assert.equal(recorder.calls.putImageData.length, 1);
+  const generationAfterCreate = cache.generation;
+
+  // Reuse: the same key returns the cached texture without re-rasterising.
+  const second = cache.make(k, 'OBe', 20, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.equal(second, first, 'identical key returns the cached entry');
+  assert.equal(recorder.calls.putImageData.length, 1, 'no re-raster for a cached key');
+  assert.equal(cache.map.size, 1);
+
+  // Flush uploads the dirty atlas page exactly once.
+  cache.flush();
+  assert.ok(glCalls.texImage2D >= 1, 'flush uploads the atlas page');
+  const uploaded = glCalls.texImage2D;
+  cache.flush();
+  assert.equal(glCalls.texImage2D, uploaded, 'clean pages are not re-uploaded');
+
+  // Cleanup: clear() deletes the GL textures and bumps the generation, and a
+  // later make() re-rasterises into a fresh page.
+  const textures = glCalls.createTexture;
+  assert.ok(textures >= 1, 'atlas page texture exists');
+  cache.clear();
+  assert.equal(cache.map.size, 0, 'cache emptied');
+  assert.ok(glCalls.deleteTexture >= textures, `page textures deleted (${glCalls.deleteTexture}/${textures})`);
+  assert.ok(cache.generation > generationAfterCreate, 'generation bumps so label pools invalidate');
+  assert.equal(glCalls.boundAfterDelete, 0, 'never binds a deleted texture');
+
+  resetRasterCalls(recorder);
+  const third = cache.make(k, 'OBe', 20, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(third && third !== first, 'a new entry after cleanup');
+  assert.equal(recorder.calls.putImageData.length, 1, 're-rasterised after cleanup');
+  assert.equal(hook.glyphRasterStats.tessellated, 2);
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
+  assert.deepEqual(errors, []);
+});

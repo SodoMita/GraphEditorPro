@@ -435,16 +435,19 @@
       return name ? JSON.stringify(name) : 'sans-serif';
     }).join(', ');
   }
-  function fontHasOnlyStraightGlyphs(font: any, text: string): boolean {
-    if (!/^[\x20-\x7e]*$/.test(text)) return false;
-    const glyphs = font.stringToGlyphs(text);
-    if (!glyphs.length) return false;
+  // The tessellated glyph path needs a face we parsed ourselves (opentype.js
+  // reads TTF/OTF/WOFF but not WOFF2) whose outlines cover every glyph in the
+  // string. Returns null when usable, otherwise the explicit fallback reason.
+  function fontOutlineProblem(font: any, text: string): string | null {
+    if (!font || typeof font.forEachGlyph !== 'function' || typeof font.getAdvanceWidth !== 'function') return 'face-metrics';
+    if (!(Number(font.unitsPerEm) > 0) || !Number.isFinite(Number(font.ascender)) || !Number.isFinite(Number(font.descender))) return 'face-metrics';
+    let glyphs: any[] = [];
+    try { glyphs = font.stringToGlyphs(String(text || '')); } catch { return 'glyph-coverage'; }
+    if (String(text || '').length && !glyphs.length) return 'glyph-coverage';
     for (const glyph of glyphs) {
-      if (!glyph || glyph.index === 0) return false;
-      const commands = glyph.path?.commands || [];
-      for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') return false;
+      if (!glyph || glyph.index === 0 || typeof glyph.getPath !== 'function') return 'glyph-coverage';
     }
-    return true;
+    return null;
   }
   function nearestSamplingFace(font: any): boolean {
     if (!font || font.numGlyphs > 4096 || !Number.isFinite(font.tables?.head?.lowestRecPPEM) || font.tables.head.lowestRecPPEM < 6) return false;
@@ -665,30 +668,9 @@
       }
     });
   }
-  function renderStraightFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
-    let hasPath = false;
-    ctx.beginPath();
-    const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number, size: number) => {
-      const path = glyph.getPath(glyphX, glyphY, size, undefined, font);
-      for (const command of path.commands) {
-        if (command.type === 'M') ctx.moveTo(command.x, command.y);
-        else if (command.type === 'L') { ctx.lineTo(command.x, command.y); hasPath = true; }
-        else if (command.type === 'Z') ctx.closePath();
-        else throw new Error('Curved outline is not eligible for the polygon text path');
-      }
-    });
-    if (hasPath) {
-      if (outlineWidth > 0) {
-        ctx.lineJoin = 'round';
-        ctx.miterLimit = 2;
-        ctx.strokeStyle = outlineColor || '#020617';
-        ctx.lineWidth = outlineWidth;
-        ctx.stroke();
-      }
-      ctx.fill();
-    }
-    return endX - x;
-  }
+  // NOTE: glyph rasterisation moved to src/app/22-glyph-tessellation.ts.
+  // Supported faces are flattened, triangulated and coverage-rasterised there;
+  // the browser's text/path rasteriser is only the explicit fallback.
 
   type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; u0: number; v0: number; u1: number; v1: number; key: string; lastUse: number; standalone?: boolean; };
   type TextAtlasPage = {
@@ -872,22 +854,75 @@
       const ctx = this.ctx;
       const record = ensureRuntimeFont(fontFamily, weight, text);
       const parsed = record ? parseRuntimeFont(record) : null;
-      const vectorFastPath = Boolean(parsed && fontHasOnlyStraightGlyphs(parsed, text));
+      // Supported path: a face we parsed ourselves whose outlines cover every
+      // glyph. Anything else takes the explicit Canvas fallback below, with the
+      // reason recorded in glyphRasterStats.fallbackReason so the fallback
+      // stays visible and bounded instead of silent.
+      const outlineProblem = parsed ? fontOutlineProblem(parsed, text) : null;
+      const tessFont = parsed && !outlineProblem ? parsed : null;
+      if (!tessFont) glyphFallback(!parsed ? (record ? 'face-not-parseable' : 'no-font-face') : (outlineProblem || 'glyph-coverage'));
       const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
       const font = `${weight} ${fontPx}px ${family}`;
-      ctx.font = font;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      const metrics = ctx.measureText(text);
-      const vectorWidth = vectorFastPath ? parsed.getAdvanceWidth(text, fontPx, { kerning: true }) : 0;
-      const textW = Math.ceil(Math.max(1, vectorFastPath ? vectorWidth : ((metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6)));
-      const overhang = vectorFastPath ? Math.ceil(fontPx * 0.35) : Math.max(metrics.actualBoundingBoxLeft || 0, (metrics.actualBoundingBoxRight || 0) - textW);
+      let metrics: TextMetrics | null = null;
+      if (!tessFont) {
+        ctx.font = font;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        metrics = ctx.measureText(text);
+      }
+      // Advances and kerning come from the face itself on the supported path,
+      // exactly as the previous vector path did, so placement is unchanged.
+      const textW = Math.ceil(Math.max(1, tessFont
+        ? tessFont.getAdvanceWidth(text, fontPx, { kerning: true })
+        : ((metrics && typeof metrics.width === 'number') ? metrics.width : text.length * fontPx * 0.6)));
+      const overhang = tessFont
+        ? Math.ceil(fontPx * 0.35)
+        : Math.max((metrics && metrics.actualBoundingBoxLeft) || 0, ((metrics && metrics.actualBoundingBoxRight) || 0) - textW);
       const pad = Math.ceil(Math.max(2, overhang + outlineWidthPx * 1.5 + fontPx * 0.2));
       const w = Math.max(2, textW + pad * 2);
       const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
       const nearest = Boolean(record?.nearest);
+      const wantOutline = outlineMode === 'outline' && outlineWidthPx > 0;
+
+      // Tessellated pixels for this box: contours -> triangles -> analytic
+      // coverage -> RGBA. Null means the Canvas fallback paints below.
+      let tessPixels: GlyphRasterPixels | null = null;
+      if (tessFont) {
+        const baseline = h / 2 + ((tessFont.ascender + tessFont.descender) / 2) * fontPx / tessFont.unitsPerEm;
+        if (Number.isFinite(baseline)) {
+          const toRgba255 = (value: string, fallbackColor: string): [number, number, number, number] => {
+            const c = parseCssColorToRgba(value, fallbackColor);
+            return [c[0] * 255, c[1] * 255, c[2] * 255, c[3] * 255];
+          };
+          tessPixels = rasterizeTessellatedGlyphText({
+            font: tessFont,
+            text,
+            fontPx,
+            width: w,
+            height: h,
+            originX: pad,
+            originY: baseline,
+            fill: toRgba255(color || '#f8fafc', '#f8fafc'),
+            outline: wantOutline ? toRgba255(outlineColor || '#020617', '#020617') : null,
+            outlineWidth: wantOutline ? outlineWidthPx : 0,
+          });
+        }
+        if (!tessPixels) glyphFallback('tessellate-failed');
+      }
+      // Staging only: the pixels were produced by the tessellation rasteriser,
+      // putImageData merely copies them into the atlas/standalone backing store
+      // that flush() uploads to WebGL.
+      const blitTessellated = (c2: CanvasRenderingContext2D, absX: number, absY: number): boolean => {
+        if (!tessPixels) return false;
+        const image = glyphImageData(c2, tessPixels.data, tessPixels.width, tessPixels.height);
+        if (!image) { glyphFallback('pixel-staging'); return false; }
+        c2.putImageData(image, absX, absY);
+        glyphRasterStats.tessellated++;
+        return true;
+      };
 
       const paintGlyph = (c2: CanvasRenderingContext2D) => {
+        // Explicit fallback for faces without obtainable outlines only.
         c2.font = font;
         c2.textBaseline = 'middle';
         c2.textAlign = 'left';
@@ -895,19 +930,15 @@
         const y = h / 2;
         if (outlineMode === 'plate') {
           // plate drawn as geometry behind text
-        } else if (outlineMode === 'outline' && outlineWidthPx > 0) {
+        } else if (wantOutline) {
           c2.lineJoin = 'round';
           c2.miterLimit = 2;
           c2.strokeStyle = outlineColor || '#020617';
           c2.lineWidth = outlineWidthPx;
-          if (!vectorFastPath) c2.strokeText(text, x, y);
+          c2.strokeText(text, x, y);
         }
         c2.fillStyle = color || '#f8fafc';
-        if (vectorFastPath) {
-          const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
-          try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
-          catch { c2.fillText(text, x, y); }
-        } else c2.fillText(text, x, y);
+        c2.fillText(text, x, y);
       };
 
       const slot = (w <= 512 && h <= 256) ? this.alloc(w, h, nearest) : null;
@@ -916,11 +947,13 @@
         p.ctx.save();
         p.ctx.setTransform(1, 0, 0, 1, 0, 0);
         p.ctx.clearRect(ox - 2, oy - 2, w + 4, h + 4);
-        p.ctx.beginPath();
-        p.ctx.rect(ox, oy, w, h);
-        p.ctx.clip();
-        p.ctx.translate(ox, oy);
-        paintGlyph(p.ctx);
+        if (!blitTessellated(p.ctx, ox, oy)) {
+          p.ctx.beginPath();
+          p.ctx.rect(ox, oy, w, h);
+          p.ctx.clip();
+          p.ctx.translate(ox, oy);
+          paintGlyph(p.ctx);
+        }
         p.ctx.restore();
         this.markDirty(p, ox - 2, oy - 2, w + 4, h + 4);
         const entry: TextTex = {
@@ -940,7 +973,7 @@
       const c2 = sc.getContext('2d');
       if (!c2) return null;
       c2.clearRect(0, 0, w, h);
-      paintGlyph(c2);
+      if (!blitTessellated(c2, 0, 0)) paintGlyph(c2);
       const gl = this.gl;
       const tex = gl.createTexture();
       if (!tex) return null;
