@@ -435,16 +435,65 @@
       return name ? JSON.stringify(name) : 'sans-serif';
     }).join(', ');
   }
+  type RuntimeGlyphMesh = { commands: Array<{ type: string; x?: number; y?: number }>; straight: boolean };
+  const runtimeGlyphMeshes = new WeakMap<object, Map<number, RuntimeGlyphMesh>>();
+  function runtimeGlyphMesh(font: any, glyph: any): RuntimeGlyphMesh {
+    let meshes = runtimeGlyphMeshes.get(font);
+    if (!meshes) { meshes = new Map(); runtimeGlyphMeshes.set(font, meshes); }
+    const index = Number(glyph?.index);
+    const cached = meshes.get(index);
+    if (cached) return cached;
+    const commands = glyph?.path?.commands || [];
+    let straight = true;
+    for (const command of commands) {
+      if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') straight = false;
+    }
+    const mesh = { commands, straight };
+    meshes.set(index, mesh);
+    return mesh;
+  }
+  function prepareRuntimeFontGlyphMeshes(font: any, texts: string[] = []): void {
+    if (!font || !font.glyphs || runtimeGlyphMeshes.has(font)) return;
+    const meshes = new Map<number, RuntimeGlyphMesh>();
+    runtimeGlyphMeshes.set(font, meshes);
+    const glyphs = new Map<number, any>();
+    for (const text of texts.slice(0, 384)) {
+      for (const glyph of font.stringToGlyphs(String(text || ''))) {
+        const index = Number(glyph?.index);
+        if (glyph && index > 0 && !glyphs.has(index)) glyphs.set(index, glyph);
+        if (glyphs.size >= 4096) break;
+      }
+      if (glyphs.size >= 4096) break;
+    }
+    const pending = [...glyphs.values()];
+    let index = 0;
+    const batch = () => {
+      const end = Math.min(pending.length, index + 192);
+      for (; index < end; index++) runtimeGlyphMesh(font, pending[index]);
+      if (index < pending.length) setTimeout(batch, 0);
+    };
+    if (pending.length) setTimeout(batch, 0);
+  }
+  function runtimeFontWarmupTexts(): string[] {
+    const texts: string[] = [];
+    for (const node of (state.nodes || []).slice(0, 256)) if (node.label) texts.push(String(node.label));
+    for (const edge of (state.edges || []).slice(0, 128)) {
+      if (edge.label) texts.push(String(edge.label));
+      if (edge.weight != null) texts.push(String(edge.weight));
+    }
+    return texts;
+  }
   function fontHasOnlyStraightGlyphs(font: any, text: string): boolean {
     if (!/^[\x20-\x7e]*$/.test(text)) return false;
     const glyphs = font.stringToGlyphs(text);
     if (!glyphs.length) return false;
     for (const glyph of glyphs) {
-      if (!glyph || glyph.index === 0) return false;
-      const commands = glyph.path?.commands || [];
-      for (const command of commands) if (command.type !== 'M' && command.type !== 'L' && command.type !== 'Z') return false;
+      if (!glyph || glyph.index === 0 || !runtimeGlyphMesh(font, glyph).straight) return false;
     }
     return true;
+  }
+  function textRasterSize(px: number): number {
+    return px <= 32 ? Math.max(6, Math.round(px / 2) * 2) : px;
   }
   function nearestSamplingFace(font: any): boolean {
     if (!font || font.numGlyphs > 4096 || !Number.isFinite(font.tables?.head?.lowestRecPPEM) || font.tables.head.lowestRecPPEM < 6) return false;
@@ -470,7 +519,6 @@
     if (runtimeParsedFonts.has(id)) {
       const cached = runtimeParsedFonts.get(id) || null;
       record.font = cached;
-      if (cached) record.nearest = nearestSamplingFace(cached);
       return cached;
     }
     try {
@@ -653,6 +701,10 @@
         }
         sessionFonts.push(record);
         runtimeFontResolution.clear(); runtimeParsedFonts.clear();
+        if (parsed) {
+          runtimeParsedFonts.set(`${family.toLowerCase()}:${weight}`, parsed);
+          prepareRuntimeFontGlyphMeshes(parsed, runtimeFontWarmupTexts());
+        }
         renderSessionFontList();
         renderAvailableFontList();
         if (typeof populateStyleSelects === 'function') populateStyleSelects();
@@ -665,14 +717,15 @@
       }
     });
   }
-  function renderStraightFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
+  function renderCachedFontText(ctx: CanvasRenderingContext2D, font: any, text: string, fontPx: number, x: number, baseline: number, outlineColor: string, outlineWidth: number): number {
     let hasPath = false;
+    const scale = fontPx / font.unitsPerEm;
     ctx.beginPath();
-    const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number, size: number) => {
-      const path = glyph.getPath(glyphX, glyphY, size, undefined, font);
-      for (const command of path.commands) {
-        if (command.type === 'M') ctx.moveTo(command.x, command.y);
-        else if (command.type === 'L') { ctx.lineTo(command.x, command.y); hasPath = true; }
+    const endX = font.forEachGlyph(text, x, baseline, fontPx, { kerning: true }, (glyph: any, glyphX: number, glyphY: number) => {
+      const mesh = runtimeGlyphMesh(font, glyph);
+      for (const command of mesh.commands) {
+        if (command.type === 'M') ctx.moveTo(glyphX + Number(command.x || 0) * scale, glyphY - Number(command.y || 0) * scale);
+        else if (command.type === 'L') { ctx.lineTo(glyphX + Number(command.x || 0) * scale, glyphY - Number(command.y || 0) * scale); hasPath = true; }
         else if (command.type === 'Z') ctx.closePath();
         else throw new Error('Curved outline is not eligible for the polygon text path');
       }
@@ -905,7 +958,7 @@
         c2.fillStyle = color || '#f8fafc';
         if (vectorFastPath) {
           const baseline = y + ((parsed.ascender + parsed.descender) / 2) * fontPx / parsed.unitsPerEm;
-          try { renderStraightFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
+          try { renderCachedFontText(c2, parsed, text, fontPx, x, baseline, outlineColor, outlineMode === 'outline' ? outlineWidthPx : 0); }
           catch { c2.fillText(text, x, y); }
         } else c2.fillText(text, x, y);
       };
@@ -2534,7 +2587,7 @@
     const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
-    const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
+    const fontPxRaster = textRasterSize(Math.max(6, Math.round(fontSizeScreen * dpr)));
     const fontFamily = v.labelFont || 'Inter, sans-serif';
     const labelColor = v.labelColor || '#f8fafc';
     const outlineWRS = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * inv;
@@ -3070,7 +3123,7 @@
     const labelColor = v.labelColor || '#dbeafe';
     const outlineWScreen = labelOutlineThickness(outlineConf, v.labelSize || 12) * m.scale;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
-    const fontPxRaster = Math.max(6, Math.round(fontSizeCss * dpr));
+    const fontPxRaster = textRasterSize(Math.max(6, Math.round(fontSizeCss * dpr)));
     const outlineWRaster = outlineWScreen * dpr;
     if (outlineConf.mode === 'plate') {
       const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
@@ -3093,7 +3146,7 @@
     const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
-    const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
+    const fontPxRaster = textRasterSize(Math.max(6, Math.round(fontSizeScreen * dpr)));
     const fontFamily = v.labelFont || 'Inter, sans-serif';
     const labelColor = v.labelColor || '#f8fafc';
     const outlineWRaster = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * dpr;
