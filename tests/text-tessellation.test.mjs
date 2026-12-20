@@ -39,6 +39,7 @@ globalThis.__tess = {
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
   GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
   ensureRuntimeFont, parseRuntimeFont, parseColorFont,
+  glyphGradientAt, glyphColorLineAt, invertGlyphMatrix, transformGlyphCommands,
 };`;
 
 function instrumentedHtml() {
@@ -713,6 +714,57 @@ test('glyphs with no obtainable outline (bitmap-emoji faces) fall back instead o
   assert.deepEqual(errors, []);
 });
 
+// COLRv1 end-to-end: the fontsource Noto Color Emoji subsets ship a v1 paint
+// DAG (paint graph with transforms and gradients, empty base glyphs), and the
+// package is a devDependency — so unlike the /tmp OpenMoji font below, this
+// test runs in CI too.
+const NOTO_V1_SUBSET = 'node_modules/@fontsource/noto-color-emoji/files/noto-color-emoji-9-400-normal.woff';
+test('a real COLRv1 face (Noto Color Emoji subset) flattens its paint graph and triangulates it', { skip: !existsSync(NOTO_V1_SUBSET) }, async () => {
+  const { hook, cache, recorder, errors } = await boot();
+  const bytes = readFileSync(NOTO_V1_SUBSET);
+  hook.sessionFonts.push({ family: 'NotoEmojiV1', weight: 400, font: null, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), nearest: false, fontFace: null });
+
+  const emoji = String.fromCodePoint(0x1f600);
+  resetRasterCalls(recorder);
+  const entry = cache.make(key('notov1'), emoji, 48, 'NotoEmojiV1', '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(entry, 'v1 colour face produces an atlas entry');
+  assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 }, 'paint graph rasterises through triangles');
+  assert.equal(hook.glyphRasterStats.canvasFallback, 0, 'the empty base glyph passes the gate via its layer outlines');
+  const shot = recorder.calls.putImageData.at(-1);
+  assert.ok(shot && shot.width > 0, 'a rasterised label');
+
+  const parsed = hook.runtimeParsedFonts.get('notoemojiv1:400');
+  assert.ok(parsed, 'face parsed once');
+  const map = parsed.__gepColor;
+  assert.ok(map && typeof map.get === 'function' && map.size > 0, 'v1 paint graphs attached');
+  const layers = map.get(parsed.charToGlyphIndex(emoji));
+  assert.ok(layers && layers.length >= 5, `paint graph flattened to ${layers?.length ?? 0} layer items`);
+  assert.ok(layers.some(l => l.grad), 'gradient paints survived flattening');
+  assert.ok(layers.some(l => l.m), 'paint transforms survived flattening');
+
+  // Multi-coloured ink, with at least one flat palette colour present
+  // verbatim — layered colour, not one tint of the fill.
+  let ink = 0, colourful = 0, yellow = 0;
+  const solids = layers.filter(l => l.r !== undefined).slice(0, 6);
+  const hits = solids.map(() => 0);
+  for (let i = 0; i < shot.data.length; i += 4) {
+    const r = shot.data[i], g = shot.data[i + 1], b = shot.data[i + 2];
+    if (shot.data[i + 3] < 8) continue;
+    ink++;
+    if (Math.max(r, g, b) - Math.min(r, g, b) > 60) colourful++;
+    // the radial-gradient face disc — the first layer, under a paint transform
+    if (r > 190 && g > 130 && g < 220 && b < 90) yellow++;
+    solids.forEach((l, k) => {
+      if (Math.abs(r - l.r) < 40 && Math.abs(g - l.g) < 40 && Math.abs(b - l.b) < 40) hits[k]++;
+    });
+  }
+  assert.ok(ink > 1500, `label has ink (${ink}px)`);
+  assert.ok(yellow > 100, `the gradient face disc is in place (${yellow}px)`);
+  assert.ok(colourful > ink * 0.3, `most ink is coloured (${colourful}/${ink})`);
+  assert.ok(Math.max(...hits, 0) > 5, `a palette colour appears verbatim (${hits.join(',')})`);
+  assert.deepEqual(errors, []);
+});
+
 // End-to-end proof against a real-world COLRv0 face (OpenMoji's colour font,
 // 4565 base glyphs / 63447 layer records). The font lives outside the repo —
 // a 2.7 MB fixture does not belong in git — so the test skips when it is not
@@ -763,3 +815,5 @@ test('a real COLRv0 face rasterises its palette layers through the tessellator',
   assert.ok(Math.max(...hits) > 5, `a palette colour appears verbatim (hits ${hits.join(',')})`);
   assert.deepEqual(errors, []);
 });
+
+

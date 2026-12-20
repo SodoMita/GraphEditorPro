@@ -107,6 +107,7 @@ inv('triangulated output is validated against the fill rule, with a winding-rule
 inv('the IIFE bundle exports both opentype.js parse and earcut', /export \{ parse \} from 'opentype\.js'/.test(buildSrc) && /export \{ default as earcut \} from 'earcut'/.test(buildSrc));
 inv('colour layer glyphs rasterise through the tessellator (COLR/CPAL, not Canvas)', /function parseColorFont/.test(webgl) && /__gepColor/.test(webgl) && /function glyphColorLayers/.test(tess) && /glyphColorLayers\(font, glyph\.index\)/.test(tess));
 inv('faces whose glyphs carry no outlines are gated to the Canvas fallback (bitmap emoji)', /!outline\.commands \|\| !outline\.commands\.length/.test(webgl) && /\/\\s\/u\.test\(ch\)/.test(webgl));
+inv('COLRv1 paint graphs evaluate into the same layer pipeline as v0 (transforms + gradients)', /evalColorV1/.test(webgl) && /glyphGradientAt/.test(tess) && /invertGlyphMatrix/.test(tess));
 
 if (failures.length) {
   console.error(`\nContract check failed: ${failures.length} invariant(s) broken:\n- ${failures.join('\n- ')}`);

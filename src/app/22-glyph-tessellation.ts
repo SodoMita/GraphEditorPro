@@ -748,6 +748,108 @@
     return coverage;
   }
 
+  /** Apply an affine to path commands in place (control points included —
+   *  affine maps beziers to beziers, so flattening after is equivalent). */
+  function transformGlyphCommands(commands: any[], a: number, b: number, c: number, d: number, e: number, f: number): any[] {
+    for (const cmd of commands) {
+      if (cmd.type === 'Z') continue;
+      const x = cmd.x, y = cmd.y;
+      cmd.x = a * x + c * y + e;
+      cmd.y = b * x + d * y + f;
+      if (cmd.x1 !== undefined) {
+        const x1 = cmd.x1, y1 = cmd.y1;
+        cmd.x1 = a * x1 + c * y1 + e;
+        cmd.y1 = b * x1 + d * y1 + f;
+      }
+      if (cmd.x2 !== undefined) {
+        const x2 = cmd.x2, y2 = cmd.y2;
+        cmd.x2 = a * x2 + c * y2 + e;
+        cmd.y2 = b * x2 + d * y2 + f;
+      }
+    }
+    return commands;
+  }
+
+  /** Invert an affine [a,b,c,d,e,f] (x' = a·x + c·y + e, y' = b·x + d·y + f). */
+  function invertGlyphMatrix(m: number[]): number[] {
+    const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
+    const det = a * d - b * c;
+    if (!det) return [1, 0, 0, 1, 0, 0];
+    const id = 1 / det;
+    return [d * id, -b * id, -c * id, a * id, (c * f - d * e) * id, (b * e - a * f) * id];
+  }
+
+  /** Sample a COLR colour line at t, honouring its PAD/REPEAT/REFLECT
+   *  extension; foreground stops take the label colour. Returns 0..255 rgba. */
+  function glyphColorLineAt(line: ColorGrad, t: number, fill: [number, number, number, number]): [number, number, number, number] {
+    const stops = line.s;
+    const stopRGBA = (s: ColorGrad['s'][number]): [number, number, number, number] =>
+      s.fg ? [fill[0], fill[1], fill[2], s.a === undefined ? fill[3] : s.a] : [s.r as number, s.g as number, s.b as number, s.a as number];
+    if (!stops.length) return [0, 0, 0, 0];
+    const first = stops[0], last = stops[stops.length - 1];
+    const span = last.o - first.o;
+    if (line.e === 1 && span > 0) {
+      t = first.o + (((t - first.o) % span) + span) % span; // REPEAT
+    } else if (line.e === 2 && span > 0) {
+      let u = (((t - first.o) % (2 * span)) + 2 * span) % (2 * span); // REFLECT
+      if (u > span) u = 2 * span - u;
+      t = first.o + u;
+    } else {
+      if (t < first.o) t = first.o; // PAD
+      else if (t > last.o) t = last.o;
+    }
+    if (stops.length === 1 || t <= stops[0].o) return stopRGBA(stops[0]);
+    let idx = 0;
+    while (idx < stops.length - 2 && t > stops[idx + 1].o) idx++;
+    const s0 = stops[idx], s1 = stops[idx + 1];
+    const seg = s1.o - s0.o;
+    const u = seg > 0 ? Math.min(1, Math.max(0, (t - s0.o) / seg)) : 0;
+    const c0 = stopRGBA(s0), c1 = stopRGBA(s1);
+    return [
+      c0[0] + (c1[0] - c0[0]) * u,
+      c0[1] + (c1[1] - c0[1]) * u,
+      c0[2] + (c1[2] - c0[2]) * u,
+      c0[3] + (c1[3] - c0[3]) * u,
+    ];
+  }
+
+  /** Evaluate a COLR v1 gradient (linear or radial, parameters in the layer
+   *  glyph's local y-up font space) at a point, returning 0..255 rgba. */
+  function glyphGradientAt(grad: ColorGrad, x: number, y: number, fill: [number, number, number, number]): [number, number, number, number] {
+    const p = grad.p;
+    let t: number;
+    if (grad.k === 0) {
+      // Linear: p0→p1 is the colour axis, p0→p2 the zero-shear direction.
+      const d1x = p[2] - p[0], d1y = p[3] - p[1];
+      const d2x = p[4] - p[0], d2y = p[5] - p[1];
+      const det = d1x * d2y - d1y * d2x;
+      const ux = x - p[0], uy = y - p[1];
+      t = Math.abs(det) > 1e-8
+        ? (ux * d2y - uy * d2x) / det
+        : (d1x * ux + d1y * uy) / (d1x * d1x + d1y * d1y || 1);
+    } else {
+      // Radial between two circles: smallest non-negative root of
+      // |u − t·dc| = r0 + t·dr (concentric circles fall out of the linear case).
+      const dcx = p[3] - p[0], dcy = p[4] - p[1], dr = p[5] - p[2];
+      const ux = x - p[0], uy = y - p[1];
+      const A = dcx * dcx + dcy * dcy - dr * dr;
+      const B = -2 * (ux * dcx + uy * dcy + p[2] * dr);
+      const C = ux * ux + uy * uy - p[2] * p[2];
+      if (Math.abs(A) < 1e-8) {
+        t = Math.abs(B) > 1e-9 ? -C / B : (p[5] > p[2] ? (Math.sqrt(Math.max(C, 0)) - p[2]) / (p[5] - p[2]) : 0);
+      } else {
+        const disc = B * B - 4 * A * C;
+        if (disc < 0) t = 0;
+        else {
+          const sq = Math.sqrt(disc);
+          const t1 = (-B - sq) / (2 * A), t2 = (-B + sq) / (2 * A);
+          t = t1 >= 0 && t2 >= 0 ? Math.min(t1, t2) : (t1 >= 0 ? t1 : (t2 >= 0 ? t2 : 0));
+        }
+      }
+    }
+    return glyphColorLineAt(grad, t, fill);
+  }
+
   /**
    * Layer list from the face's COLR table for this glyph, if it has one. The
    * map is attached by parseColorFont when the face bytes carry COLR/CPAL;
@@ -801,9 +903,9 @@
     // every coordinate into a JS array first would box and unbox them all.
     const fillParts: Float32Array[] = [];
     const strokeParts: Float32Array[] = [];
-    // One entry per COLR layer, in paint order: each keeps its own triangles
-    // and palette colour for the source-over pass at the end.
-    const colorLayersOut: Array<{ tris: Float32Array; rgba: [number, number, number, number] }> = [];
+    // One entry per COLR layer, in paint order: each keeps its own triangles,
+    // colour descriptor and placement for the source-over pass at the end.
+    const colorLayersOut: Array<{ tris: Float32Array; layer: GlyphColorLayer; gx: number; gy: number }> = [];
     let fillLen = 0, strokeLen = 0;
     try {
       font.forEachGlyph(String(options.text || ''), options.originX, options.originY, fontPx, { kerning: true }, (glyph: any, gx: number, gy: number) => {
@@ -817,20 +919,35 @@
         if (colorLayers) {
           // COLR glyph: paint the layer outlines in palette order instead of
           // the base silhouette (the spec's monochrome fallback). Geometry is
-          // each layer glyph's own outline at this glyph's placement; colour
-          // is the palette entry, or the label colour for0xFFFF foreground.
+          // each layer glyph's own outline — at this glyph's placement, under
+          // the paint graph's accumulated transform when the face is v1;
+          // colour is the palette entry, a gradient, or the label colour for
+          // 0xFFFF foreground.
           for (const layer of colorLayers) {
             const lg = layer.gid === glyph.index ? glyph : font.glyphs.get(layer.gid);
             if (!lg || typeof lg.getPath !== 'function') continue;
-            const lpath = lg.getPath(gx, gy, fontPx, undefined, font);
-            const lcontours = flattenGlyphContours(lpath && lpath.commands, tolerance);
+            let lcontours;
+            const mm = layer.m;
+            if (mm) {
+              // Local outline (em-scaled by getPath(0,0,1)) through the
+              // conjugated matrix, then placement, in one affine pass before
+              // flattening. The matrix lives in raw font units, so its
+              // translations scale by fontPx/upem, not by fontPx.
+              const local = lg.getPath(0, 0, 1, undefined, font);
+              const cmds = local && local.commands;
+              if (!cmds || !cmds.length) continue;
+              const k = fontPx / (font.unitsPerEm || 1000);
+              lcontours = flattenGlyphContours(transformGlyphCommands(cmds,
+                fontPx * mm[0], fontPx * -mm[1], fontPx * -mm[2], fontPx * mm[3],
+                k * mm[4] + gx, -k * mm[5] + gy), tolerance);
+            } else {
+              const lpath = lg.getPath(gx, gy, fontPx, undefined, font);
+              lcontours = flattenGlyphContours(lpath && lpath.commands, tolerance);
+            }
             if (!lcontours.length) continue;
             const ltris = tessellateGlyphContours(lcontours, glyphFillRuleFor(font, lg));
             if (!ltris.length) continue;
-            const rgba: [number, number, number, number] = layer.fg
-              ? options.fill
-              : [layer.r as number, layer.g as number, layer.b as number, layer.a as number];
-            colorLayersOut.push({ tris: ltris, rgba });
+            colorLayersOut.push({ tris: ltris, layer, gx, gy });
           }
         } else if (contours.length) {
           const triangles = tessellateGlyphContours(contours, options.fillRule || glyphFillRuleFor(font, glyph));
@@ -867,14 +984,33 @@
     }
     // Colour layers composite source-over in paint order, over whatever the
     // monochrome pass left (usually nothing: a pure COLR label has no base
-    // fill). Same coverage rasteriser, per-layer palette colour.
-    for (const layer of colorLayersOut) {
-      const cov = rasterizeGlyphTriangles(layer.tris, w, h);
-      const rgba = layer.rgba;
-      const layerAlpha = rgba[3] / 255;
-      if (layerAlpha <= 0) continue;
+    // fill). Same coverage rasteriser; solids use their palette colour once
+    // per layer, gradients are sampled per pixel by mapping the pixel back
+    // through the inverse of the layer's paint transform.
+    for (const entry of colorLayersOut) {
+      const cov = rasterizeGlyphTriangles(entry.tris, w, h);
+      const layer = entry.layer;
+      const grad = layer.grad;
+      const inv = grad ? invertGlyphMatrix(layer.m || [1, 0, 0, 1, 0, 0]) : null;
+      const gradK = fontPx / (font.unitsPerEm || 1000); // pixel -> raw font units
+      const flat: [number, number, number, number] | null = grad
+        ? null
+        : (layer.fg ? fill : [layer.r as number, layer.g as number, layer.b as number, layer.a as number]);
+      if (flat && flat[3] <= 0) continue;
       for (let i = 0; i < w * h; i++) {
-        const cover = cov[i] * layerAlpha;
+        const coverBase = cov[i];
+        if (coverBase <= 0) continue;
+        let rgba: [number, number, number, number];
+        if (grad && inv) {
+          const px = (i % w) + 0.5, py = ((i / w) | 0) + 0.5;
+          const ux = (px - entry.gx) / gradK, uy = -((py - entry.gy) / gradK); // pixel -> raw y-up font units
+          rgba = glyphGradientAt(grad,
+            inv[0] * ux + inv[2] * uy + inv[4],
+            inv[1] * ux + inv[3] * uy + inv[5], fill);
+        } else {
+          rgba = flat as [number, number, number, number];
+        }
+        const cover = coverBase * (rgba[3] / 255);
         if (cover <= 0) continue;
         const o = i * 4;
         const dstAlpha = data[o + 3] / 255;
