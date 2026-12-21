@@ -441,6 +441,44 @@ test('live WebGL composes shared glyph masks into one quad per long label', asyn
   assert.deepEqual(consoleErrors, []);
 });
 
+test('zoom-preview frames defer text and shape rerasterization until camera commit', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 8);
+  const result = await page.evaluate(() => {
+    const h = window.__tess;
+    const g = h.graphGl;
+    const base = h.currentCamera();
+    const factor = 2;
+    const camera = {
+      ...base,
+      x: base.x + (base.w - base.w / factor) / 2,
+      y: base.y + (base.h - base.h / factor) / 2,
+      w: base.w / factor,
+      h: base.h / factor,
+    };
+    const textBefore = g.lastTextZoomBucket;
+    const shapeBefore = g.lastNodePsBucket;
+    h.graphGlRender(camera, true);
+    const textPreview = g.lastTextZoomBucket;
+    const shapePreview = g.lastNodePsBucket;
+    const previewError = g.gl?.getError?.() ?? null;
+    h.graphGlRender(camera, false);
+    return {
+      textBefore, textPreview, textCommitted: g.lastTextZoomBucket,
+      shapeBefore, shapePreview, shapeCommitted: g.lastNodePsBucket,
+      previewError, commitError: g.gl?.getError?.() ?? null,
+    };
+  });
+  assert.equal(result.textPreview, result.textBefore, 'zoom preview keeps the current text raster tier');
+  assert.equal(result.shapePreview, result.shapeBefore, 'zoom preview keeps the current shape raster tier');
+  assert.ok(result.textCommitted > result.textBefore, 'commit rerasterizes text at the final zoom tier');
+  assert.ok(result.shapeCommitted > result.shapeBefore, 'commit rerasterizes shapes at the final zoom tier');
+  assert.equal(result.previewError, 0, 'preview draw is error-free');
+  assert.equal(result.commitError, 0, 'committed reraster draw is error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('retained camera-only frames reuse the verified scene geometry hash', async t => {
   const { page, consoleErrors } = await open(t);
   const result = await page.evaluate(() => {

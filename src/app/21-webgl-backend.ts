@@ -3622,7 +3622,14 @@
       const shapeNeedsReraster = !nodePointMode && state.nodes.length > 0
         && Boolean(atlasObj && !atlasObj.disabled)
         && psBucket > (Number(gAny.lastNodePsBucket) || 0);
-      const anyNeedsReraster = textNeedsReraster || shapeNeedsReraster;
+      // Keep zoom previews responsive: draw the retained, already-rasterized
+      // tiers while a camera-only gesture is changing zoom, then reraster once
+      // on the committed camera. This does not change backing resolution or
+      // tier selection; it only avoids rebuilding every label/shape at each
+      // intermediate wheel/pinch bucket.
+      const deferCameraReraster = cameraOnlyHint && zoomKey !== graphGl.lastZoomKey
+        && (textNeedsReraster || shapeNeedsReraster);
+      const anyNeedsReraster = !deferCameraReraster && (textNeedsReraster || shapeNeedsReraster);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only
       // frames (zoom/pan) when no graph/style/origin/draft change happened.
       // Includes a numeric node-geometry hash so position/size drags (which do not
