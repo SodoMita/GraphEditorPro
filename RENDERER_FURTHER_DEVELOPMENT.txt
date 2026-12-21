@@ -1,0 +1,86 @@
+Graph Editor Pro — Renderer Further-Development Notes
+====================================================
+
+Current branch and checkpoint
+-----------------------------
+Branch: arena/6e748108-grapheditorpro
+Latest pushed checkpoint: c562f05 — Cache repeated glyph rasters across long labels
+Earlier checkpoints include direct rendering (ac7e055), raster tiers (937343b), and bitmap-strike selection (f1db635). The current uncommitted follow-up adds composited long-label atlas tiles, run-tier page pools, retained camera-only geometry-hash reuse, grid geometry tuning, and a pan/zoom diagnostic harness. The larger renderer redesign remains incomplete and should not be described as a minimal single-pass implementation.
+
+What the user wants next
+------------------------
+Replace the slow, buggy, overengineered WebGL renderer with a simpler rendering path aligned with the user's original single-pass goal. Do not keep adding optional caches and fast paths in place of that architectural change.
+
+Requirements and decisions to preserve:
+- Do not reduce render resolution.
+- Shapes that appear untextured may still use textures to obtain color.
+- Whole-label raster textures can be useful, but zooming freezes with many long, distinct labels. Avoid a design that must freshly rasterize every entire label on every zoom step; evaluate symbol/glyph-level work where it is faster.
+- The user specified a sufficiently large triangle covering each symbol. Preserve that direction, but verify that the chosen geometry actually renders complete symbols (a lone untextured triangle cannot represent arbitrary glyph contours).
+- Text over an opaque background does not need transparency. Transparent text should be rendered in a separate pass.
+- For bitmap/strike fonts, select a raster size supported by the font's metadata; do not invent unsupported strike resolutions.
+- PR #74's Canvas 2D path/fillText approach did not meet the user's glyph-tessellation requirement. Caching outline commands or Canvas paths is not tessellation.
+- PR #75 is already merged into main; do not treat its audit as the current task.
+
+Current implementation and limitation
+-------------------------------------
+- In the current working tree, `src/app/21-webgl-backend.ts` no longer contains the cached-scene-FBO creation, render, pan-blit, or presentation path. Camera-only changes draw the retained scene directly to the visible WebGL canvas through `graphGlDrawRetained`; this avoids the offscreen scene render plus composite step.
+- The renderer still uses retained per-layer buffers, whole-label text textures/textured quads, texture batching, incremental geometry edits, shape atlases, and multiple fast paths. It is a first structural simplification, not yet a minimal renderer or a direct per-symbol text pipeline.
+- `src/app/22-glyph-tessellation.ts` tessellates supported font outlines, rasterizes coverage, and stages the resulting label pixels for WebGL textures. Unsupported fonts/glyphs retain explicit Canvas fallback behavior.
+- Commit 9c622d5 adds a bounded per-parsed-font glyph triangle cache in `src/app/22-glyph-tessellation.ts` (up to 4096 entries / 2 MiB of triangle floats per font, LRU eviction). Different strings sharing a glyph at the same raster size reuse its local fill/stroke triangle geometry; per-label placement and coverage rasterization still occur.
+- Commit 937343b quantizes raster sizes for parsed outline fonts into supersampled tiers no more than 25% above the requested size. Neighboring zoom sizes in one tier reuse the whole-label texture; output quad scale derives from the actual raster size.
+- Commit f1db635 reads actual strike sizes from OpenType `EBLC`, `CBLC`, and `sbix` metadata. Label rasterization picks the smallest supported strike at least as large as requested; when none exists it records an explicit fallback rather than choosing a smaller strike. Unsupported/WOFF2 metadata formats and real embedded-bitmap-font visual parity still need coverage.
+- The current uncommitted follow-up caches individual glyph raster masks for eligible long outline-font labels, preserves OpenType advances and kerning, and composites each complete label into one atlas tile/retained quad. Short labels and unsupported fonts stay on the existing whole-label/fallback paths. Separate run-atlas pools retain their bounded GPU page textures across raster-tier changes and repack them from the beginning; old composite cache entries are evicted while reusable glyph masks remain. This avoids repeatedly allocating full-size page textures during zoom.
+- Camera previews pass an explicit camera-only hint so verified unchanged scene geometry hashes can be reused without traversing node geometry. Grid apron/bucket tuning keeps world-locked coverage and preview/commit parity. On every retained draw, atlas-backed node quads are frustum-tested against the current camera and offscreen quads are skipped without rewriting retained geometry. Visible quads are emitted through a reusable 16-bit element buffer, batching same-page quads across omitted slots while preserving painter order; scenes exceeding the 16-bit vertex-index range retain the consecutive-array fallback.
+- The generated single-file deliverable `index.html` was rebuilt to include the TypeScript changes.
+
+Detailed design nuances and guardrails
+---------------------------------------
+
+Meaning of “simpler single pass”
+- Prefer a direct scene render to the visible WebGL target over rendering the graph into a cached scene FBO and then compositing/blitting that FBO. The intended simplification is architectural: remove the expensive/fragile extra scene composition and its invalidation machinery rather than layering further fast paths onto it.
+- Keep the necessary ordering explicit: background/grid, edge bodies and selection treatment, nodes/shapes, labels, and interactive overlays must remain visually correct. A deliberately separate transparent-text pass is allowed and required where transparency is needed; do not turn that exception into a general multi-stage scene renderer.
+- “Single pass” does not mean merging primitives in a way that breaks painter order, selection, or alpha blending, nor does it require one GL draw call when different texture pages or the required transparent pass make that impossible. Prefer a small, predictable number of draws and shared shader/buffer conventions over the current collection of retained/FBO-specific paths.
+- Preserve the SVG backend and fallback behavior. Keep the WebGL rewrite opt-in until visual and interaction parity tests pass.
+
+Glyph and symbol representation
+- Use real tessellation for outline-font glyphs when that is the selected path. Geometry or a cached outline may be reused, but a Canvas path/fillText call is not a substitute for tessellated glyph rendering.
+- Honor the request for one sufficiently large triangle covering each symbol as the intended primitive/batching direction. Do not silently replace a glyph with a solid triangle: arbitrary glyphs have counters and non-triangular silhouettes. The implementation must preserve the symbol's shape using its texture/coverage mask (and suitable UV mapping) or another demonstrably equivalent representation; verify with letters such as O, B, and e, plus punctuation and color glyphs.
+- Preserve advances, kerning, baseline, anchor/alignment, label placement, outline, and fill order. Glyph-by-glyph rendering must not space characters by a crude fixed width. Exercise Unicode, missing-glyph fallback, color-font layers, and any shaping limitations explicitly.
+- Per-symbol caching should be justified by measured work saved. Whole-label textures remain a valid fast path for cases where they are cheaper; the core requirement is to avoid repeatedly rebuilding/rasterizing every long, distinct string during zoom, not to ban whole-string textures categorically.
+
+Resolution, filtering, color, and alpha
+- Never lower canvas/device-pixel resolution as a shortcut. Keep the existing high-DPR guarantees (including DPR 4 where supported) and test the actual backing dimensions, not only CSS size.
+- For bitmap/strike fonts, inspect font metadata and select an actual supported strike at least as detailed as the requested output. Do not synthesize unsupported strike sizes or quietly choose a lower-resolution strike. For outline fonts, retain pixel-scale-aware tessellation/raster quality.
+- Labels on opaque backgrounds may be composed as opaque pixels/geometry. Labels requiring transparent backgrounds belong in the dedicated transparent pass with correct premultiplied-alpha blending; do not pay transparent compositing costs for opaque-backed text.
+- “Untextured” shape appearance does not forbid a texture: the renderer may use a texture as the source of a solid color or coverage. Keep color, alpha, and texture interpretation consistent in the common shader path.
+
+Performance and correctness evidence
+- Benchmark zooming across many long, distinct labels, not just repeated short strings or warm-cache pans. Include both repeated glyph vocabularies and mostly unique glyphs, and report raster/tessellation work, texture uploads, draw calls, and frame duration where practical.
+- Separate cold-cache, warm-cache, zoom-in, zoom-out, pan, DPR-change, and label-edit cases. A cache hit on idle frames alone does not prove the zoom-freeze problem is solved.
+- Pair performance checks with screenshot/pixel tests for glyph counters, text color, opaque plates, transparent text over graph content, node/edge overlap order, shape textures, and selection overlays. Assert no GL errors and no blanking at texture-size limits.
+- Keep a small work-count regression test deterministic in CI; use timing benchmarks as supplementary evidence rather than a flaky pass/fail threshold.
+- Remove obsolete FBO/cache/incremental branches only after the new direct path is covered, then delete dead code and its stale tests. Do not leave two competing renderer architectures indefinitely.
+
+Recommended next work
+--------------------
+1. Continue from the current branch without resetting or overwriting its history. The direct visible-canvas path is pushed and covered by mock plus real-Chromium correctness tests; preserve `stash@{0}`.
+2. Continue profiling pan/zoom. The latest 240-node Chromium/SwiftShader run still exceeds the 16 ms interaction-frame goal. With labels on, input-driven pan median was 50.0 ms / p95 216.6 ms, zoom-in p95 300.0 ms, and zoom-out p95 733.3 ms; with labels off, pan p95 was 183.4 ms, zoom-in p95 33.3 ms, and zoom-out p95 50.1 ms. rAF intervals are noisy under automation. Isolated retained camera-only JavaScript render cost remained below 0.5 ms p95. Indexed node-quad submission now emits 972 indices in one draw (~13.3 ms GPU timer); the grid remains 780 vertices / ~11.3 ms. Frame timings and GPU queries are SwiftShader-only diagnostics, not hardware-WebGL claims. The 16 ms goal remains unmet; measure on hardware before declaring interaction performance acceptable.
+3. Outline-font zoom raster tiers are implemented and tested. The current opt-in per-symbol atlas path preserves shaped advances/kerning, shares equal glyph masks across long labels, and composites one retained quad per label. The deterministic regression now verifies GPU page reuse across raster-tier transitions. A 240-label/12-zoom-size synthetic workload still uses 42 rasterizations over six tiers; monitor cold-tier frame cost, fractional placement, and high-DPR parity, and exercise Unicode shaping/fallback and COLR color glyphs before broadening eligibility.
+4. Separate text that can be rendered as opaque/background-backed content from text that requires transparency. Validate premultiplied alpha, label/plate ordering, and text-over-node/edge composition.
+5. Make the requested large per-symbol triangle representation explicit and visually faithful. Preserve glyph coverage/counters with a texture mask or equivalent; do not turn arbitrary symbols into solid triangles.
+6. Preserve full requested resolution. EBLC/CBLC/sbix strike selection is implemented for uploaded SFNT bytes and covered by a synthetic metadata fixture; add real embedded-strike font fixtures and cover additional metadata formats before treating this requirement as complete.
+7. Keep focused regression tests for direct pan/zoom rendering, no scene-FBO allocation, many long distinct labels, opacity paths, and glyph pixels. Use `BROWSER_DIR=/tmp/browser-runtime npm run test:browser` for this checkout's Chromium/SwiftShader binary; note that browser correctness and software frame timing do not replace hardware-GPU profiling.
+8. When the next unit of work is validated, commit and push only to this current branch. Do not force-push or switch branches.
+
+Verification at this checkpoint
+-------------------------------
+- Latest `npm run build`, `npm run typecheck`, and `git diff --check` pass. The focused retained-backend and performance-fast-path suites pass 56/56; after run-page reuse changes, the full tessellation unit file passes 19 with 1 skipped, including a regression that verifies the same GPU texture survives a tier transition. A real-Chromium regression verifies that, in a 25-node scene with 24 offscreen atlas quads, only the visible center-node quad is submitted in at most two textured batches (including resize repaint) and GL reports no errors.
+- Full Chromium suite previously passed 54 with 1 skipped before the last grid-bucket and atlas-page-reuse edits. Current targeted Chromium tests pass: all 8 text-tessellation browser tests, plus live WebGL grid-color and pan/zoom tests (2/2). The complete camera regression file passes 27/27 with the current grid tuning.
+- Latest 240-node SwiftShader benchmark with labels after node-quad culling: pan median 83.2 ms / p95 200.0 ms; zoom-in p95 300.0 ms; zoom-out p95 716.6 ms. These noisy input-driven timings do not meet the 16 ms goal and are not hardware-WebGL claims. The 60 retained camera-only JS calls were 0.3 ms median / 0.4 ms p95; separate rAF intervals remained heavily delayed under automation. Timer-query results varied across runs.
+- A focused GPU-pass probe before culling reported 1,440 node-quad vertices / 23.52 ms and 780 grid vertices / 10.29 ms. Culling initially reduced submissions to 972 vertices across 9 batches (~15 ms). Indexed batching now submits those 972 indices in a single node draw (~13.3-13.5 ms in labels-off/on probes); grid remains 780 vertices (~11.2-12.0 ms). These timer queries are noisy software-renderer diagnostics. Pan previews upload the compact visible index list via one bufferSubData per draw (about 2.2 KB per measured frame). Grid geometry remains reduced from 6,156 to 780 vertices, with world-locked coverage and preview/commit tests intact.
+- Across raster tiers, zoom-in `texImage2D` allocations dropped from 56 to 13 calls; the benchmark's allocated texture-pixel counter fell from about 212.5M to 57.3M pixels (about 73% lower). This is allocation/reuse telemetry, not literal pixel-upload volume. The latest run retained 15 atlas pages, 240 composite entries, and one text slot per label; the 240-label/12-zoom-size workload used 42 rasterizations over six tiers and reported no GL errors. Live synthetic scene labels still report `no-font-face`, so separate that synthetic result from live-scene font claims.
+- High-DPR browser regression checks remain in the suite; benchmarks ran at DPR 1 (backing store 1382x662). The browser runtime comes from `@sparticuz/chromium` plus its extracted Linux libraries under `/tmp/browser-runtime`.
+
+Repository history and workspace safety
+----------------------------------------
+A prior session ran `git reset --hard origin/main` and discarded that session's then-local app/test edits. The current branch was subsequently synchronized to the pushed history through `f0a206b`, which contains the tracked implementation and test files. A safety stash named `snapshot workspace before syncing renderer branch` remains in the local repository; do not drop it or perform destructive resets/cleanup without explicit authorization.

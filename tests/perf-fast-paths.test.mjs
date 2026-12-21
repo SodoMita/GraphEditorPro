@@ -1300,3 +1300,159 @@ test('a brush stroke keeps its initial press point in the hit test', async () =>
   assert.deepEqual(errors.map(error => error.message), []);
   dom.window.close();
 });
+
+test('flipping many selected edges measures the canvas viewport O(1) times and flips every edge', async () => {
+  const nodes = [];
+  const edges = [];
+  for (let i = 0; i < 20; i++) {
+    nodes.push({ id: 'a' + i, label: 'a' + i, x: -300 + i * 30, y: -120 });
+    nodes.push({ id: 'b' + i, label: 'b' + i, x: -300 + i * 30, y: 120 });
+    edges.push({ id: 'e' + i, from: 'a' + i, to: 'b' + i, directed: true, direction: 'directed', label: '', weight: '' });
+  }
+  const { dom, errors } = createEditorDom({
+    title: 'flip-batch', mode: 'select', nextNode: 100, nextEdge: 100,
+    nodes, edges,
+    selection: { nodes: [], edges: edges.map(e => e.id) },
+    selected: { type: 'edge', id: 'e0' },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  });
+  const window = dom.window, document = window.document;
+  await nextFrame(window);
+  const svg = document.querySelector('#graphCanvas');
+  setCanvasRect(svg);
+  // Shift-select all 20 edges (loadSaved clears transient selection on boot).
+  for (let i = 0; i < 20; i++) {
+    const el = document.getElementById('edge-e' + i);
+    dispatchPointer(window, el, 'pointerdown', { pointerId: 1, shiftKey: i > 0, clientX: 200 + i * 30, clientY: 330 });
+    dispatchPointer(window, svg, 'pointerup', { pointerId: 1, shiftKey: i > 0, clientX: 200 + i * 30, clientY: 330 });
+  }
+  await nextFrame(window);
+  assert.equal(document.querySelectorAll('.edge.selected').length, 20, 'all 20 edges selected');
+  assert.equal(document.getElementById('btnFlipEdges').disabled, false, 'flip button enabled after selecting edges');
+  const beforePaths = edges.map(e => document.getElementById('edge-' + e.id).querySelector('.edge-line').getAttribute('d'));
+  let rectReads = 0;
+  const origRect = svg.getBoundingClientRect.bind(svg);
+  svg.getBoundingClientRect = () => { rectReads++; return origRect(); };
+
+  document.getElementById('btnFlipEdges').click();
+  const syncReads = rectReads;
+  await nextFrame(window);
+
+  // Flipping 20 edges must not call getBoundingClientRect once per edge.
+  assert.ok(syncReads <= 6, `expected O(1) viewport reads while flipping 20 edges, got ${syncReads}`);
+  for (let i = 0; i < 20; i++) {
+    const el = document.getElementById('edge-e' + i);
+    assert.equal(el.getAttribute('data-from'), 'b' + i);
+    assert.equal(el.getAttribute('data-to'), 'a' + i);
+    assert.notEqual(el.querySelector('.edge-line').getAttribute('d'), beforePaths[i]);
+  }
+  assert.deepEqual(errors.map(error => error.message), []);
+  dom.window.close();
+});
+
+test('appending an edge beyond the displayed edge-list page keeps the table DOM intact and updates note/button', async () => {
+  const nodes = [];
+  for (let i = 0; i < 30; i++) nodes.push({ id: 'n' + i, label: 'n' + i, x: (i % 10) * 60 - 270, y: Math.floor(i / 10) * 80 - 80 });
+  const edges = [];
+  for (let i = 0; i < 52; i++) edges.push({ id: 'e' + i, from: 'n' + (i % 25), to: 'n' + ((i % 25) + 1), directed: true, direction: 'directed', label: '', weight: String(i) });
+  const { dom, errors } = createEditorDom({
+    title: 'edge-list-page', mode: 'edge', nextNode: 100, nextEdge: 200,
+    nodes, edges,
+    settings: { edgeListPageSize: 50, matrixLimit: 10 },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  });
+  const window = dom.window, document = window.document;
+  await nextFrame(window);
+  await settle(window, 100);
+  const tableBefore = document.querySelector('#edgeListHost table');
+  const firstRowBefore = document.querySelector('#edgeListHost tbody tr');
+  const moreBefore = document.getElementById('btnEdgeListMore')?.textContent || '';
+  assert.ok(tableBefore, 'edge list table rendered');
+  assert.match(moreBefore, /2/, `expected remaining count 2 before add, got "${moreBefore}"`);
+
+  // Add one more edge (n28 -> n29) via edge tool drag; it lands at index 52 (past the 50-row page).
+  const svg = document.querySelector('#graphCanvas');
+  setCanvasRect(svg);
+  document.getElementById('modeEdge').click();
+  await nextFrame(window);
+  const n28 = document.getElementById('node-n28');
+  const n29 = document.getElementById('node-n29');
+  document.elementFromPoint = () => n28;
+  dispatchPointer(window, n28, 'pointerdown', { pointerId: 1, clientX: 710, clientY: 410 });
+  await nextFrame(window);
+  document.elementFromPoint = () => n29;
+  dispatchPointer(window, svg, 'pointermove', { pointerId: 1, clientX: 770, clientY: 410 });
+  dispatchPointer(window, svg, 'pointerup', { pointerId: 1, clientX: 770, clientY: 410 });
+  await nextFrame(window);
+  await settle(window, 100);
+
+  assert.equal(document.querySelectorAll('.edge').length, 53, 'new edge was added');
+  assert.equal(document.querySelector('#edgeListHost table'), tableBefore, 'table DOM was reused without full rebuild');
+  assert.equal(document.querySelector('#edgeListHost tbody tr'), firstRowBefore, 'first row DOM identity preserved');
+  assert.match(document.getElementById('edgeListNote').textContent, /53/, 'edge list note reflects 53 total edges');
+  assert.match(document.getElementById('btnEdgeListMore').textContent, /3/, 'Show more button count updated to 3');
+  assert.deepEqual(errors.map(error => error.message), []);
+  dom.window.close();
+});
+
+test('structural-sharing undo/redo isolates custom maps and SVG edges repaint on endpoint shape and default width edits', async () => {
+  const { dom, errors } = createEditorDom({
+    title: 'hist-svg', mode: 'select', nextNode: 10, nextEdge: 10,
+    customAttributes: [
+      { id: 'tag', scope: 'node', type: 'string', name: 'Tag' },
+      { id: '__proto__', scope: 'node', type: 'string', name: 'Proto' },
+    ],
+    nodes: [
+      { id: 'a', label: 'A', x: -150, y: 0, custom: { tag: 'v1', ['__proto__']: 'p1' } },
+      { id: 'b', label: 'B', x: 150, y: 0 },
+    ],
+    edges: [{ id: 'e1', from: 'a', to: 'b', directed: true, direction: 'directed', label: '', weight: '' }],
+    settings: { inheritDefaults: true, nodeDefaults: { width: 50, height: 50, shape: 'circle' } },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  });
+  const window = dom.window, document = window.document;
+  await nextFrame(window);
+  const svg = document.querySelector('#graphCanvas');
+  setCanvasRect(svg);
+
+  // Select node a, change its shape -> SVG edge endpoint geometry must update despite unchanged edge fields.
+  dispatchPointer(window, document.getElementById('node-a'), 'pointerdown', { pointerId: 1, clientX: 350, clientY: 330 });
+  dispatchPointer(window, svg, 'pointerup', { pointerId: 1, clientX: 350, clientY: 330 });
+  await nextFrame(window);
+  const pathCircle = document.getElementById('edge-e1').querySelector('.edge-line').getAttribute('d');
+
+  // Change default node width from 50 to 120 -> edge must shorten (SVG edge pass watches node style fingerprint).
+  const defW = document.getElementById('defNodeWidth');
+  defW.value = '120';
+  defW.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await nextFrame(window);
+  const pathWide = document.getElementById('edge-e1').querySelector('.edge-line').getAttribute('d');
+  assert.notEqual(pathWide, pathCircle, 'edge geometry updates when nodeDefaults.width changes');
+
+  // Edit custom attribute on node a, undo, re-edit with a new value, undo twice -> original v1 stays intact.
+  const tagInput = document.querySelector('#selectionPanel .custom-prop-input[data-custom-attribute="tag"]');
+  assert.ok(tagInput, 'custom attribute input rendered');
+  assert.equal(tagInput.value, 'v1');
+  tagInput.value = 'v2';
+  tagInput.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await nextFrame(window);
+  document.getElementById('btnUndo').click();
+  await nextFrame(window);
+  assert.equal(document.querySelector('#selectionPanel .custom-prop-input[data-custom-attribute="tag"]').value, 'v1', 'undo restores custom v1');
+  const tagAfterUndo = document.querySelector('#selectionPanel .custom-prop-input[data-custom-attribute="tag"]');
+  tagAfterUndo.value = 'v3';
+  tagAfterUndo.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await nextFrame(window);
+  document.getElementById('btnUndo').click();
+  await nextFrame(window);
+  assert.equal(document.querySelector('#selectionPanel .custom-prop-input[data-custom-attribute="tag"]').value, 'v1', 'branched edit does not corrupt earlier snapshot');
+  // Verify __proto__ key also survived structural-sharing restore without corrupting Object.prototype.
+  assert.equal(({}).__proto__, Object.prototype);
+  const protoInput = document.querySelector('#selectionPanel .custom-prop-input[data-custom-attribute="__proto__"]');
+  if (protoInput) assert.equal(protoInput.value, 'p1', '__proto__ custom property preserved');
+  document.getElementById('btnUndo').click();
+  await nextFrame(window);
+  assert.equal(document.getElementById('edge-e1').querySelector('.edge-line').getAttribute('d'), pathCircle, 'second undo restores default width edge path');
+  assert.deepEqual(errors.map(error => error.message), []);
+  dom.window.close();
+});

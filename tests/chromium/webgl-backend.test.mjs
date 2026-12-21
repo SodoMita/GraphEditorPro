@@ -64,9 +64,9 @@ async function savedGraph(page, predicate, timeout = 4000) {
   return page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
 }
 
-async function open(t, { graph = GRAPH, patch = null } = {}) {
+async function open(t, { graph = GRAPH, patch = null, deviceScaleFactor = 1 } = {}) {
   const browser = await launch(t);
-  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
+  const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor });
   const consoleErrors = [];
   page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('pageerror', e => consoleErrors.push('pageerror: ' + e.message));
@@ -181,6 +181,131 @@ const glFlags = page => page.evaluate(() => {
   return { glError: err, lost: gl ? gl.isContextLost() : true, w: c.width, h: c.height };
 });
 
+// ---------------------------------------------------------------------------
+// Hardened pixel-probe helpers (PR #71 regression tests). They were built for
+// CI's real Chrome against the sandbox' SwiftShader Chromium: fixed canvas
+// coordinates and unhidden HUD chrome made pixel assertions flaky or, worse,
+// silently wrong (gizmo-bounds rgba(34,211,238,.5) faked an edge-reanchor
+// delta for months by splitting the probed blob).
+// ---------------------------------------------------------------------------
+
+/** Count pixels close to `color` inside a screenshot-space rect. */
+async function regionCount(page, selector, rect, color) {
+  const shot = await page.locator(selector).screenshot();
+  const img = decodePng(shot);
+  const [tr, tg, tb] = hex(color);
+  let n = 0;
+  const x0 = Math.max(0, rect.x0 | 0), x1 = Math.min(img.width, rect.x1 | 0);
+  const y0 = Math.max(0, rect.y0 | 0), y1 = Math.min(img.height, rect.y1 | 0);
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - tr) <= 26 && Math.abs(img.data[i + 1] - tg) <= 26 && Math.abs(img.data[i + 2] - tb) <= 26) n++;
+    }
+  }
+  return n;
+}
+
+const a11ySel = page => page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+
+/** Dispatch pointer/wheel events in ONE task so queueRender coalesces them into a single pass. */
+function coalescedInput(page, { down, up, wheel }) {
+  return page.evaluate(({ down, up, wheel }) => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const rect = canvas.getBoundingClientRect();
+    const at = (p) => ({ bubbles: true, cancelable: true, clientX: rect.left + p.x, clientY: rect.top + p.y, pointerId: 7, isPrimary: true, pointerType: 'mouse', button: 0, buttons: 1 });
+    if (down) canvas.dispatchEvent(new PointerEvent('pointerdown', at(down)));
+    if (up) canvas.dispatchEvent(new PointerEvent('pointerup', at(up)));
+    if (wheel) canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: rect.left + wheel.x, clientY: rect.top + wheel.y, deltaY: wheel.deltaY ?? -240 }));
+  }, { down, up, wheel });
+}
+
+/**
+ * Centroid + count of the LARGEST connected component of pixels close to
+ * `color`, in screenshot space. Whole-image centroids are not usable: the
+ * app's cursor-following toolbar is rendered over the canvas in element
+ * screenshots and its accent (#0ea5e9 / #94a3b8 icons / white text) merges
+ * with same-coloured node blobs, dragging the centroid onto UI chrome.
+ */
+async function blob(page, selector, color) {
+  const shot = await page.locator(selector).screenshot();
+  const img = decodePng(shot);
+  const [tr, tg, tb] = hex(color);
+  const step = 2;
+  const gw = Math.ceil(img.width / step), gh = Math.ceil(img.height / step);
+  const mask = new Uint8Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const x = gx * step, y = gy * step;
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - tr) <= 26 && Math.abs(img.data[i + 1] - tg) <= 26 && Math.abs(img.data[i + 2] - tb) <= 26) mask[gy * gw + gx] = 1;
+    }
+  }
+  let best = null;
+  const stack = new Int32Array(gw * gh);
+  for (let s = 0; s < mask.length; s++) {
+    if (!mask[s]) continue;
+    let sp = 0; stack[sp++] = s; mask[s] = 0;
+    let n = 0, sx = 0, sy = 0, x0 = gw, x1 = -1, y0 = gh, y1 = -1;
+    while (sp > 0) {
+      const p = stack[--sp];
+      const gx = p % gw, gy = (p / gw) | 0;
+      n++; sx += gx * step; sy += gy * step;
+      if (gx < x0) x0 = gx; if (gx > x1) x1 = gx;
+      if (gy < y0) y0 = gy; if (gy > y1) y1 = gy;
+      if (gx > 0 && mask[p - 1]) { mask[p - 1] = 0; stack[sp++] = p - 1; }
+      if (gx < gw - 1 && mask[p + 1]) { mask[p + 1] = 0; stack[sp++] = p + 1; }
+      if (gy > 0 && mask[p - gw]) { mask[p - gw] = 0; stack[sp++] = p - gw; }
+      if (gy < gh - 1 && mask[p + gw]) { mask[p + gw] = 0; stack[sp++] = p + gw; }
+    }
+    if (!best || n > best.count) best = { count: n, x: sx / n, y: sy / n, w: (x1 - x0 + 1) * step, h: (y1 - y0 + 1) * step };
+  }
+  return best;
+}
+
+/**
+ * Hide the floating HUD and transform overlays (mode FAB, selection/edge/gizmo
+ * tool rows, zoom controls, status/stats pills, gizmo layer) before pixel
+ * work: their accents (#0ea5e9 button, #94a3b8 icons, #22d3ee highlights /
+ * active tool / gizmo-box-accent / dashed gizmo-bounds rgba(34,211,238,.5),
+ * white captions) sit over the canvas in element screenshots and skew colour
+ * probes. visibility keeps layout stable so canvas-relative coordinates still
+ * line up afterwards. (#zoom-controls is a CLASS in the template —
+ * .zoom-controls — not an id.)
+ */
+function hideHud(page) {
+  return page.evaluate(() => {
+    for (const el of document.querySelectorAll('.canvas-hud, .mode-fab, .sel-tools, .edge-tools, .gizmo-tools, .zoom-controls, #statusPill, #statsPill, #gizmoLayer')) {
+      el.style.visibility = 'hidden';
+    }
+  });
+}
+
+/**
+ * Tap a guaranteed-empty canvas spot: scan the composited screenshot for a
+ * pure-background row (grid lines included) across the middle half of the
+ * canvas and tap there. Fixed coordinates are not portable — the fitted band
+ * of a dense graph moves with font metrics, so a spot that is empty in one
+ * browser can sit on a node or label in another.
+ */
+async function tapEmpty(page, xFrac) {
+  const img = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  const x0 = Math.floor(img.width * 0.25), x1 = Math.floor(img.width * 0.75);
+  for (let y = img.height - 6; y > img.height * 0.25; y -= 4) {
+    let clean = true;
+    for (let x = x0; x < x1; x += 4) {
+      const i = (y * img.width + x) * img.channels;
+      if (Math.abs(img.data[i] - 2) > 30 || Math.abs(img.data[i + 1] - 6) > 30 || Math.abs(img.data[i + 2] - 23) > 30) { clean = false; break; }
+    }
+    if (clean) {
+      const pt = { x: Math.round(img.width * xFrac), y };
+      await coalescedInput(page, { down: pt, up: pt });
+      return pt;
+    }
+  }
+  throw new Error('no empty-canvas row found to tap');
+}
+
 test('webgl: backend activates, canvas is visible, real pixels are rasterised', async t => {
   const { page, consoleErrors } = await open(t);
   const b = await backend(page);
@@ -286,6 +411,22 @@ test('webgl: distant parallel lanes on tiny nodes remain hit-testable', async t 
   await settle(page, 4);
   const a11y = await page.locator('#graphA11yLayer').textContent();
   assert.match(a11y, /Selected: 0 nodes, 1 edges/, `clicking an outer lane selects an edge: ${a11y}`);
+  assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: grid color-only edits repaint the retained grid', async t => {
+  const { page, consoleErrors } = await open(t);
+  const canvas = page.locator('#graphGlCanvas');
+  const before = await canvas.screenshot();
+  await page.evaluate(() => {
+    const input = document.getElementById('gridMinorColor');
+    input.value = '#ff0000';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await settle(page, 6);
+  const after = await canvas.screenshot();
+  assert.ok(!after.equals(before), 'the changed minor-grid color reaches the visible WebGL canvas');
   assert.equal((await glFlags(page)).glError, 0);
   assert.deepEqual(consoleErrors, []);
 });
@@ -701,5 +842,813 @@ test('webgl: settings toggle reverts to SVG and back, and persists across reload
   b = await backend(page);
   assert.equal(b.select, 'webgl', 'preference persisted');
   assert.match(b.wrapClass, /webgl-active/, 'restored directly into WebGL on boot');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: atlas node quads outside the viewport are omitted while visible node quads remain submitted', async t => {
+  const graph = {
+    version: 2,
+    title: 'node-frustum-cull',
+    mode: 'select',
+    nodes: [
+      { id: 'center', label: '', x: 0, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 80, height: 80 },
+      ...Array.from({ length: 24 }, (_, i) => ({
+        id: `far${i}`, label: '', x: 5000 + i * 100, y: 5000 + i * 100, order: i + 1,
+        shape: 'circle', color: '#0ea5e9', width: 80, height: 80,
+      })),
+    ],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: false,
+      graphDefaults: { labelsPolicy: 'off' },
+      camera: { x: -500, y: -300, w: 1000, h: 600 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      window.__texturedVerts = 0;
+      window.__texturedDraws = 0;
+      const proto = WebGLRenderingContext.prototype;
+      const isTextured = gl => {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        const location = program && gl.getUniformLocation(program, 'uUseTex');
+        return Number(location && gl.getUniform(program, location)) > 0.5;
+      };
+      const drawArrays = proto.drawArrays;
+      proto.drawArrays = function (mode, first, count) {
+        window.__cullGl = this;
+        if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; }
+        return drawArrays.call(this, mode, first, count);
+      };
+      const drawElements = proto.drawElements;
+      proto.drawElements = function (mode, count, type, offset) {
+        window.__cullGl = this;
+        if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; }
+        return drawElements.call(this, mode, count, type, offset);
+      };
+    },
+  });
+  await page.evaluate(() => {
+    const main = document.querySelector('.main');
+    if (main) main.classList.remove('v-matrix', 'v-edges');
+    window.__texturedVerts = 0;
+    window.__texturedDraws = 0;
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 4);
+  const result = await page.evaluate(() => ({
+    texturedVerts: window.__texturedVerts || 0,
+    texturedDraws: window.__texturedDraws || 0,
+    error: window.__cullGl?.getError?.() ?? null,
+  }));
+  assert.ok(result.texturedVerts >= 6, `the visible center node is submitted: ${JSON.stringify(result)}`);
+  assert.ok(result.texturedVerts <= 12, `only the visible node quad should be submitted (got ${result.texturedVerts} textured vertices)`);
+  assert.ok(result.texturedDraws <= 2, `visible quads should stay merged across offscreen slots (got ${result.texturedDraws} batches)`);
+  assert.equal(result.error, 0, 'no WebGL errors during culling');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: incremental add moves plain-rect selection ring and batches >800 labels without texture thrash', async t => {
+  const sqGraph = {
+    version: 2,
+    title: 'sq-add',
+    mode: 'node',
+    nodes: [
+      { id: 'n1', label: 'First', x: -200, y: 0, order: 0, shape: 'square', color: '#f43f5e', strokeColor: '#f43f5e', width: 70, height: 70 },
+    ],
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: false,
+      nodeShape: 'square',
+      nodeColor: '#f43f5e',
+      nodeStrokeColor: '#f43f5e',
+      nodeWidth: 70,
+      nodeHeight: 70,
+      graphDefaults: { labelsPolicy: 'off' },
+      camera: { x: -500, y: -300, w: 1000, h: 600 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph: sqGraph });
+  // Hide matrix/edges panes so canvas coordinates stay large and predictable.
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 4);
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(box && box.width > 400 && box.height > 300);
+
+  const p1 = { x: box.x + box.width * 0.48, y: box.y + box.height * 0.5 };
+  const p2 = { x: box.x + box.width * 0.72, y: box.y + box.height * 0.5 };
+  await page.mouse.click(p1.x, p1.y);
+  await settle(page, 4);
+  const shot1 = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  await page.mouse.click(p2.x, p2.y);
+  await settle(page, 4);
+  const shot2 = decodePng(await page.locator('#graphGlCanvas').screenshot());
+
+  const countRing = (img, cx, cy) => {
+    let cyan = 0, rose = 0;
+    const x0 = Math.max(0, Math.floor(cx - 65)), x1 = Math.min(img.width - 1, Math.ceil(cx + 65));
+    const y0 = Math.max(0, Math.floor(cy - 65)), y1 = Math.min(img.height - 1, Math.ceil(cy + 65));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * img.width + x) * img.channels;
+        const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
+        if (g > 170 && b > 190 && r < 90) cyan++;
+        if (r > 190 && g < 110 && b > 60 && b < 140) rose++;
+      }
+    }
+    return { cyan, rose };
+  };
+  const r1Before = countRing(shot1, p1.x - box.x, p1.y - box.y);
+  const r1After = countRing(shot2, p1.x - box.x, p1.y - box.y);
+  const r2After = countRing(shot2, p2.x - box.x, p2.y - box.y);
+  assert.ok(r1Before.rose > 200 && r1Before.cyan > 80, `first added square should be painted with selection ring (${JSON.stringify(r1Before)})`);
+  assert.ok(r1After.rose > 200 && r1After.cyan < 10, `first square selection ring should clear when second node is added (${JSON.stringify(r1After)})`);
+  assert.ok(r2After.rose > 200 && r2After.cyan > 80, `second added square should be painted with selection ring (${JSON.stringify(r2After)})`);
+  assert.deepEqual(consoleErrors, []);
+
+  // >800 unique labels: atlas must batch draws and avoid thrashing textures on add.
+  const manyNodes = Array.from({ length: 900 }, (_, i) => ({
+    id: `m${i + 1}`, label: `Lab${i + 1}`, x: (i % 30) * 110, y: Math.floor(i / 30) * 110,
+    shape: 'circle', color: '#0ea5e9', width: 50, height: 50,
+  }));
+  const manyGraph = {
+    version: 2,
+    title: 'many-labels',
+    mode: 'node',
+    nodes: manyNodes,
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' }, camera: { x: -450, y: -450, w: 1200, h: 800 } },
+  };
+  const { page: pMany, consoleErrors: errsMany } = await open(t, {
+    graph: manyGraph,
+    patch: () => {
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, opts) {
+        const ctx = orig.call(this, type, opts);
+        if (ctx && (type === 'webgl' || type === 'experimental-webgl') && !ctx.__cntWrapped) {
+          ctx.__cntWrapped = true;
+          const c = { createTexture: 0, drawArrays: 0, bufferData: 0 };
+          window.__glCnt = c;
+          window.__glRef = ctx;
+          for (const k of Object.keys(c)) {
+            const fn = ctx[k];
+            ctx[k] = function () { c[k]++; return fn.apply(this, arguments); };
+          }
+        }
+        return ctx;
+      };
+    },
+  });
+  await pMany.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(pMany, 4);
+  const mbox = await pMany.locator('#graphGlCanvas').boundingBox();
+  await pMany.mouse.click(mbox.x + 80, mbox.y + 80); // warm selected circle entry
+  await settle(pMany, 4);
+  const before = await pMany.evaluate(() => ({ ...window.__glCnt }));
+  await pMany.mouse.click(mbox.x + 200, mbox.y + 80);
+  await settle(pMany, 4);
+  const res = await pMany.evaluate(() => ({
+    cnt: { ...window.__glCnt },
+    err: window.__glRef.getError(),
+    a11y: document.getElementById('graphA11yLayer')?.textContent || '',
+  }));
+  assert.equal(res.err, 0, 'no WebGL error on >800-label add');
+  assert.match(res.a11y, /902 nodes/, `expected 902 nodes, got: ${res.a11y}`);
+  assert.equal(res.cnt.createTexture - before.createTexture, 0, 'no texture churn on >800-label add');
+  assert.equal(res.cnt.bufferData - before.bufferData, 0, 'no VBO reallocation on >800-label add');
+  assert.ok(res.cnt.drawArrays - before.drawArrays <= 20, `expected atlas-batched drawArrays, got ${res.cnt.drawArrays - before.drawArrays}`);
+  assert.deepEqual(errsMany, []);
+});
+
+test('webgl: incremental edits keep pixels and GL error state accurate', async t => {
+  const graph = {
+    version: 2,
+    title: 'inc-pixels',
+    mode: 'select',
+    viewBox: { x: 0, y: 0, w: 1000, h: 600 },
+    nodes: [
+      { id: 'n1', label: 'A', x: 200, y: 300, order: 0, shape: 'circle', color: '#0ea5e9', strokeColor: '#0ea5e9', width: 70, height: 70 },
+      { id: 'n2', label: 'B', x: 520, y: 300, order: 1, shape: 'circle', color: '#a855f7', strokeColor: '#a855f7', width: 70, height: 70 },
+      { id: 'n3', label: 'C', x: 820, y: 300, order: 2, shape: 'square', color: '#f59e0b', strokeColor: '#f59e0b', width: 70, height: 70 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', direction: 'directed', weight: '', color: '#64748b', strokeSize: 5 },
+      { id: 'e2', from: 'n2', to: 'n3', direction: 'directed', weight: '', color: '#64748b', strokeSize: 5 },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      inheritDefaults: false,
+      graphDefaults: { labelsPolicy: 'on', edgeWeightMode: 'none' },
+    },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, opts) {
+        const ctx = orig.call(this, type, opts);
+        if (ctx && (type === 'webgl' || type === 'experimental-webgl')) window.__glRef = ctx;
+        return ctx;
+      };
+    },
+  });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 4);
+  const box = await page.locator('#graphGlCanvas').boundingBox();
+  const toPage = async (wx, wy) => page.evaluate(({ wx, wy }) => {
+    const saved = JSON.parse(localStorage.getItem('graph-editor-pro-v2') || '{}');
+    const vb = saved.viewBox || { x: 0, y: 0, w: 1000, h: 600 };
+    const r = document.getElementById('graphGlCanvas').getBoundingClientRect();
+    const s = Math.min(r.width / vb.w, r.height / vb.h);
+    return { x: r.left + (r.width - vb.w * s) / 2 + (wx - vb.x) * s, y: r.top + (r.height - vb.h * s) / 2 + (wy - vb.y) * s };
+  }, { wx, wy });
+
+  const countInBox = (img, cx, cy, half, pred) => {
+    let n = 0;
+    const x0 = Math.max(0, Math.floor(cx - half)), x1 = Math.min(img.width - 1, Math.ceil(cx + half));
+    const y0 = Math.max(0, Math.floor(cy - half)), y1 = Math.min(img.height - 1, Math.ceil(cy + half));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * img.width + x) * img.channels;
+        if (pred(img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3])) n++;
+      }
+    }
+    return n;
+  };
+  const isRed = (r, g, b) => r > 190 && g < 100 && b < 100;
+  const isGreen = (r, g, b) => g > 170 && r < 100 && b < 130;
+  const isAmber = (r, g, b) => r > 200 && g > 130 && g < 190 && b < 60;
+  const isCyanHalo = (r, g, b) => g > 160 && b > 190 && r < 120;
+
+  // 1. Change n1 (circle) color to red and n3 (square) color to green.
+  let p = await toPage(200, 300);
+  await page.mouse.click(p.x, p.y);
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('selNodeColor');
+    el.value = '#ef4444';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  let shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) > 200, 'n1 recolored to red');
+
+  const p3 = await toPage(820, 300);
+  await page.mouse.click(p3.x, p3.y);
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('selNodeColor');
+    el.value = '#22c55e';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isGreen) > 200, 'n3 square recolored to green');
+
+  // 2. Select e1 -> cyan halo appears at midpoint; switch to e2 -> halo moves from e1 to e2; recolor e2 to red.
+  const pe1 = await toPage(360, 300);
+  const pe2 = await toPage(670, 300);
+  await page.mouse.click(pe1.x, pe1.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe1.x - box.x, pe1.y - box.y, 35, isCyanHalo) > 30, 'e1 shows selection halo');
+
+  await page.mouse.click(pe2.x, pe2.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe1.x - box.x, pe1.y - box.y, 35, isCyanHalo) < 10, 'e1 selection halo cleared when e2 selected');
+  assert.ok(countInBox(shot, pe2.x - box.x, pe2.y - box.y, 35, isCyanHalo) > 30, 'e2 shows selection halo');
+
+  await page.evaluate(() => {
+    const el = document.getElementById('selEdgeColor');
+    el.value = '#ef4444';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 4);
+  // Click empty canvas so the halo clears and we can see the red edge body directly.
+  const empty = await toPage(200, 100);
+  await page.mouse.click(empty.x, empty.y);
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, pe2.x - box.x, pe2.y - box.y, 35, isRed) > 40, 'e2 edge body recolored to red');
+
+  // 3. Add a parallel edge n2 -> n3 -> creates curved off-axis edge pixels above/below y=300
+  //    (parallel spacing is 30 -> ±15 control point -> ±7.5..15 curve separation).
+  await page.click('#modeEdge');
+  const p2 = await toPage(520, 300);
+  await page.mouse.move(p2.x, p2.y);
+  await page.mouse.down();
+  await page.mouse.move(p3.x, p3.y, { steps: 6 });
+  await page.mouse.up();
+  await settle(page, 4);
+  const a11yAfterPar = await page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+  assert.match(a11yAfterPar, /3 edges/, `parallel edge should be added (${a11yAfterPar})`);
+  // Clear selection so we inspect both curved parallel lanes directly (e2 is red, new edge is slate/cyan).
+  await page.click('#modeSelect');
+  await page.mouse.click(empty.x, empty.y);
+  await settle(page, 4);
+  const aboveMid = await toPage(670, 290);
+  const belowMid = await toPage(670, 310);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  const lanePx = countInBox(shot, aboveMid.x - box.x, aboveMid.y - box.y, 12, isRed)
+    + countInBox(shot, belowMid.x - box.x, belowMid.y - box.y, 12, isRed);
+  assert.ok(lanePx > 20, `existing red edge e2 should shift to curved parallel lane (px=${lanePx})`);
+
+  // 4. Delete n1 (red) -> red pixels vanish; add a new node right after delete -> renders cleanly; undo restores n1.
+  await page.click('#modeSelect');
+  await page.mouse.click(p.x, p.y);
+  await settle(page, 3);
+  await page.click('#btnDelete');
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) < 10, 'deleted n1 pixels removed');
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isGreen) > 200, 'n3 stays intact after deleting n1');
+
+  await page.click('#modeNode');
+  const pNew = await toPage(200, 480);
+  await page.mouse.click(pNew.x, pNew.y);
+  await settle(page, 4);
+  const a11yAfterAdd = await page.evaluate(() => document.getElementById('graphA11yLayer')?.textContent || '');
+  assert.match(a11yAfterAdd, /3 nodes/, 'node added after delete');
+  await page.click('#btnUndo');
+  await settle(page, 3);
+  await page.click('#btnUndo');
+  await settle(page, 4);
+  shot = decodePng(await page.locator('#graphGlCanvas').screenshot());
+  assert.ok(countInBox(shot, p.x - box.x, p.y - box.y, 40, isRed) > 200, 'undo restores deleted n1 pixels');
+  assert.ok(countInBox(shot, p3.x - box.x, p3.y - box.y, 40, isAmber) === 0, 'n3 keeps green color after undo of delete');
+
+  const glErr = await page.evaluate(() => window.__glRef.getError());
+  assert.equal(glErr, 0, `expected zero GL errors across incremental edits, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: ResizeObserver-cached viewport updates on pane toggle and flip keeps incremental buffers intact', async t => {
+  const g = {
+    version: 2,
+    title: 'vp-flip',
+    mode: 'select',
+    nodes: [
+      { id: 'n1', label: 'A', x: -160, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 50, height: 50 },
+      { id: 'n2', label: 'B', x: 160, y: 0, order: 1, shape: 'circle', color: '#22c55e', width: 50, height: 50 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', color: '#ef4444', strokeSize: 4, label: '', weight: '' },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      autosave: true,
+      graphDefaults: { labelsPolicy: 'off' },
+      camera: { x: -400, y: -250, w: 800, h: 500 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph: g });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+  const fullBox = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(fullBox && fullBox.height > 400, 'canvas expanded without bottom panes');
+
+  // Show bottom panes -> ResizeObserver + layout signature must update cached viewport & canvas height.
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.add('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+  const shrunkBox = await page.locator('#graphGlCanvas').boundingBox();
+  assert.ok(shrunkBox && shrunkBox.height < fullBox.height - 40, `canvas shrunk after pane toggle (${shrunkBox?.height} vs ${fullBox.height})`);
+
+  // Select e1 by clicking its midpoint in the shrunk viewport, flip direction, verify zero GL errors.
+  const midX = shrunkBox.x + shrunkBox.width / 2;
+  const midY = shrunkBox.y + shrunkBox.height / 2;
+  await page.mouse.click(midX, midY);
+  await settle(page, 4);
+  const flipDisabled = await page.locator('#btnFlipEdges').isDisabled();
+  assert.equal(flipDisabled, false, 'edge hit-test succeeded after viewport resize');
+  await page.evaluate(() => document.getElementById('btnFlipEdges')?.click());
+  await settle(page, 4);
+  const afterFlipGraph = await savedGraph(page, g => g.edges?.[0]?.from === 'n2' && g.edges?.[0]?.to === 'n1');
+  assert.equal(`${afterFlipGraph.edges[0].from}->${afterFlipGraph.edges[0].to}`, 'n2->n1', 'flipped edge persisted as n2->n1');
+  // Undo in WebGL restores n1->n2 cleanly with zero GL errors.
+  await page.click('#btnUndo');
+  await settle(page, 4);
+  const afterUndoGraph = await savedGraph(page, g => g.edges?.[0]?.from === 'n1' && g.edges?.[0]?.to === 'n2');
+  assert.equal(`${afterUndoGraph.edges[0].from}->${afterUndoGraph.edges[0].to}`, 'n1->n2', 'undo restored flipped edge to n1->n2');
+  const glErr = await page.evaluate(() => {
+    const c = document.getElementById('graphGlCanvas');
+    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    return gl ? gl.getError() : -1;
+  });
+  assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replacing clicks toggle edge/node selection pixels', async (t) => {
+  const g = {
+    version: 2,
+    title: 'shift-replace',
+    mode: 'select',
+    nodes: [
+      { id: 'n1', label: 'A', x: -200, y: 0, order: 0, shape: 'circle', color: '#f97316', width: 64, height: 64 },
+      { id: 'n2', label: 'B', x: 200, y: 0, order: 1, shape: 'square', color: '#22c55e', width: 64, height: 64 },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', color: '#ef4444', strokeSize: 4, label: '', weight: '' },
+    ],
+    settings: {
+      renderBackend: 'webgl',
+      autosave: false,
+      canvasBgColor: '#020617',
+      graphDefaults: { labelsPolicy: 'off' },
+    },
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+  };
+  const { page, consoleErrors } = await open(t, { graph: g });
+  await page.evaluate(() => {
+    const m = document.querySelector('.main');
+    if (m) m.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+
+  // Hide the SVG gizmo overlay during PNG capture so its cyan dashed bounds
+  // (.gizmo-bounds at x=-232, overlapping n1's left stroke) and center handle
+  // (.gizmo-box-accent at (0,0)) never mask or mimic WebGL selection pixels.
+  const countCyan = async (cx, cy, half) => {
+    const buf = await page.locator('#graphGlCanvas').screenshot({
+      style: '#gizmoLayer { visibility: hidden !important; }',
+    });
+    const { width, height, channels, data } = decodePng(buf);
+    const box = await page.locator('#graphGlCanvas').boundingBox();
+    const lx = Math.round(cx - box.x);
+    const ly = Math.round(cy - box.y);
+    let hits = 0;
+    for (let y = Math.max(0, ly - half); y <= Math.min(height - 1, ly + half); y++) {
+      for (let x = Math.max(0, lx - half); x <= Math.min(width - 1, lx + half); x++) {
+        const i = (y * width + x) * channels;
+        if (data[i] < 100 && data[i + 1] > 180 && data[i + 2] > 200) hits++;
+      }
+    }
+    return hits;
+  };
+
+  // Shrink/shift #canvasWrap inside .workspace (without changing class or inline
+  // style on .main/#canvasWrap/#graphCanvas or firing window resize) and click
+  // e1's shifted midpoint synchronously in the same tick before ResizeObserver.
+  const coords = await page.evaluate(() => {
+    const svg = document.getElementById('graphCanvas');
+    const before = svg.getBoundingClientRect();
+    const banner = document.createElement('div');
+    banner.id = 'testShiftBanner';
+    banner.style.height = '96px';
+    banner.style.flexShrink = '0';
+    const main = document.querySelector('.main');
+    main.parentNode.insertBefore(banner, main);
+    const r = svg.getBoundingClientRect();
+    const midX = r.left + r.width / 2;
+    const midY = r.top + r.height / 2;
+    const wrap = document.getElementById('canvasWrap');
+    for (const type of ['pointerdown', 'pointerup']) {
+      wrap.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, button: 0, isPrimary: true,
+        buttons: type === 'pointerdown' ? 1 : 0, pointerId: 1, pointerType: 'mouse',
+        clientX: midX, clientY: midY,
+      }));
+    }
+    // n1 is at world (-200, 0) with radius 32 inside the 1000x660 viewBox centered at (0, 0).
+    // Probe n1's selection ring on its far-left side (opposite e1) and e1 off-center (+95, 0)
+    // so neither probe overlaps the other element or n2's arrowhead.
+    const s = Math.min(r.width / 1000, r.height / 660);
+    return {
+      midYBefore: before.top + before.height / 2,
+      svgHeight: r.height,
+      midX, midY,
+      edgeProbeX: midX + 95 * s,
+      n1X: midX - 200 * s, n1Y: midY,
+      n1RingX: midX - 236 * s, ringHalf: Math.max(8, Math.round(8 * s)),
+    };
+  });
+  assert.ok(Math.abs(coords.midYBefore - coords.midY) > 20, `expected layout shift to move midpoint (${coords.midYBefore} -> ${coords.midY})`);
+  await page.waitForFunction(h => {
+    const c = document.getElementById('graphGlCanvas');
+    return c && Math.abs(c.getBoundingClientRect().height - h) <= 1;
+  }, coords.svgHeight);
+  await settle(page, 4);
+  const a11y1 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y1 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected after unkeyed layout shift, got: ${a11y1}`);
+  const edgeCyanSelected = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  assert.ok(edgeCyanSelected > 10, `expected cyan edge halo after selecting e1 (hits=${edgeCyanSelected})`);
+
+  // Replacing click: e1 -> atlas circle n1. Edge halo must clear and node ring must appear.
+  await page.mouse.click(coords.n1X, coords.n1Y);
+  await settle(page, 6);
+  const a11y2 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y2 || '', /Selected: 1 nodes, 0 edges/, `expected n1 selected after replacing click, got: ${a11y2}`);
+  const edgeCyanCleared = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  const nodeCyanSelected = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  assert.ok(edgeCyanCleared < 5, `expected e1 cyan halo cleared on replacing click (hits=${edgeCyanCleared})`);
+  assert.ok(nodeCyanSelected > 10, `expected n1 cyan selection ring on replacing click (hits=${nodeCyanSelected})`);
+
+  // Replacing click back: n1 -> e1. Node ring must clear and edge halo must return.
+  await page.mouse.click(coords.midX, coords.midY);
+  await settle(page, 6);
+  const a11y3 = await page.locator('#graphA11yLayer').textContent();
+  assert.match(a11y3 || '', /Selected: 0 nodes, 1 edges/, `expected e1 selected on reverse replacing click, got: ${a11y3}`);
+  const nodeCyanCleared = await countCyan(coords.n1RingX, coords.n1Y, coords.ringHalf);
+  const edgeCyanReturned = await countCyan(coords.edgeProbeX, coords.midY, 18);
+  assert.ok(nodeCyanCleared < 5, `expected n1 cyan ring cleared on reverse replacing click (hits=${nodeCyanCleared})`);
+  assert.ok(edgeCyanReturned > 10, `expected e1 cyan halo returned on reverse replacing click (hits=${edgeCyanReturned})`);
+
+  const glErr = await page.evaluate(() => {
+    const c = document.getElementById('graphGlCanvas');
+    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    return gl ? gl.getError() : -1;
+  });
+  assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+
+// ---------------------------------------------------------------------------
+// Regression tests for the add-latency review findings (PR #71 review round):
+// text-memo/atlas liveness across label churn, edge-halo tracking outside the
+// selection-only frame, combined selection deltas, plate-label device-pixel
+// raster parity, and endpoint type re-anchoring + unlabeled-node repaints.
+// ---------------------------------------------------------------------------
+
+test('webgl: >800-label off/on churn rebinds from the atlas without deleted-texture binds', async t => {
+  const patch = () => {
+    window.__deletedTex = new Set();
+    window.__badBinds = 0;
+    window.__newTex = 0;
+    const del = WebGLRenderingContext.prototype.deleteTexture;
+    WebGLRenderingContext.prototype.deleteTexture = function (tex) { if (tex) window.__deletedTex.add(tex); return del.call(this, tex); };
+    const bind = WebGLRenderingContext.prototype.bindTexture;
+    WebGLRenderingContext.prototype.bindTexture = function (target, tex) {
+      if (tex && window.__deletedTex.has(tex)) window.__badBinds++;
+      return bind.call(this, target, tex);
+    };
+    const create = WebGLRenderingContext.prototype.createTexture;
+    WebGLRenderingContext.prototype.createTexture = function () { window.__newTex++; return create.call(this); };
+  };
+  const graph = structuredClone(GRAPH);
+  graph.nodes = []; graph.edges = [];
+  graph.settings = { renderBackend: 'webgl', canvasBgColor: '#020617', graphDefaults: { labelsPolicy: 'on' } };
+  for (let i = 0; i < 880; i++) {
+    graph.nodes.push({
+      id: 'n' + i, label: 'Label ' + i,
+      x: (i % 37) * 24 - 432, y: Math.floor(i / 37) * 8.5 - 280,
+      order: i, shape: 'circle', color: '#0ea5e9', width: 10, height: 10, labelColor: '#ffffff', labelSize: 3,
+    });
+  }
+  const { page, consoleErrors } = await open(t, { graph, patch });
+  await settle(page, 6);
+  await hideHud(page);
+  // Labels off -> labels on: the churn that poisoned the old per-label texture
+  // cache with deleted-texture binds. The atlas keeps page-level allocations
+  // across the cycle (that is its job), so the lifecycle invariants are the
+  // bind guard below and zero texture allocations on later adds.
+  await page.evaluate(() => {
+    const el = document.getElementById('defLabelsPolicy');
+    el.value = 'off'; el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 3);
+  await page.evaluate(() => {
+    const el = document.getElementById('defLabelsPolicy');
+    el.value = 'on'; el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle(page, 6);
+  // Two real adds so the memo serves hits across frames while the atlas holds
+  // the churned label set. Taps target rows found to be pure background at
+  // run time — the fitted label band moves with font metrics across browsers.
+  await page.evaluate(() => document.querySelector('[data-mode="node"]').click());
+  await settle(page, 4);
+  // Take the texture baseline as late as possible: atlas page flushes are
+  // frame-driven, and a flush landing between an early baseline and the taps
+  // would be misattributed to the adds.
+  await page.locator('#graphGlCanvas').screenshot();
+  await settle(page, 2);
+  const afterChurn = await page.evaluate(() => window.__newTex);
+  await tapEmpty(page, 0.35);
+  await settle(page, 4);
+  await tapEmpty(page, 0.65);
+  await settle(page, 6);
+  assert.match(await a11ySel(page), /882 nodes/, 'both taps added nodes (empty canvas rows)');
+
+  const bad = await page.evaluate(() => ({ badBinds: window.__badBinds, newTex: window.__newTex }));
+  assert.equal(bad.badBinds, 0, 'the text memo/atlas must never hand back a deleted texture');
+  assert.equal(bad.newTex - afterChurn, 0, `adds after the churn must allocate no textures (got ${bad.newTex - afterChurn})`);
+  const flags = await glFlags(page);
+  assert.equal(flags.glError, 0, 'no GL error after rendering >800 labels and adding nodes');
+  // Visibility check across white AND gray AA bands: 3px labels antialias
+  // soft in some browsers (system font vs bundled), so a near-white-only
+  // probe undercounts. The bands tile (134..255); a vanished label set is 0.
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#ffffff', '#d0d0d0', '#a0a0a0'] });
+  const labelPx = (px.blobs['#ffffff']?.count || 0) + (px.blobs['#d0d0d0']?.count || 0) + (px.blobs['#a0a0a0']?.count || 0);
+  assert.ok(labelPx > 30, `labels still painted after the off/on churn (${labelPx} label-toned sampled px across white/gray AA bands)`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: edge halos track selection on camera+selection frames and combined replaces', async t => {
+  const graph = structuredClone(GRAPH);
+  // The weight-colour ramp's low end defaults to #22d3ee — the halo probe
+  // colour — so weight-tinted edges would masquerade as halo pixels. Steer
+  // the ramp (and e3's stock colour) clear of the probe tolerance.
+  graph.settings.canvasBgColor = '#020617';
+  graph.settings.graphDefaults = { edgeWeightColorLow: '#0f766e', edgeWeightColorHigh: '#d946ef' };
+  graph.nodes.push({ id: 'n4', label: 'Delta', x: 200, y: 180, order: 3, shape: 'circle', color: '#a78bfa', width: 90, height: 60 });
+  graph.edges[2].color = '#f43f5e';
+  const { page, consoleErrors } = await open(t, { graph });
+  await hideHud(page);
+  // Largest-component blobs: node colours can share the toolbar accent.
+  let b1 = await blob(page, '#graphGlCanvas', '#0ea5e9');
+  let b2 = await blob(page, '#graphGlCanvas', '#22c55e');
+  const b3 = await blob(page, '#graphGlCanvas', '#f59e0b');
+  assert.ok(b1 && b2 && b3, 'base nodes painted');
+  // e1 is the straight segment between the node centres: its midpoint is on
+  // the edge pixels regardless of label/weight overlays (hit test is geometry).
+  let mid = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+  const halo = () => regionCount(page, '#graphGlCanvas', { x0: mid.x - 60, x1: mid.x + 60, y0: mid.y - 30, y1: mid.y + 30 }, '#22d3ee');
+
+  // 1. Plain edge click: selection-only frame paints the halo.
+  await coalescedInput(page, { down: mid, up: mid });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 1 edges/);
+  assert.ok(await halo() > 20, 'edge halo painted after a plain edge click');
+
+  // 2. Combined replacing click (node on, edge off in one frame): ring on, halo off.
+  await coalescedInput(page, { down: { x: b3.x, y: b3.y }, up: { x: b3.x, y: b3.y } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/);
+  assert.ok(await halo() < 10, 'edge halo cleared by the combined replace');
+  const ring = await regionCount(page, '#graphGlCanvas', { x0: b3.x - 90, x1: b3.x + 90, y0: b3.y - 90, y1: b3.y + 90 }, '#22d3ee');
+  assert.ok(ring > 20, `node selection ring painted via the O(k) selection delta (${ring})`);
+
+  // 3. Coalesced edge click + camera move (selection-only is false on that
+  //    frame): the halo must still appear.
+  await coalescedInput(page, { down: mid, up: mid, wheel: { ...mid, deltaY: -240 } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 1 edges/);
+  b1 = await blob(page, '#graphGlCanvas', '#0ea5e9');
+  b2 = await blob(page, '#graphGlCanvas', '#22c55e');
+  const mid2 = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+  const halo2 = await regionCount(page, '#graphGlCanvas', { x0: mid2.x - 60, x1: mid2.x + 60, y0: mid2.y - 30, y1: mid2.y + 30 }, '#22d3ee');
+  assert.ok(halo2 > 20, `halo painted on a camera+selection combined frame (${halo2})`);
+
+  // 4. Coalesced empty click + camera move: the same frame must CLEAR the halo.
+  await coalescedInput(page, { down: { x: 30, y: 30 }, up: { x: 30, y: 30 }, wheel: { x: 30, y: 30, deltaY: -240 } });
+  await settle(page, 4);
+  assert.match(await a11ySel(page), /Selected: 0 nodes, 0 edges/);
+  // Full-canvas count is safe with the HUD hidden (its accent highlights sit
+  // within the halo probe tolerance and would masquerade as a live halo).
+  const total = await regionCount(page, '#graphGlCanvas', { x0: 0, x1: 4000, y0: 0, y1: 4000 }, '#22d3ee');
+  assert.ok(total < 10, `halo cleared on a camera+selection combined frame (${total} stray halo px)`);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo parity)', async t => {
+  const patch = () => {
+    window.__textRasterHeights = [];
+    // The text atlas blits label rasters through a small dirty-rect scratch
+    // canvas + texSubImage2D (full-page 1024² texImage2D uploads are excluded);
+    // standalone label textures arrive via texImage2D with a label-sized
+    // canvas. Both carry the raster height we need to measure. The shape atlas
+    // (GlShapeAtlas) uploads scratch canvases through the same two calls and
+    // is NOT text — filter by the upload's call stack so the ratio below
+    // compares like with like.
+    const watch = (fn) => function (...args) {
+      const src = args.find(a => a && typeof a === 'object' && a.tagName === 'CANVAS' && typeof a.height === 'number');
+      if (src && src.height <= 512 && new Error().stack.includes('GlTextCache')) window.__textRasterHeights.push(src.height);
+      return fn.apply(this, args);
+    };
+    WebGLRenderingContext.prototype.texImage2D = watch(WebGLRenderingContext.prototype.texImage2D);
+    WebGLRenderingContext.prototype.texSubImage2D = watch(WebGLRenderingContext.prototype.texSubImage2D);
+  };
+  const graph = structuredClone(GRAPH);
+  graph.nodes = [{ id: 'n1', label: 'Hi', x: 0, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 90, height: 60, labelColor: '#ffffff', labelSize: 13 }];
+  graph.edges = [];
+  // Plate mode lives in graphDefaults.labelOutline — top-level
+  // settings.labelOutlineMode is not read by labelOutlineConf() and silently
+  // tests 'outline' mode instead. The explicit viewBox pins the fit scale so
+  // raster heights are predictable across browsers and font sets.
+  graph.viewBox = { x: -150, y: -100, w: 300, h: 200 };
+  graph.settings = {
+    renderBackend: 'webgl',
+    canvasBgColor: '#020617',
+    graphDefaults: { labelsPolicy: 'on', labelOutline: 'plate', labelOutlineColor: '#020617' },
+  };
+  // Device-pixel stamping is asserted as a RATIO between dpr 1 and dpr 2:
+  // raster heights scale with the font metrics of whatever fallback font the
+  // environment resolves, so an absolute floor mis-derives across browsers —
+  // but h(dpr2)/h(dpr1) ≈ 2 whenever the memo stamps device pixels, and ≈ 1
+  // if it ever stamps CSS pixels again.
+  const probe = async (deviceScaleFactor) => {
+    const { page, consoleErrors } = await open(t, { graph, patch, deviceScaleFactor });
+    await settle(page, 5);
+    await hideHud(page);
+    const nodeBlob = await blob(page, '#graphGlCanvas', '#0ea5e9');
+    const heights = await page.evaluate(() => window.__textRasterHeights);
+    await page.close();
+    return { heights, nodeBlob, consoleErrors };
+  };
+  const r1 = await probe(1);
+  const r2 = await probe(2);
+  assert.ok(r1.nodeBlob && r1.nodeBlob.count > 800 && r1.nodeBlob.count < 60000, `node painted at the pinned fit scale (dpr1 ${r1.nodeBlob?.count} sampled px)`);
+  assert.ok(r1.heights.length > 0 && r2.heights.length > 0, `label rasters were produced (dpr1 ${r1.heights.length}, dpr2 ${r2.heights.length})`);
+  const h1 = Math.max(...r1.heights), h2 = Math.max(...r2.heights);
+  const ratio = h2 / h1;
+  assert.ok(ratio > 1.6 && ratio < 2.4,
+    `plate pass must stamp device pixels (max raster h1=${h1}, h2=${h2}, ratio=${ratio.toFixed(2)} — a CSS-pixel raster gives ratio ~1)`);
+  assert.deepEqual(r2.consoleErrors, []);
+});
+
+test('webgl: changing a node type re-anchors incident edges and repaints unlabeled nodes (type-style geometry)', async t => {
+  const graph = structuredClone(GRAPH);
+  // Colours chosen to avoid the UI chrome palette (#0ea5e9 accent, #94a3b8
+  // icons) so the largest-component blobs are the node/edge themselves.
+  graph.nodes = [
+    { id: 'n1', label: 'Anchor', x: -180, y: 0, order: 0, type: 'small', color: '#f97316' },
+    { id: 'n2', label: 'Target', x: 180, y: 0, order: 1, shape: 'square', width: 90, height: 60, color: '#22c55e' },
+    // Unlabeled + edgeless: only an actual repaint can show its type change.
+    { id: 'n3', label: '', x: 0, y: 230, order: 2, type: 'small', color: '#a78bfa' },
+  ];
+  graph.edges = [{ id: 'e1', from: 'n1', to: 'n2', directed: true, direction: 'directed', type: '', color: '#f472b6' }];
+  graph.settings = {
+    renderBackend: 'webgl',
+    nodeTypeStyles: {
+      small: { width: 40, height: 40, shape: 'circle' },
+      big: { width: 150, height: 110, shape: 'rect' },
+    },
+  };
+  const { page, consoleErrors } = await open(t, { graph });
+  await hideHud(page);
+  // Largest-component blobs keep the node/edge centroids clear of the
+  // cursor-following toolbar's same-coloured accent and icons.
+  const nodeBefore = await blob(page, '#graphGlCanvas', '#f97316');
+  const edgeBefore = await blob(page, '#graphGlCanvas', '#f472b6');
+  assert.ok(nodeBefore && edgeBefore, 'anchor node and its edge painted');
+  // Select the anchor node (synthetic tap) and change its type through the panel.
+  await coalescedInput(page, { down: { x: nodeBefore.x, y: nodeBefore.y }, up: { x: nodeBefore.x, y: nodeBefore.y } });
+  await settle(page, 3);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/, 'the anchor node is selected');
+  // Single-node selections edit through #selNodeType (#mulNodeType is the
+  // multi-selection batch field and only exists for 2+ selected items).
+  assert.ok(await page.locator('#selNodeType').count(), 'the type change control is rendered for typed nodes');
+  // Open the tools sidebar so the field is interactable; force the fill in
+  // case the selection section is not the active tab.
+  await page.evaluate(() => {
+    document.getElementById('btnMenu')?.click();
+    const panel = document.getElementById('toolsPanel');
+    if (panel) { panel.classList.add('open'); panel.removeAttribute('inert'); panel.setAttribute('aria-hidden', 'false'); }
+  });
+  await page.locator('#selNodeType').fill('big', { force: true });
+  await page.locator('#selNodeType').press('Tab', { force: true });
+  await settle(page, 5);
+  const nodeAfter = await blob(page, '#graphGlCanvas', '#f97316');
+  const edgeAfter = await blob(page, '#graphGlCanvas', '#f472b6');
+  assert.ok(nodeAfter.count > nodeBefore.count * 1.5, `the node grew with the big type style (${nodeBefore.count} -> ${nodeAfter.count} sampled px)`);
+  // The edge is anchored to the node boundary: growing the node 40 -> 150 wide
+  // shortens the edge and moves its centroid toward the target.
+  assert.ok(edgeAfter.x > edgeBefore.x + 8, `edge re-anchored to the new boundary (${edgeBefore.x} -> ${edgeAfter.x})`);
+
+  // Phase 2: an UNLABELED, edgeless node must repaint its type change with no
+  // other edit in between. A scene-key that ignores n.type swallows exactly
+  // this change (nothing else in the frame forces a repaint).
+  const n3Before = await blob(page, '#graphGlCanvas', '#a78bfa');
+  assert.ok(n3Before && n3Before.count > 120, `unlabeled node painted (${n3Before?.count} sampled px)`);
+  await coalescedInput(page, { down: { x: n3Before.x, y: n3Before.y }, up: { x: n3Before.x, y: n3Before.y } });
+  await settle(page, 3);
+  assert.match(await a11ySel(page), /Selected: 1 nodes, 0 edges/, 'the unlabeled node is selected');
+  await page.locator('#selNodeType').fill('big', { force: true });
+  await page.locator('#selNodeType').press('Tab', { force: true });
+  await settle(page, 5);
+  const n3After = await blob(page, '#graphGlCanvas', '#a78bfa');
+  assert.ok(n3After.count > n3Before.count * 1.5,
+    `unlabeled node type change must repaint without any other edit (${n3Before.count} -> ${n3After.count} sampled px)`);
+
+  const flags = await glFlags(page);
+  assert.equal(flags.glError, 0);
   assert.deepEqual(consoleErrors, []);
 });

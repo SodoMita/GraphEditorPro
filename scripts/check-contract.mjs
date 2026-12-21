@@ -93,6 +93,24 @@ inv('GraphML export emits qvge:origin for provenance-tracked definitions', /qvge
 // --- Display heuristics stay capped (positive control: legitimate caps remain) ---
 inv('definition names stay capped at 128 as a display heuristic', /const rawName = String\(\(attribute as AnyRecord\)\.name \?\? ''\)\.trim\(\)\.slice\(0, 128\)/.test(core));
 
+// --- Tessellated glyph rendering: real triangles, never Canvas text/path rastering ---
+const tess = read('22-glyph-tessellation.ts');
+const webgl = read('21-webgl-backend.ts');
+const buildSrc = readFileSync(join(root, 'scripts/build.mjs'), 'utf8');
+inv('the tessellation module never touches Canvas text/path raster APIs', !/(fillText|strokeText|getContext|\.fill\(\)|\.stroke\(\))/.test(tess));
+inv('the Canvas straight-font fast path is gone (renderStraightFontText)', !all.includes('renderStraightFontText'));
+inv('supported faces are gated on an explicit outline problem before rasterising', /const outlineProblem = parsed \? fontOutlineProblem\(parsed, text\) : null/.test(webgl) && /'face-not-parseable'/.test(webgl) && /'no-font-face'/.test(webgl) && /'glyph-coverage'/.test(webgl));
+inv('tessellated pixels stage through putImageData and count as tessellated', /c2\.putImageData\(image, absX, absY\)/.test(webgl) && /glyphRasterStats\.tessellated\+\+/.test(webgl));
+inv('the Canvas text fallback is explicit and only runs when tessellation fails', /if \(!blitTessellated\(c2, 0, 0\)\) paintGlyph\(c2\)/.test(webgl) && /if \(!blitTessellated\(p\.ctx, ox, oy\)\)/.test(webgl));
+inv('the fill rule comes from the face (glyphFillRuleFor), overridable per call', /options\.fillRule \|\| glyphFillRuleFor\(font, glyph\)/.test(tess));
+inv('triangulated output is validated against the fill rule, with a winding-rule trapezoid fallback', /function glyphWindingAt/.test(tess) && /function tessellateGlyphTraps/.test(tess) && /glyphRasterStats\.scanlineFallback\+\+/.test(tess));
+inv('the IIFE bundle exports both opentype.js parse and earcut', /export \{ parse \} from 'opentype\.js'/.test(buildSrc) && /export \{ default as earcut \} from 'earcut'/.test(buildSrc));
+inv('colour layer glyphs rasterise through the tessellator (COLR/CPAL, not Canvas)', /function parseColorFont/.test(webgl) && /__gepColor/.test(webgl) && /function glyphColorLayers/.test(tess) && /glyphColorLayers\(font, glyph\.index\)/.test(tess));
+inv('faces whose glyphs carry no outlines are gated to the Canvas fallback (bitmap emoji)', /!outline\.commands \|\| !outline\.commands\.length/.test(webgl) && /\/\\s\/u\.test\(ch\)/.test(webgl));
+inv('COLRv1 paint graphs evaluate into the same layer pipeline as v0 (transforms + gradients)', /evalColorV1/.test(webgl) && /glyphGradientAt/.test(tess) && /invertGlyphMatrix/.test(tess));
+inv('oversized labels are refused before any raster or canvas allocation', webgl.includes("'label-too-large'") && tess.includes('!(w * h <= 4194304)'));
+inv('COLRv1 foreground paint alpha is preserved for solids and gradient stops', webgl.includes('part.a = alpha * 255') && webgl.includes('fg: true, a: alpha * 255') && tess.includes('(fill[3] * (layer.a === undefined ? 255 : layer.a)) / 255') && tess.includes('(fill[3] * (s.a === undefined ? 255 : s.a)) / 255'));
+
 if (failures.length) {
   console.error(`\nContract check failed: ${failures.length} invariant(s) broken:\n- ${failures.join('\n- ')}`);
   process.exit(1);

@@ -132,8 +132,8 @@
       nodes.forEach(id => nodeSet.delete(id));
       edges.forEach(id => edgeSet.delete(id));
     } else {
-      nodes.forEach(id => nodeById(id) && nodeSet.add(id));
-      edges.forEach(id => edgeById(id) && edgeSet.add(id));
+      if(nodes.length){ const nMap = indexFor(nodeIndex, state.nodes); for(let i = 0; i < nodes.length; i++) if(nMap.has(nodes[i])) nodeSet.add(nodes[i]); }
+      if(edges.length){ const eMap = indexFor(edgeIndex, state.edges); for(let i = 0; i < edges.length; i++) if(eMap.has(edges[i])) edgeSet.add(edges[i]); }
     }
     state.selection = { nodes:[...nodeSet], edges:[...edgeSet] };
     invalidateSelectionCache();
@@ -184,6 +184,7 @@
   }
   function syncSelectionDom(){
     const ns = selectedNodeIds(), es = selectedEdgeIds();
+    const useWebgl = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
     // One decision for the whole update, for the same reason the render pass
     // makes one: the edge accent look is chosen for the new selection as a
     // whole, so a single frame can never be half outlined and half coloured.
@@ -192,42 +193,55 @@
     // (the loops below already compare the two sets) and handed to the matrix
     // mirror, whose grid is n² inputs: a press must not touch every one of them.
     const changedNodes: string[] = [], changedEdges: string[] = [];
-    for(const id of domSelectedNodes){
-      if(!ns.has(id)){
-        changedNodes.push(id);
-        const el = nodeEl(id); if(!el) continue;
-        toggleClass(el, 'selected', false);
-        const n = nodeById(id); if(n){ const v = nodeVisualC(n); syncNodeSelRing(el, n, v.shape, v.width, v.height, false); }
+    if(useWebgl){
+      for(const id of domSelectedNodes) if(!ns.has(id)) changedNodes.push(id);
+      for(const id of ns) if(!domSelectedNodes.has(id)) changedNodes.push(id);
+      for(const id of domSelectedEdges) if(!es.has(id)) changedEdges.push(id);
+      for(const id of es) if(!domSelectedEdges.has(id)) changedEdges.push(id);
+    } else {
+      const nMap = (domSelectedNodes.size || ns.size) ? indexFor(nodeIndex, state.nodes) : null;
+      const eMap = (domSelectedEdges.size || es.size) ? indexFor(edgeIndex, state.edges) : null;
+      const vc = passVisuals || newVisualCache();
+      for(const id of domSelectedNodes){
+        if(!ns.has(id)){
+          changedNodes.push(id);
+          const el = nodeEl(id); if(!el) continue;
+          toggleClass(el, 'selected', false);
+          const n = nMap ? nMap.get(id) : nodeById(id);
+          if(n){ const v = nodeVisualC(n, vc); syncNodeSelRing(el, n, v.shape, v.width, v.height, false); }
+        }
       }
-    }
-    for(const id of ns){
-      if(!domSelectedNodes.has(id)){
-        changedNodes.push(id);
-        const el = nodeEl(id); if(!el) continue;
-        toggleClass(el, 'selected', true);
-        const n = nodeById(id); if(n){ const v = nodeVisualC(n); syncNodeSelRing(el, n, v.shape, v.width, v.height, true); }
+      for(const id of ns){
+        if(!domSelectedNodes.has(id)){
+          changedNodes.push(id);
+          const el = nodeEl(id); if(!el) continue;
+          toggleClass(el, 'selected', true);
+          const n = nMap ? nMap.get(id) : nodeById(id);
+          if(n){ const v = nodeVisualC(n, vc); syncNodeSelRing(el, n, v.shape, v.width, v.height, true); }
+        }
       }
-    }
-    for(const id of domSelectedEdges){
-      if(!es.has(id)){
-        changedEdges.push(id);
-        const el = edgeEl(id); if(!el) continue;
-        toggleClass(el, 'selected', false);
-        // Dropping the accent is all it takes: the edge line and its tip were
-        // never repainted, so the arrow keeps the colour the render gave it.
-        syncEdgeAccent(el, edgeById(id), edgeRenderStyleC(edgeById(id)), null, false, bulk);
+      for(const id of domSelectedEdges){
+        if(!es.has(id)){
+          changedEdges.push(id);
+          const el = edgeEl(id); if(!el) continue;
+          toggleClass(el, 'selected', false);
+          // Dropping the accent is all it takes: the edge line and its tip were
+          // never repainted, so the arrow keeps the colour the render gave it.
+          const e = eMap ? eMap.get(id) : edgeById(id);
+          syncEdgeAccent(el, e, e ? edgeRenderStyleC(e, vc) : null, null, false, bulk);
+        }
       }
-    }
-    for(const id of es){
-      if(!domSelectedEdges.has(id)){
-        changedEdges.push(id);
-        const el = edgeEl(id); if(!el) continue;
-        toggleClass(el, 'selected', true);
-        const e = edgeById(id);
-        // Stroke width of the accent follows the edge's own width, so the
-        // merged style is read here (and cached for this pass) only for the
-        // edges whose selection actually changed.
-        if(e) syncEdgeAccent(el, e, edgeRenderStyleC(e), null, true, bulk);
+      for(const id of es){
+        if(!domSelectedEdges.has(id)){
+          changedEdges.push(id);
+          const el = edgeEl(id); if(!el) continue;
+          toggleClass(el, 'selected', true);
+          const e = eMap ? eMap.get(id) : edgeById(id);
+          // Stroke width of the accent follows the edge's own width, so the
+          // merged style is read here (and cached for this pass) only for the
+          // edges whose selection actually changed.
+          if(e) syncEdgeAccent(el, e, edgeRenderStyleC(e, vc), null, true, bulk);
+        }
       }
     }
     domSelectedNodes = ns; domSelectedEdges = es;
@@ -235,7 +249,7 @@
     // The gizmo frames the selection, so it follows every selection change
     // that did not go through a full render pass.
     renderGizmo();
-    if (typeof isWebglBackendActive === 'function' && isWebglBackendActive()) {
+    if (useWebgl) {
       if (typeof scheduleGraphGlRender === 'function') scheduleGraphGlRender();
       else if (typeof graphGlRender === 'function') { try { graphGlRender(); } catch {} }
     }
@@ -248,9 +262,14 @@
   }
   function updateMatrixSelectionDom(changedNodes: string[] | null = null, changedEdges: string[] | null = null){
     if(typeof isWebglBackendActive === 'function' && isWebglBackendActive()){
-      if(typeof renderMatrixCanvas === 'function' && document.getElementById('matrixHost')?.dataset.canvasRenderer === '1') renderMatrixCanvas();
-      if(typeof renderEdgeListCanvas === 'function' && document.getElementById('edgeListHost')?.dataset.canvasRenderer === '1') renderEdgeListCanvas();
-      // keep selection mirror but DOM table is not present in canvas mode
+      if(typeof syncMatrixEdgeListCanvasSelection === 'function'){
+        syncMatrixEdgeListCanvasSelection(changedNodes, changedEdges);
+      } else {
+        if(typeof renderMatrixCanvas === 'function' && document.getElementById('matrixHost')?.dataset.canvasRenderer === '1') renderMatrixCanvas();
+        if(typeof renderEdgeListCanvas === 'function' && document.getElementById('edgeListHost')?.dataset.canvasRenderer === '1') renderEdgeListCanvas();
+      }
+      // keep selection mirror; DOM table is not active in canvas mode
+      return;
     }
     const host = $('#matrixHost');
     if(!host || !host.firstElementChild) return;
@@ -473,8 +492,10 @@
     return n;
   }
   function addNode(x,y){
+    const glAppend = typeof beginGraphGlNodesAppend === 'function' ? beginGraphGlNodesAppend(state.nodes.length) : false;
     const n = createCanvasNode(x,y);
-    state.nodes.push(n); setSelection([n.id], [], {type:'node', id:n.id}, false); pushHistory('add node'); queueRender(true, true);
+    state.nodes.push(n); setSelection([n.id], [], {type:'node', id:n.id}, false); pushHistory('add node'); queueRender(true, false);
+    if(glAppend && typeof endGraphGlNodesAppend === 'function') endGraphGlNodesAppend(1);
   }
   function addConnectedNode(from, x, y){
     if(!nodeById(from)) return;
@@ -512,28 +533,32 @@
       e.color = s.edgeColor; e.strokeSize = s.edgeStrokeSize; e.strokeStyle = s.edgeStrokeStyle; e.arrowSize = s.edgeArrowSize ?? DEFAULT_ARROW_SIZE;
       e.labelColor = s.edgeLabelColor; e.labelFont = s.edgeLabelFont; e.labelSize = s.edgeLabelSize;
     }
-    state.edges.push(e); setSelection([], [e.id], {type:'edge', id:e.id}, false); pushHistory('add edge'); queueRender(true, true);
+    state.edges.push(e); setSelection([], [e.id], {type:'edge', id:e.id}, false); pushHistory('add edge'); queueRender(true, false);
   }
   function flipSelectedEdges(){
+    const selEdges = selectedEdgeIds();
+    const eMap = selEdges.size ? indexFor(edgeIndex, state.edges) : null;
     const flipped = [];
-    for(const id of selectedEdgeIds()){
-      const e = edgeById(id);
+    for(const id of selEdges){
+      const e = eMap ? eMap.get(id) : edgeById(id);
       if(!e || edgeIsUndirected(e) || e.from === e.to) continue;
       [e.from, e.to] = [e.to, e.from];
       flipped.push(e);
     }
     if(!flipped.length) return;
     invalidateGraphIndex();
-    // Paint the new direction in this same task. The queued render pass reaches
-    // the canvas a frame later, and on a large graph that frame also carries the
-    // sidebar rebuild, so the flip used to land visibly late. updateEdgeFast is
-    // the drag-time geometry writer: it re-points one edge's path, label/weight,
-    // arrowhead and selection accent in place and leaves its geometry cache
-    // stale for the next full pass to recompute.
-    for(const e of flipped){
-      const el = edgeEl(e.id);
-      if(el){ setAttr(el, 'data-from', e.from); setAttr(el, 'data-to', e.to); }
-      updateEdgeFast(e);
+    // Paint the new direction in this same task (SVG only — WebGL renders on
+    // the next rAF and has no SVG edge elements). Hoist the visual cache and
+    // label-viewport bounds across the loop so flipping N edges does not
+    // interleave N DOM writes with N getBoundingClientRect() reflows.
+    if(!(typeof isWebglBackendActive === 'function' && isWebglBackendActive())){
+      const vc = passVisuals || newVisualCache();
+      const labelBounds = edgeLabelViewport().bounds;
+      for(const e of flipped){
+        const el = edgeEl(e.id);
+        if(el){ setAttr(el, 'data-from', e.from); setAttr(el, 'data-to', e.to); }
+        updateEdgeFast(e, vc, labelBounds);
+      }
     }
     pushHistory('flip edge direction');
     markSidebarDirty();
@@ -577,6 +602,7 @@
   }
   function addNodeFromMatrix(){
     const previousCount = state.nodes.length;
+    const glAppend = typeof beginGraphGlNodesAppend === 'function' ? beginGraphGlNodesAppend(previousCount) : false;
     const n = createNode();
     state.nodes.push(n);
     if(state.settings.matrixDimension && state.settings.matrixDimension >= previousCount){
@@ -585,6 +611,7 @@
     setSelection([n.id], [], {type:'node', id:n.id}, false);
     pushHistory('add node from matrix');
     queueRender(true);
+    if(glAppend && typeof endGraphGlNodesAppend === 'function') endGraphGlNodesAppend(1);
     toast(I18N.t('node_added_circle'));
   }
   function insertNodeFromMatrix(){
