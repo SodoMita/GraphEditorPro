@@ -23,7 +23,7 @@ const sourceHtml = readFileSync(resolve('index.html'), 'utf8');
 const closureAt = sourceHtml.lastIndexOf('})();');
 if (closureAt < 0) throw new Error('Could not find app closure for benchmark counters');
 writeFileSync(benchmarkHtml, sourceHtml.slice(0, closureAt) +
-  '\n globalThis.__rendererBenchHook = { glyphRasterStats, graphGl, sessionFonts, runtimeParsedFonts, runtimeFontResolution, state, ensureRuntimeFont, parseRuntimeFont };\n' +
+  '\n globalThis.__rendererBenchHook = { glyphRasterStats, graphGl, sessionFonts, runtimeParsedFonts, runtimeFontResolution, state, ensureRuntimeFont, parseRuntimeFont, graphGlRender };\n' +
   sourceHtml.slice(closureAt));
 try {
   const alphabet = 'OBeAVI';
@@ -98,11 +98,14 @@ try {
   await page.waitForFunction(() => document.getElementById('sessionFontStatus')?.textContent.includes('BenchmarkTess'));
   await page.waitForFunction(() => Array.from(document.fonts).some(f => f.family.replace(/^[\"']|[\"']$/g, '') === 'BenchmarkTess' && f.status === 'loaded'));
   await page.locator('#btnMenu').click();
-  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.evaluate(() => {
+    window.__rendererBenchHook.graphGlRender();
+    return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
   const fontState = await page.evaluate(() => {
     const h = window.__rendererBenchHook;
     const rec = h.ensureRuntimeFont('BenchmarkTess', 400, h.state.nodes[0]?.label || 'OBe');
-    return { nodes: h.state.nodes.length, sampleFont: h.state.nodes[0]?.labelFont, registeredFaces: h.sessionFonts.length, resolved: Boolean(rec), parsed: Boolean(rec && h.parseRuntimeFont(rec)) };
+    return { nodes: h.state.nodes.length, sampleFont: h.state.nodes[0]?.labelFont, registeredFaces: h.sessionFonts.length, resolved: Boolean(rec), parsed: Boolean(rec && h.parseRuntimeFont(rec)), tessellated: h.glyphRasterStats.tessellated, fallbackReason: h.glyphRasterStats.fallbackReason };
   });
   console.log(`scene: ${JSON.stringify(fontState)}`);
 

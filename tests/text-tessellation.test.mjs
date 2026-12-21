@@ -38,6 +38,7 @@ globalThis.__tess = {
   tessellateGlyphTraps, glyphWindingAt,
   rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
+  bitmapFontStrikeSizes, selectBitmapFontStrike,
   GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
   ensureRuntimeFont, parseRuntimeFont, parseColorFont,
   glyphGradientAt, glyphColorLineAt, invertGlyphMatrix, transformGlyphCommands,
@@ -370,6 +371,70 @@ test('counters, holes and islands survive triangulation (O, B, e)', async () => 
   assert.ok(Math.abs(evenoddArea - (400 * 400 - 200 * 200)) / (400 * 400) < 1e-6, 'evenodd keeps it as a counter');
   assert.equal(hook.glyphFillRuleFor({}, {}), 'nonzero', 'fonts default to the non-zero winding rule');
   assert.equal(hook.glyphFillRuleFor({ fillRule: 'evenodd' }, {}), 'evenodd', 'an explicit face rule is honoured');
+  assert.deepEqual(errors, []);
+});
+
+function bitmapStrikeFixtureBytes() {
+  const eblc = new Uint8Array(8 + 3 * 48);
+  const ev = new DataView(eblc.buffer);
+  ev.setUint32(0, 0x00020000);
+  ev.setUint32(4, 3);
+  for (const [i, [px, py]] of [[12, 12], [24, 20], [48, 48]].entries()) {
+    ev.setUint8(8 + i * 48 + 44, px);
+    ev.setUint8(8 + i * 48 + 45, py);
+  }
+  const sbix = new Uint8Array(24);
+  const sv = new DataView(sbix.buffer);
+  sv.setUint16(0, 1);
+  sv.setUint32(4, 2);
+  sv.setUint32(8, 16);
+  sv.setUint32(12, 20);
+  sv.setUint16(16, 16);
+  sv.setUint16(20, 32);
+  const ebdt = new Uint8Array(4);
+  const directoryLength = 12 + 3 * 16;
+  const ebdtOffset = directoryLength;
+  const eblcOffset = ebdtOffset + ebdt.byteLength;
+  const sbixOffset = eblcOffset + eblc.byteLength;
+  const bytes = new Uint8Array(sbixOffset + sbix.byteLength);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x00010000);
+  view.setUint16(4, 3);
+  const writeRecord = (at, tag, offset, length) => {
+    for (let i = 0; i < 4; i++) bytes[at + i] = tag.charCodeAt(i);
+    view.setUint32(at + 8, offset);
+    view.setUint32(at + 12, length);
+  };
+  writeRecord(12, 'EBDT', ebdtOffset, ebdt.byteLength);
+  writeRecord(28, 'EBLC', eblcOffset, eblc.byteLength);
+  writeRecord(44, 'sbix', sbixOffset, sbix.byteLength);
+  bytes.set(ebdt, ebdtOffset);
+  bytes.set(eblc, eblcOffset);
+  bytes.set(sbix, sbixOffset);
+  return bytes.buffer;
+}
+
+test('bitmap strike metadata returns only real strikes and never selects below target', async () => {
+  const { hook, errors } = await boot();
+  const sizes = hook.bitmapFontStrikeSizes(bitmapStrikeFixtureBytes());
+  assert.deepEqual(Array.from(sizes), [12, 16, 20, 32, 48], 'EBLC and sbix strike sizes are merged, conservatively normalized, and sorted');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 13), 16, 'choose the smallest supported strike at least as detailed as requested');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 32), 32, 'an exact strike is preferred');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 49), null, 'do not quietly select a lower-resolution strike');
+  assert.deepEqual(Array.from(hook.bitmapFontStrikeSizes(new ArrayBuffer(6))), [], 'short malformed data safely has no strike metadata');
+  assert.deepEqual(errors, []);
+});
+
+test('GlTextCache chooses a supported bitmap strike size for scene label rasters', async () => {
+  const { hook, cache, errors } = await boot();
+  const face = parsedTessFont();
+  hook.sessionFonts.push({ family: 'StrikeQA', weight: 400, font: face, bytes: bitmapStrikeFixtureBytes(), nearest: true, fontFace: null });
+  hook.runtimeParsedFonts.set('strikeqa:400', face);
+  hook.runtimeFontResolution.clear();
+  const entry = cache.make('t:OBe|13|StrikeQA|#ffffff|none|#020617|0', 'OBe', 13, 'StrikeQA', '#ffffff', 'none', '#020617', 0, 400, true);
+  assert.ok(entry, 'strike-backed label raster is created');
+  assert.equal(entry.fontPx, 16, 'cache uses the supported 16px strike, not the invented 13px request');
+  assert.equal(entry.key, 't:OBe|16|StrikeQA|#ffffff|none|#020617|0|weight:400', 'cache key reflects selected metadata strike');
   assert.deepEqual(errors, []);
 });
 

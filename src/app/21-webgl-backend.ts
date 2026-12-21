@@ -425,6 +425,7 @@
   const detectedSystemFontFamilies: string[] = [];
   const runtimeParsedFonts = new Map<string, any | null>();
   const runtimeFontResolution = new Map<string, RuntimeFontRecord | null>();
+  const runtimeBitmapStrikeSizes = new WeakMap<RuntimeFontRecord, number[]>();
 
   function canonicalFontFamily(value: string): string {
     return String(value || '').split(',')[0].trim().replace(/^["']|["']$/g, '').toLocaleLowerCase();
@@ -434,6 +435,60 @@
       const name = part.trim().replace(/^["']|["']$/g, '');
       return name ? JSON.stringify(name) : 'sans-serif';
     }).join(', ');
+  }
+  // Read only bitmap strike-size metadata; never guess strike sizes from a
+  // bitmap font's outlines. EBLC/CBLC size records and sbix strike records are
+  // the OpenType sources relevant to the Canvas-backed label path.
+  function bitmapFontStrikeSizes(bytes: ArrayBuffer | null): number[] {
+    if (!bytes || bytes.byteLength < 12) return [];
+    try {
+      const view = new DataView(bytes);
+      const tableCount = Math.min(view.getUint16(4), Math.floor((bytes.byteLength - 12) / 16));
+      const strikes = new Set<number>();
+      const tables = new Map<string, { offset: number; length: number }>();
+      for (let i = 0; i < tableCount; i++) {
+        const at = 12 + i * 16;
+        const tag = String.fromCharCode(view.getUint8(at), view.getUint8(at + 1), view.getUint8(at + 2), view.getUint8(at + 3));
+        const offset = view.getUint32(at + 8), length = view.getUint32(at + 12);
+        if (offset <= bytes.byteLength && length <= bytes.byteLength - offset) tables.set(tag, { offset, length });
+      }
+      for (const [tag, dataTag] of [['EBLC', 'EBDT'], ['CBLC', 'CBDT']] as const) {
+        const table = tables.get(tag);
+        if (!table || !tables.has(dataTag) || table.length < 8) continue;
+        const count = Math.min(view.getUint32(table.offset + 4), Math.floor((table.length - 8) / 48), 256);
+        for (let i = 0; i < count; i++) {
+          const at = table.offset + 8 + i * 48;
+          const px = view.getUint8(at + 44), py = view.getUint8(at + 45);
+          const size = px > 0 && py > 0 ? Math.min(px, py) : Math.max(px, py);
+          if (size > 0) strikes.add(size);
+        }
+      }
+      const sbix = tables.get('sbix');
+      if (sbix && sbix.length >= 8) {
+        const count = Math.min(view.getUint32(sbix.offset + 4), Math.floor((sbix.length - 8) / 4), 256);
+        for (let i = 0; i < count; i++) {
+          const strikeOffset = view.getUint32(sbix.offset + 8 + i * 4);
+          if (strikeOffset <= sbix.length - 4) {
+            const size = view.getUint16(sbix.offset + strikeOffset);
+            if (size > 0) strikes.add(size);
+          }
+        }
+      }
+      return Array.from(strikes).sort((a, b) => a - b);
+    } catch { return []; }
+  }
+  function bitmapFontStrikesForRecord(record: RuntimeFontRecord | null): number[] {
+    if (!record) return [];
+    const cached = runtimeBitmapStrikeSizes.get(record);
+    if (cached) return cached;
+    const sizes = bitmapFontStrikeSizes(record.bytes);
+    runtimeBitmapStrikeSizes.set(record, sizes);
+    return sizes;
+  }
+  function selectBitmapFontStrike(sizes: number[], requestedPx: number): number | null {
+    const wanted = Math.max(1, Math.ceil(Number(requestedPx) || 1));
+    for (const size of sizes) if (Number.isFinite(size) && size >= wanted) return size;
+    return null;
   }
   // The tessellated glyph path needs a face we parsed ourselves (opentype.js
   // reads TTF/OTF/WOFF but not WOFF2) whose outlines cover every glyph in the
@@ -1161,15 +1216,26 @@
       const outlineProblem = parsed ? fontOutlineProblem(parsed, text) : null;
       const tessFont = parsed && !outlineProblem ? parsed : null;
       if (!tessFont) glyphFallback(!parsed ? (record ? 'face-not-parseable' : 'no-font-face') : (outlineProblem || 'glyph-coverage'));
-      if (tessFont && useRasterTier && !record?.nearest) {
-        fontPx = glyphRasterTier(requestedFontPx, this.maxTexSize);
-        const tierScale = fontPx / requestedFontPx;
-        outlineWidthPx *= tierScale;
-        const tierKey = key.replace(`|${requestedFontPx}|`, `|${fontPx}|`)
-          .replace(/\|[-+]?\d*\.?\d+(?:e[-+]?\d+)?$/i, `|${outlineWidthPx}`);
-        cacheKey = `${tierKey}|weight:${weight}`;
-        existing = this.map.get(cacheKey);
-        if (existing) { existing.lastUse = this.tick; return existing; }
+      if (useRasterTier) {
+        const strikes = bitmapFontStrikesForRecord(record);
+        let selectedRasterPx = requestedFontPx;
+        if (strikes.length) {
+          const strike = selectBitmapFontStrike(strikes, requestedFontPx);
+          if (strike !== null) selectedRasterPx = strike;
+          else glyphFallback('bitmap-strike-too-small');
+        } else if (tessFont && !record?.nearest) {
+          selectedRasterPx = glyphRasterTier(requestedFontPx, this.maxTexSize);
+        }
+        if (selectedRasterPx !== requestedFontPx) {
+          fontPx = selectedRasterPx;
+          const rasterScale = fontPx / requestedFontPx;
+          outlineWidthPx *= rasterScale;
+          const tierKey = key.replace(`|${requestedFontPx}|`, `|${fontPx}|`)
+            .replace(/\|[-+]?\d*\.?\d+(?:e[-+]?\d+)?$/i, `|${outlineWidthPx}`);
+          cacheKey = `${tierKey}|weight:${weight}`;
+          existing = this.map.get(cacheKey);
+          if (existing) { existing.lastUse = this.tick; return existing; }
+        }
       }
       const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
       const font = `${weight} ${fontPx}px ${family}`;
