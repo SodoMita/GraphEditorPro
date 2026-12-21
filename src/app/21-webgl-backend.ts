@@ -966,6 +966,17 @@
     size: number; x: number; y: number; rowH: number; dirty: boolean;
     dirtyX0: number; dirtyY0: number; dirtyX1: number; dirtyY1: number;
   };
+  // Outline-backed labels are rasterized into a bounded set of supersampled
+  // size tiers. Several small zoom increments therefore reuse the same cached
+  // label raster instead of rebuilding a whole long string on every wheel event. Nearest-sampled/pixel-style faces
+  // keep the exact requested size; bitmap-strike selection from font metadata
+  // remains a separate requirement and is not implemented by this tiering.
+  function glyphRasterTier(targetPx: number, maxPx: number): number {
+    const target = Math.max(6, Math.ceil(Number(targetPx) || 6));
+    const tier = Math.ceil(6 * Math.pow(1.25, Math.ceil(Math.log(target / 6) / Math.log(1.25))));
+    return Math.max(target, Math.min(maxPx, tier));
+  }
+
   class GlTextCache {
     gl: WebGLRenderingContext;
     canvas: HTMLCanvasElement | null;
@@ -1133,11 +1144,12 @@
       flushPool(this.linearPages);
       flushPool(this.nearestPages);
     }
-    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400): TextTex | null {
+    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400, useRasterTier = false): TextTex | null {
       if (this.disabled || !this.ctx || !this.canvas) return null;
-      const cacheKey = `${key}|weight:${weight}`;
+      const requestedFontPx = fontPx;
+      let cacheKey = `${key}|weight:${weight}`;
       this.tick++;
-      const existing = this.map.get(cacheKey);
+      let existing = this.map.get(cacheKey);
       if (existing) { existing.lastUse = this.tick; return existing; }
       const ctx = this.ctx;
       const record = ensureRuntimeFont(fontFamily, weight, text);
@@ -1149,6 +1161,16 @@
       const outlineProblem = parsed ? fontOutlineProblem(parsed, text) : null;
       const tessFont = parsed && !outlineProblem ? parsed : null;
       if (!tessFont) glyphFallback(!parsed ? (record ? 'face-not-parseable' : 'no-font-face') : (outlineProblem || 'glyph-coverage'));
+      if (tessFont && useRasterTier && !record?.nearest) {
+        fontPx = glyphRasterTier(requestedFontPx, this.maxTexSize);
+        const tierScale = fontPx / requestedFontPx;
+        outlineWidthPx *= tierScale;
+        const tierKey = key.replace(`|${requestedFontPx}|`, `|${fontPx}|`)
+          .replace(/\|[-+]?\d*\.?\d+(?:e[-+]?\d+)?$/i, `|${outlineWidthPx}`);
+        cacheKey = `${tierKey}|weight:${weight}`;
+        existing = this.map.get(cacheKey);
+        if (existing) { existing.lastUse = this.tick; return existing; }
+      }
       const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
       const font = `${weight} ${fontPx}px ${family}`;
       let metrics: TextMetrics | null = null;
@@ -2600,7 +2622,7 @@
     const outlineWRS = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * inv;
     const { tx, ty, anchor, baseline } = nodeLabelPlacement(v, p, rs);
     const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800);
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800, true);
     if (!tex) return;
     const platePad = Math.max(2 * rs, outlineWRS * 0.8);
     const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -3134,7 +3156,7 @@
     const outlineWRaster = outlineWScreen * dpr;
     if (outlineConf.mode === 'plate') {
       const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-      const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0);
+      const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 400, true);
       if (!tex) return null;
       const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
       const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -3143,7 +3165,7 @@
     }
     const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
     const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-    const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster);
+    const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 400, true);
     if (!tex) return null;
     return { tex, x: lp.x, y: lp.y + yOff, scale: fontSizeRS / tex.fontPx, plateW: 0, plateH: 0 };
   }
@@ -3161,7 +3183,7 @@
     const mode = (outlineConf.mode === 'plate') ? 'none' : ((outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none');
     const ow = mode === 'outline' ? outlineWRaster : 0;
     const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${ow}`;
-    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, ow, 800);
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, ow, 800, true);
     if (!tex) return null;
     return { tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx };
   }

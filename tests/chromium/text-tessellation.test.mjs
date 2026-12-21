@@ -49,7 +49,7 @@ const GRAPH = {
 
 const HOOK = `
 globalThis.__tess = {
-  glyphRasterStats, GlTextCache, sessionFonts, runtimeParsedFonts,
+  glyphRasterStats, GlTextCache, graphGl, sessionFonts, runtimeParsedFonts,
   fontOutlineProblem, ensureRuntimeFont, parseRuntimeFont,
 };`;
 
@@ -320,6 +320,36 @@ test('tessellated labels stage reference-matching pixels with no Canvas text/pat
   assert.ok(run.afterClearEntry, 'the entry survives a clear + re-raster');
   assert.equal(run.errAfterClear, 0, `re-raster leaves no GL error (${run.errAfterClear})`);
   assert.equal((await glFlags(page)).glError, 0, 'the app GL context stays error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('outline-backed label rasters reuse a supersampled tier for nearby zoom sizes', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 8);
+  const result = await page.evaluate(() => {
+    const { graphGl, glyphRasterStats } = window.__tess;
+    const cache = graphGl.textCache;
+    const before = glyphRasterStats.tessellated;
+    const make = px => cache.make(`t:OBe|${px}|TessQA|#ffffff|none|#020617|0`, 'OBe', px, 'TessQA', '#ffffff', 'none', '#020617', 0, 400, true);
+    const first = make(40);
+    const afterFirst = glyphRasterStats.tessellated;
+    const next = make(42);
+    return {
+      same: first === next,
+      fontPx: first?.fontPx,
+      before,
+      afterFirst,
+      afterNext: glyphRasterStats.tessellated,
+      hasFirst: Boolean(first),
+    };
+  });
+  assert.ok(result.hasFirst, 'the parsed outline face creates a label raster');
+  assert.equal(result.same, true, 'nearby requested sizes resolve to the same raster tier and cache entry');
+  assert.ok(result.fontPx >= 42 && result.fontPx <= 51, `tier is supersampled but bounded (${result.fontPx}px for 40–42px requests)`);
+  assert.ok(result.afterFirst > result.before, 'first use rasterizes tessellated glyphs');
+  assert.equal(result.afterNext, result.afterFirst, 'the nearby zoom size reuses pixels without rerasterizing the full label');
+  assert.equal((await glFlags(page)).glError, 0, 'tier reuse leaves WebGL error-free');
   assert.deepEqual(consoleErrors, []);
 });
 
