@@ -113,7 +113,18 @@ function makeFakeGl(canvas) {
         else calls.screenSolidDraws++;
       }
     },
-    drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
+    drawElements(_mode, count) {
+      const n = count || 0;
+      calls.drawArrays++;
+      calls.drawVerts += n;
+      if (boundFbo) calls.fboDrawCalls++;
+      else {
+        calls.screenDrawCalls++;
+        calls.screenDrawVerts += n;
+        if (useTex) calls.screenTexDraws++;
+        else calls.screenSolidDraws++;
+      }
+    },
     createTexture() { calls.createTexture++; return { _tex: true }; },
     bindTexture(_t, tex) { boundTex = tex || null; if (tex && deletedTextures.has(tex)) calls.bindDeletedTexture++; },
     texParameteri() {},
@@ -1047,7 +1058,7 @@ test('WebGL adding a node renders once and updates only affected buffer ranges',
   assert.equal(circle.clear, 1, `expected single coalesced GL frame on circle add, got ${circle.clear}`);
   assert.equal(circle.bufferData, 0, `expected no VBO reallocation on circle add, got ${circle.bufferData}`);
   assert.ok(circle.bufferSubData >= 1 && circle.bufferSubData <= 2, `expected 1-2 subData uploads on circle add, got ${circle.bufferSubData}`);
-  assert.ok(circle.subDataBytes <= 512, `expected tiny subData upload on circle add, got ${circle.subDataBytes} bytes`);
+  assert.ok(circle.subDataBytes <= 1024, `expected bounded VBO + visible-index uploads on circle add, got ${circle.subDataBytes} bytes`);
   assert.equal(circle.createTexture, 0, `expected no new textures on circle add, got ${circle.createTexture}`);
 
   const square = await measureAdd('square');
@@ -1727,8 +1738,9 @@ test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels 
   await settle(domOff.window, 3);
   assert.ok(glOff.__calls.texImage2D > beforeOff.texImage2D, 'zoom-in across psBucket with labels off re-rasterizes shape atlas');
   assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'shape-only reraster does not reallocate VBOs');
-  // Shape-only reraster updates at most grid + node quads (no edge VBO rebuild).
-  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 2, `shape-only reraster skips edges (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
+  // Shape-only reraster updates node quads and the compact visible-index list,
+  // never the edge VBO or the CSS-backed grid mesh.
+  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 3, `shape-only reraster skips edge rebuilds (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
 
   // Zooming out and back in within the already-rasterized psBucket stays strictly camera-only.
   domOff.window.document.getElementById('btnZoomOut').click();
@@ -1843,7 +1855,7 @@ test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan 
     assert.equal(gl.__calls.framebufferBinds, 0, 'large pan stays bound to the visible canvas');
     assert.equal(gl.__calls.fboSizes.length, 0, 'large pan still avoids an intermediate scene texture');
     assert.equal(gl.__calls.fboDrawCalls, beforeFarPan.fboDrawCalls, 'large pan draws directly to the visible canvas');
-    assert.ok(gl.__calls.screenDrawCalls > beforeFarPan.screenDrawCalls, 'large pan presents retained scene geometry directly');
+    assert.equal(gl.__calls.screenDrawCalls, beforeFarPan.screenDrawCalls, 'large pan culls the now-offscreen node instead of submitting a scene mesh or grid draw');
 
     // 3. Deep zoom (pixelScale > 8 via max zoom at DPR 2) switches circle node to crisp GPU vector geometry (no 6-vert atlas quad).
     Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 2 });

@@ -1856,6 +1856,9 @@
     nodeQuadIndexBuffer: WebGLBuffer | null;
     nodeQuadIndexData: Uint16Array;
     nodeQuadIndexBytes: number;
+    textIndexBuffer: WebGLBuffer | null;
+    textIndexData: Uint16Array;
+    textIndexBytes: number;
     textSeg: GlBufSeg;
   };
 
@@ -1876,6 +1879,9 @@
     nodeQuadIndexBuffer: null,
     nodeQuadIndexData: new Uint16Array(0),
     nodeQuadIndexBytes: 0,
+    textIndexBuffer: null,
+    textIndexData: new Uint16Array(0),
+    textIndexBytes: 0,
     textSeg: makeGlSeg(),
     lastSceneKey: '',
     lastCameraKey: '',
@@ -1900,6 +1906,7 @@
       try { if (shapeAtlas) shapeAtlas.clear(); } catch {}
       try { if (graphGl.vbo) gl.deleteBuffer(graphGl.vbo); } catch {}
       try { if (graphGl.nodeQuadIndexBuffer) gl.deleteBuffer(graphGl.nodeQuadIndexBuffer); } catch {}
+      try { if (graphGl.textIndexBuffer) gl.deleteBuffer(graphGl.textIndexBuffer); } catch {}
       const extra: any = (graphGl as any).textPlateSeg;
       for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
         try { if ((seg as any).vbo) gl.deleteBuffer((seg as any).vbo); } catch {}
@@ -1913,6 +1920,9 @@
     graphGl.nodeQuadIndexBuffer = null;
     graphGl.nodeQuadIndexData = new Uint16Array(0);
     graphGl.nodeQuadIndexBytes = 0;
+    graphGl.textIndexBuffer = null;
+    graphGl.textIndexData = new Uint16Array(0);
+    graphGl.textIndexBytes = 0;
     if ((graphGl as any).textPlateSeg) resetGlSeg((graphGl as any).textPlateSeg);
     graphGl.lastSceneKey = '';
     graphGl.lastCameraKey = '';
@@ -2776,20 +2786,75 @@
       // text plates
       const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
       if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, m, false, null); }
-      // text glyphs
+      // text glyphs. Indexing skips offscreen label quads without splitting a
+      // same-page draw into one call per visible interval, while preserving
+      // text slot order and the existing texture-page order.
       if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
         const data = graphGl.textSeg.data;
-        if (data) for (const batch of graphGl.lastTextBatches) {
-          const firstSlot = batch.startVert / 6;
-          const endSlot = firstSlot + batch.vertCount / 6;
-          let slot = firstSlot;
-          while (slot < endSlot) {
-            while (slot < endSlot && !glQuadSlotVisible(data, slot, m)) slot++;
-            if (slot >= endSlot) break;
-            const visibleStart = slot;
-            while (slot < endSlot && glQuadSlotVisible(data, slot, m)) slot++;
-            currentSegKey = 'text';
-            glDrawPrepared(gl, prog, graphGl.textSeg.vbo, (slot - visibleStart) * 6, m, true, batch.tex, visibleStart * 6);
+        if (data) {
+          const maxUint16QuadSlots = Math.floor((0xffff - 5) / 6) + 1;
+          const textSlots = graphGl.textSeg.vertCount / 6;
+          let useTextIndices = textSlots <= maxUint16QuadSlots;
+          if (useTextIndices) {
+            let indexBuffer = graphGl.textIndexBuffer;
+            if (!indexBuffer) {
+              indexBuffer = gl.createBuffer();
+              graphGl.textIndexBuffer = indexBuffer;
+            }
+            if (!indexBuffer) useTextIndices = false;
+            else {
+              const requiredIndices = textSlots * 6;
+              if (graphGl.textIndexData.length < requiredIndices) {
+                let capacity = Math.max(256, graphGl.textIndexData.length || 0);
+                while (capacity < requiredIndices) capacity *= 2;
+                graphGl.textIndexData = new Uint16Array(capacity);
+              }
+              const indices = graphGl.textIndexData;
+              const batches: Array<{ tex: WebGLTexture; start: number; count: number }> = [];
+              let indexCount = 0;
+              for (const batch of graphGl.lastTextBatches) {
+                const batchStart = indexCount;
+                const firstSlot = batch.startVert / 6;
+                const endSlot = firstSlot + batch.vertCount / 6;
+                for (let slot = firstSlot; slot < endSlot; slot++) {
+                  if (!glQuadSlotVisible(data, slot, m)) continue;
+                  const first = slot * 6;
+                  indices[indexCount++] = first;
+                  indices[indexCount++] = first + 1;
+                  indices[indexCount++] = first + 2;
+                  indices[indexCount++] = first + 3;
+                  indices[indexCount++] = first + 4;
+                  indices[indexCount++] = first + 5;
+                }
+                if (indexCount > batchStart) batches.push({ tex: batch.tex, start: batchStart, count: indexCount - batchStart });
+              }
+              if (indexCount > 0) {
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+                const byteCapacity = indices.length * Uint16Array.BYTES_PER_ELEMENT;
+                if (byteCapacity > graphGl.textIndexBytes) {
+                  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, byteCapacity, gl.DYNAMIC_DRAW);
+                  graphGl.textIndexBytes = byteCapacity;
+                }
+                gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, indices.subarray(0, indexCount));
+                for (const batch of batches) {
+                  currentSegKey = 'text';
+                  glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.count, m, true, batch.tex, 0, gl.TRIANGLES, 1, batch.start * Uint16Array.BYTES_PER_ELEMENT);
+                }
+              }
+            }
+          }
+          if (!useTextIndices) for (const batch of graphGl.lastTextBatches) {
+            const firstSlot = batch.startVert / 6;
+            const endSlot = firstSlot + batch.vertCount / 6;
+            let slot = firstSlot;
+            while (slot < endSlot) {
+              while (slot < endSlot && !glQuadSlotVisible(data, slot, m)) slot++;
+              if (slot >= endSlot) break;
+              const visibleStart = slot;
+              while (slot < endSlot && glQuadSlotVisible(data, slot, m)) slot++;
+              currentSegKey = 'text';
+              glDrawPrepared(gl, prog, graphGl.textSeg.vbo, (slot - visibleStart) * 6, m, true, batch.tex, visibleStart * 6);
+            }
           }
         }
       }
@@ -3621,6 +3686,7 @@
       // tier selection; it only avoids rebuilding every label/shape at each
       // intermediate wheel/pinch bucket.
       const deferCameraReraster = cameraOnlyHint && zoomKey !== graphGl.lastZoomKey
+        && m.dpr === graphGl.lastDpr
         && (textNeedsReraster || shapeNeedsReraster);
       const anyNeedsReraster = !deferCameraReraster && (textNeedsReraster || shapeNeedsReraster);
       // Cheap scene-key guard: skip the O(N+E) fingerprint scan on camera-only

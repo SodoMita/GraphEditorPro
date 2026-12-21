@@ -471,6 +471,69 @@ test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL li
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: visible text quads on one atlas page stay batched across offscreen labels', async t => {
+  const graph = {
+    version: 2, title: 'text-frustum-batch', mode: 'select',
+    nodes: Array.from({ length: 20 }, (_, i) => ({
+      id: `n${i}`, label: 'OBe', x: i % 2 ? 5000 + i * 100 : 0, y: 0, order: i,
+      shape: 'circle', color: '#0ea5e9', width: 80, height: 60,
+      labelFont: 'Arial', labelSize: 24, labelColor: '#ffffff',
+    })),
+    edges: [],
+    settings: {
+      renderBackend: 'webgl',
+      graphDefaults: { labelsPolicy: 'on' },
+      camera: { x: -500, y: -300, w: 1000, h: 600 },
+    },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      window.__textDraws = 0;
+      window.__textVerts = 0;
+      window.__allDraws = 0;
+      const proto = WebGLRenderingContext.prototype;
+      const isTextured = gl => {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        const location = program && gl.getUniformLocation(program, 'uUseTex');
+        return Number(location && gl.getUniform(program, location)) > 0.5;
+      };
+      for (const method of ['drawArrays', 'drawElements']) {
+        const draw = proto[method];
+        proto[method] = function (...args) {
+          window.__allDraws++;
+          if (isTextured(this)) {
+            window.__textDraws++;
+            window.__textVerts += method === 'drawElements' ? args[1] : args[2];
+          }
+          return draw.apply(this, args);
+        };
+      }
+    },
+  });
+  await page.evaluate(() => {
+    window.__textDraws = 0;
+    window.__textVerts = 0;
+    window.__allDraws = 0;
+    const main = document.querySelector('.main');
+    if (main) main.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+    document.getElementById('btnZoomIn')?.click();
+  });
+  await settle(page, 6);
+  const result = await page.evaluate(() => ({
+    draws: window.__textDraws,
+    verts: window.__textVerts,
+    allDraws: window.__allDraws,
+    backend: document.getElementById('renderBackendSelect')?.value,
+    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+  }));
+  assert.ok(result.verts >= 120, `ten visible nodes and labels remain submitted: ${JSON.stringify(result)}`);
+  assert.ok(result.draws <= 4, `same-page text and node quads remain batched around offscreen slots (${result.draws} textured draws)`);
+  assert.equal(result.error, 0, 'indexed text batching leaves WebGL error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
   const { page, consoleErrors } = await open(t);
   const box = await page.locator('#canvasWrap').boundingBox();
