@@ -1015,7 +1015,8 @@
   // Supported faces are flattened, triangulated and coverage-rasterised there;
   // the browser's text/path rasteriser is only the explicit fallback.
 
-  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; u0: number; v0: number; u1: number; v1: number; key: string; lastUse: number; standalone?: boolean; };
+  type TextGlyphPart = { tex: TextTex; dx: number; dy: number; };
+  type TextTex = { tex: WebGLTexture; w: number; h: number; textW: number; pad: number; fontPx: number; u0: number; v0: number; u1: number; v1: number; key: string; lastUse: number; standalone?: boolean; glyphs?: TextGlyphPart[]; };
   type TextAtlasPage = {
     canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: WebGLTexture;
     size: number; x: number; y: number; rowH: number; dirty: boolean;
@@ -1199,13 +1200,18 @@
       flushPool(this.linearPages);
       flushPool(this.nearestPages);
     }
-    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400, useRasterTier = false): TextTex | null {
+    private touch(entry: TextTex): TextTex {
+      entry.lastUse = this.tick;
+      if (entry.glyphs) for (const part of entry.glyphs) part.tex.lastUse = this.tick;
+      return entry;
+    }
+    make(key: string, text: string, fontPx: number, fontFamily: string, color: string, outlineMode: string, outlineColor: string, outlineWidthPx: number, weight = 400, useRasterTier = false, useGlyphCache = false, rasterPhaseX = 0): TextTex | null {
       if (this.disabled || !this.ctx || !this.canvas) return null;
       const requestedFontPx = fontPx;
       let cacheKey = `${key}|weight:${weight}`;
       this.tick++;
       let existing = this.map.get(cacheKey);
-      if (existing) { existing.lastUse = this.tick; return existing; }
+      if (existing) return this.touch(existing);
       const ctx = this.ctx;
       const record = ensureRuntimeFont(fontFamily, weight, text);
       const parsed = record ? parseRuntimeFont(record) : null;
@@ -1234,11 +1240,57 @@
             .replace(/\|[-+]?\d*\.?\d+(?:e[-+]?\d+)?$/i, `|${outlineWidthPx}`);
           cacheKey = `${tierKey}|weight:${weight}`;
           existing = this.map.get(cacheKey);
-          if (existing) { existing.lastUse = this.tick; return existing; }
+          if (existing) return this.touch(existing);
         }
       }
       const family = cssFontFamilyList(fontFamily || 'Inter, sans-serif');
       const font = `${weight} ${fontPx}px ${family}`;
+      if (tessFont && useGlyphCache) {
+        const characters = Array.from(String(text || ''));
+        const textW = Math.ceil(Math.max(1, tessFont.getAdvanceWidth(text, fontPx, { kerning: true })));
+        const pad = Math.ceil(Math.max(2, Math.ceil(fontPx * 0.35) + outlineWidthPx * 1.5 + fontPx * 0.2));
+        const w = Math.max(2, textW + pad * 2);
+        const h = Math.max(2, Math.ceil(fontPx * 1.6 + pad * 2));
+        if (characters.length >= 8) {
+          if (!(w <= this.maxTexSize) || !(h <= this.maxTexSize) || !(w * h <= this.maxTexSize * this.maxTexSize)) {
+            glyphFallback('label-too-large');
+            return null;
+          }
+          const placements: Array<{ glyph: any; x: number; y: number; char: string }> = [];
+          const glyphList = tessFont.stringToGlyphs(String(text || ''));
+          let charIndex = 0;
+          try {
+            tessFont.forEachGlyph(String(text || ''), 0, 0, fontPx, { kerning: true }, (glyph: any, gx: number, gy: number) => {
+              placements.push({ glyph, x: gx, y: gy, char: characters[charIndex++] || '' });
+            });
+          } catch {}
+          if (placements.length === characters.length && glyphList.length === characters.length) {
+            const parts: TextGlyphPart[] = [];
+            let complete = true;
+            for (const item of placements) {
+              // Cache one local mask per glyph/size/style. The floating
+              // placement remains in the quad offset, where linear atlas
+              // sampling supplies smooth fractional positioning.
+              const phase = 0;
+              const phaseKey = '0';
+              const glyphKey = `glyph:${canonicalFontFamily(fontFamily)}|${weight}|${item.glyph.index}|${item.char}|${fontPx}|${color}|${outlineMode}|${outlineColor}|${outlineWidthPx}|${phaseKey}`;
+              const glyphTex = this.make(glyphKey, item.char, fontPx, fontFamily, color, outlineMode, outlineColor, outlineWidthPx, weight, false, false, phase);
+              if (!glyphTex) { complete = false; break; }
+              parts.push({ tex: glyphTex, dx: item.x, dy: item.y });
+            }
+            if (complete && parts.length) {
+              const first = parts[0].tex;
+              const entry: TextTex = {
+                tex: first.tex, w, h, textW, pad, fontPx,
+                u0: first.u0, v0: first.v0, u1: first.u1, v1: first.v1,
+                key: cacheKey, lastUse: this.tick, glyphs: parts,
+              };
+              this.map.set(cacheKey, entry);
+              return entry;
+            }
+          }
+        }
+      }
       let metrics: TextMetrics | null = null;
       if (!tessFont) {
         ctx.font = font;
@@ -1287,7 +1339,7 @@
             fontPx,
             width: w,
             height: h,
-            originX: pad,
+            originX: pad + (Number.isFinite(rasterPhaseX) ? rasterPhaseX : 0),
             originY: baseline,
             fill: toRgba255(color || '#f8fafc', '#f8fafc'),
             outline: wantOutline ? toRgba255(outlineColor || '#020617', '#020617') : null,
@@ -2199,9 +2251,12 @@
     const byTex = new Map<WebGLTexture, Array<any>>();
     const order: WebGLTexture[] = [];
     for (const q of quads) {
-      let arr = byTex.get(q.tex.tex);
-      if (!arr) { arr = []; byTex.set(q.tex.tex, arr); order.push(q.tex.tex); }
-      arr.push(q);
+      const parts = textQuadParts(q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
+      for (const part of parts) {
+        let arr = byTex.get(part.tex.tex);
+        if (!arr) { arr = []; byTex.set(part.tex.tex, arr); order.push(part.tex.tex); }
+        arr.push(part);
+      }
     }
     const b = graphGl.textBuilder;
     b.clear();
@@ -2209,7 +2264,7 @@
     for (const tex of order) {
       const arr = byTex.get(tex)!;
       const startVert = b.len / 8;
-      for (const q of arr) graphGlDrawText(b, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
+      for (const q of arr) graphGlDrawText(b, q.tex, q.cx, q.cy, q.anchor, q.baseline, q.scale, q.alpha);
       const vertCount = (b.len / 8) - startVert;
       if (vertCount > 0) batches.push({ tex, startVert, vertCount });
     }
@@ -2688,7 +2743,7 @@
     const outlineWRS = labelOutlineThickness(outlineConf, v.labelSize || 13) * m.scale * inv;
     const { tx, ty, anchor, baseline } = nodeLabelPlacement(v, p, rs);
     const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800, true);
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 800, true, true);
     if (!tex) return;
     const platePad = Math.max(2 * rs, outlineWRS * 0.8);
     const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -2891,8 +2946,23 @@
     out[k++]=x;   out[k++]=y+h; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=alpha; out[k++]=u0; out[k++]=v1;
   }
 
+  type TextQuadPart = { tex: TextTex; cx: number; cy: number; anchor: string; baseline: string; scale: number; alpha: number; };
+  function textQuadParts(tex: TextTex, cx: number, cy: number, anchor: string, baseline: string, scale: number, alpha: number): TextQuadPart[] {
+    if (!tex.glyphs) return [{ tex, cx, cy, anchor, baseline, scale, alpha }];
+    const textWidth = tex.textW * scale;
+    const originX = (anchor === 'start' || anchor === 'left') ? cx
+      : (anchor === 'end' || anchor === 'right') ? cx - textWidth
+        : cx - textWidth / 2;
+    return tex.glyphs.map(part => ({
+      tex: part.tex,
+      cx: originX + part.dx * scale,
+      cy: cy + part.dy * scale,
+      anchor: 'start', baseline, scale, alpha,
+    }));
+  }
   class GlTextPool {
     keyToSlot = new Map<string, number>();
+    labelSlots = new Map<string, number[]>();
     slotTex: Array<WebGLTexture | null> = [];
     slotCount = 0;
     deadSlots = 0;
@@ -2901,6 +2971,7 @@
     batchesDirty = false;
     clear(seg: GlBufSeg): void {
       this.keyToSlot.clear();
+      this.labelSlots.clear();
       this.slotTex.length = 0;
       this.slotCount = 0;
       this.deadSlots = 0;
@@ -2913,53 +2984,75 @@
       graphGl.lastTextBatches = [];
     }
     set(seg: GlBufSeg, key: string, tex: TextTex, cx: number, cy: number, anchor: string, baseline: string, scale: number, alpha = 1): void {
-      let slot = this.keyToSlot.get(key);
-      if (slot === undefined) {
-        slot = this.slotCount++;
-        this.keyToSlot.set(key, slot);
-        this.slotTex.push(null);
+      const parts = textQuadParts(tex, cx, cy, anchor, baseline, scale, alpha);
+      if (!parts.length) { this.remove(key); return; }
+      let slots = this.labelSlots.get(key);
+      if (slots && slots.length !== parts.length) { this.remove(key); slots = undefined; }
+      const oldCount = this.slotCount;
+      if (!slots) {
+        slots = [];
+        for (let i = 0; i < parts.length; i++) {
+          const slot = this.slotCount++;
+          slots.push(slot);
+          this.keyToSlot.set(`${key}::glyph:${i}`, slot);
+          this.slotTex.push(null);
+        }
+        this.labelSlots.set(key, slots);
       }
       const needFloats = this.slotCount * 48;
       if (!seg.data || seg.data.length < needFloats) {
         let cap = Math.max(64 * 48, seg.data ? seg.data.length : 0);
         while (cap < needFloats) cap *= 2;
         const next = new Float32Array(cap);
-        if (seg.data && (this.slotCount - 1) > 0) next.set(seg.data.subarray(0, (this.slotCount - 1) * 48));
+        if (seg.data && oldCount > 0) next.set(seg.data.subarray(0, oldCount * 48));
         seg.data = next;
         this.needFullUpload = true;
         this.dirtySlots.length = 0;
       }
-      const off = slot * 48;
-      writeTextQuadFloats(seg.data, off, tex, cx, cy, anchor, baseline, scale, alpha);
-      expandGlSegBounds('text', seg.data.subarray(off, off + 48), 48);
-      if (this.slotTex[slot] !== tex.tex) {
-        this.slotTex[slot] = tex.tex;
-        this.batchesDirty = true;
+      for (let i = 0; i < parts.length; i++) {
+        const slot = slots[i], part = parts[i], off = slot * 48;
+        writeTextQuadFloats(seg.data, off, part.tex, part.cx, part.cy, part.anchor, part.baseline, part.scale, part.alpha);
+        expandGlSegBounds('text', seg.data.subarray(off, off + 48), 48);
+        if (this.slotTex[slot] !== part.tex.tex) {
+          this.slotTex[slot] = part.tex.tex;
+          this.batchesDirty = true;
+        }
+        if (!this.needFullUpload) this.dirtySlots.push(slot);
       }
-      if (!this.needFullUpload) this.dirtySlots.push(slot);
     }
     remove(key: string): void {
-      const slot = this.keyToSlot.get(key);
-      if (slot === undefined) return;
-      this.keyToSlot.delete(key);
-      if (this.slotTex[slot] !== null) {
-        this.slotTex[slot] = null;
-        this.batchesDirty = true;
+      const slots = this.labelSlots.get(key);
+      if (!slots) return;
+      this.labelSlots.delete(key);
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        this.keyToSlot.delete(`${key}::glyph:${i}`);
+        if (this.slotTex[slot] !== null) {
+          this.slotTex[slot] = null;
+          this.batchesDirty = true;
+        }
+        this.deadSlots++;
       }
-      this.deadSlots++;
     }
     loadGrouped(seg: GlBufSeg, gl: WebGLRenderingContext, quads: Array<{key: string; tex: TextTex; x:number; y:number; anchor:string; baseline:string; scale:number; alpha:number}>): void {
       this.clear(seg);
       if (!quads.length) return;
       const byTex = new Map<WebGLTexture, Array<any>>();
       const order: WebGLTexture[] = [];
+      let total = 0;
       for (let i = 0; i < quads.length; i++) {
         const q = quads[i];
-        let arr = byTex.get(q.tex.tex);
-        if (!arr) { arr = []; byTex.set(q.tex.tex, arr); order.push(q.tex.tex); }
-        arr.push(q);
+        const parts = textQuadParts(q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
+        const slots = new Array<number>(parts.length);
+        this.labelSlots.set(q.key, slots);
+        total += parts.length;
+        for (let pi = 0; pi < parts.length; pi++) {
+          const part = parts[pi];
+          let arr = byTex.get(part.tex.tex);
+          if (!arr) { arr = []; byTex.set(part.tex.tex, arr); order.push(part.tex.tex); }
+          arr.push({ ...part, labelKey: q.key, partIndex: pi });
+        }
       }
-      const total = quads.length;
       const needFloats = total * 48;
       if (!seg.data || seg.data.length < needFloats) {
         let cap = Math.max(64 * 48, seg.data ? seg.data.length : 0);
@@ -2977,8 +3070,9 @@
         for (let ai = 0; ai < arr.length; ai++) {
           const q = arr[ai];
           const off = slot * 48;
-          writeTextQuadFloats(data, off, q.tex, q.x, q.y, q.anchor, q.baseline, q.scale, q.alpha);
-          this.keyToSlot.set(q.key, slot);
+          writeTextQuadFloats(data, off, q.tex, q.cx, q.cy, q.anchor, q.baseline, q.scale, q.alpha);
+          this.keyToSlot.set(`${q.labelKey}::glyph:${q.partIndex}`, slot);
+          this.labelSlots.get(q.labelKey)![q.partIndex] = slot;
           this.slotTex.push(tex);
           slot++;
         }
@@ -3002,7 +3096,7 @@
       graphGl.lastTextBatches = batches;
     }
     flush(seg: GlBufSeg, gl: WebGLRenderingContext): void {
-      if (this.keyToSlot.size === 0 || this.slotCount === 0) {
+      if (this.labelSlots.size === 0 || this.slotCount === 0) {
         this.clear(seg);
         return;
       }
@@ -3043,7 +3137,7 @@
     }
     needsCompact(): boolean {
       return (this.deadSlots > 128 && this.deadSlots * 2 > this.slotCount)
-        || (graphGl.lastTextBatches.length > 24 && this.keyToSlot.size > 64);
+        || (graphGl.lastTextBatches.length > 24 && this.labelSlots.size > 64);
     }
   }
 
@@ -3222,7 +3316,7 @@
     const outlineWRaster = outlineWScreen * dpr;
     if (outlineConf.mode === 'plate') {
       const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|none|${outlineConf.color}|0`;
-      const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 400, true);
+      const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, 'none', outlineConf.color, 0, 400, true, true);
       if (!tex) return null;
       const platePad = Math.max(2 * inv, outlineWScreen * inv * 0.8);
       const plateW = tex.textW * (fontSizeRS / tex.fontPx) + platePad * 2;
@@ -3231,7 +3325,7 @@
     }
     const mode = (outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none';
     const key = `t:${txt}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${outlineWRaster}`;
-    const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 400, true);
+    const tex = graphGl.textCache?.make(key, txt, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, outlineWRaster, 400, true, true);
     if (!tex) return null;
     return { tex, x: lp.x, y: lp.y + yOff, scale: fontSizeRS / tex.fontPx, plateW: 0, plateH: 0 };
   }
@@ -3249,7 +3343,7 @@
     const mode = (outlineConf.mode === 'plate') ? 'none' : ((outlineConf.mode === 'outline' && outlineWRaster > 0) ? 'outline' : 'none');
     const ow = mode === 'outline' ? outlineWRaster : 0;
     const key = `t:${n.label}|${fontPxRaster}|${fontFamily}|${labelColor}|${mode}|${outlineConf.color}|${ow}`;
-    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, ow, 800, true);
+    const tex = graphGl.textCache?.make(key, n.label, fontPxRaster, fontFamily, labelColor, mode, outlineConf.color, ow, 800, true, true);
     if (!tex) return null;
     return { tex, x: tx, y: ty, anchor, baseline, scale: fontSizeRS / tex.fontPx };
   }

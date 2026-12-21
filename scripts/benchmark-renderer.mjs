@@ -43,7 +43,7 @@ try {
   }));
   const graph = {
     version: 2, title: 'renderer-interaction-benchmark', mode: 'select', nodes, edges: [],
-    customAttributes: [], graphCustom: {}, settings: { renderBackend: 'webgl' },
+    customAttributes: [], graphCustom: {}, settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
   };
   const page = await browser.newPage({ offline: true, viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
   await page.addInitScript(() => {
@@ -173,7 +173,7 @@ try {
     const tiers = new Set();
     for (const size of sizes) {
       for (const text of labels) {
-        const entry = cache.make(`t:${text}|${size}|BenchmarkTess|#ffffff|none|#020617|0`, text, size, 'BenchmarkTess', '#ffffff', 'none', '#020617', 0, 400, true);
+        const entry = cache.make(`t:${text}|${size}|BenchmarkTess|#ffffff|none|#020617|0`, text, size, 'BenchmarkTess', '#ffffff', 'none', '#020617', 0, 400, true, true);
         if (entry) tiers.add(entry.fontPx);
       }
       cache.flush();

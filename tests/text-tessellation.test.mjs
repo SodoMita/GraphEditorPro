@@ -39,7 +39,7 @@ globalThis.__tess = {
   rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
   bitmapFontStrikeSizes, selectBitmapFontStrike,
-  GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
+  GlTextCache, GlTextPool, makeGlSeg, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
   ensureRuntimeFont, parseRuntimeFont, parseColorFont,
   glyphGradientAt, glyphColorLineAt, invertGlyphMatrix, transformGlyphCommands,
 };`;
@@ -511,6 +511,33 @@ test('GlTextCache rasterises supported text through tessellation, never Canvas t
   cache.flush();
   const after = glCalls.texImage2D + glCalls.texSubImage2D;
   assert.ok(after > before, `atlas flush uploads the staged pixels as a texture (+${after - before} uploads)`);
+  assert.deepEqual(errors, []);
+});
+
+test('long outline labels reuse cached glyph rasters and expand to symbol quads', async () => {
+  const { hook, cache, errors } = await boot();
+  const before = hook.glyphRasterStats.tessellated;
+  const makeRun = text => cache.make(`run:${text}|24|${FONT_FAMILY}|#ffffff|none|#020617|0`, text, 24, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400, false, true);
+  const firstText = 'OBeAVI OBeAVI';
+  const nextText = 'OBeAVI OBeAV';
+  const first = makeRun(firstText);
+  const afterFirst = hook.glyphRasterStats.tessellated;
+  const next = makeRun(nextText);
+  assert.ok(first?.glyphs, 'long supported string is represented as cached glyph parts');
+  assert.equal(first.glyphs.length, Array.from(firstText).length, 'one positioned glyph part per source code point');
+  assert.equal(next?.glyphs?.length, Array.from(nextText).length, 'distinct label also retains its own full run');
+  assert.ok(afterFirst > before, 'first label creates individual glyph rasters');
+  assert.equal(hook.glyphRasterStats.tessellated, afterFirst, 'second distinct string reuses all matching glyph raster entries');
+
+  const pool = new hook.GlTextPool();
+  const seg = hook.makeGlSeg();
+  pool.set(seg, 'node:long', first, 200, 100, 'middle', 'middle', 1);
+  assert.equal(pool.slotCount, first.glyphs.length, 'retained buffer contains a quad slot for every symbol');
+  assert.equal(pool.labelSlots.get('node:long').length, first.glyphs.length, 'one label key owns all of its glyph slots');
+  pool.remove('node:long');
+  assert.equal(pool.labelSlots.size, 0, 'removing a label removes its whole run');
+  assert.equal(pool.deadSlots, first.glyphs.length, 'all symbol slots are retired together');
+  assert.ok(seg.data?.some(value => value !== 0), 'symbol quads contain positioned GPU data');
   assert.deepEqual(errors, []);
 });
 

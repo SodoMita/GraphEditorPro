@@ -4,9 +4,9 @@ Graph Editor Pro — Renderer Further-Development Notes
 Current branch and checkpoint
 -----------------------------
 Branch: arena/6e748108-grapheditorpro
-Current branch checkpoint: 937343b — Reuse outline label rasters across nearby zoom sizes
+Current branch checkpoint: f1db635 — Select bitmap font sizes from strike metadata
 Prior direct-render commit: ac7e055 — Render WebGL scene directly without scene FBO
-The direct-render path and raster tiers are committed and pushed. This working follow-up adds bitmap-strike metadata selection; the larger renderer redesign remains incomplete and should not be described as a minimal single-pass implementation.
+The direct-render path, raster tiers, and bitmap-strike metadata selection are committed and pushed. The current uncommitted follow-up implements opt-in per-symbol GPU atlas reuse for long labels; the larger renderer redesign remains incomplete and should not be described as a minimal single-pass implementation.
 
 What the user wants next
 ------------------------
@@ -28,8 +28,9 @@ Current implementation and limitation
 - The renderer still uses retained per-layer buffers, whole-label text textures/textured quads, texture batching, incremental geometry edits, shape atlases, and multiple fast paths. It is a first structural simplification, not yet a minimal renderer or a direct per-symbol text pipeline.
 - `src/app/22-glyph-tessellation.ts` tessellates supported font outlines, rasterizes coverage, and stages the resulting label pixels for WebGL textures. Unsupported fonts/glyphs retain explicit Canvas fallback behavior.
 - Commit 9c622d5 adds a bounded per-parsed-font glyph triangle cache in `src/app/22-glyph-tessellation.ts` (up to 4096 entries / 2 MiB of triangle floats per font, LRU eviction). Different strings sharing a glyph at the same raster size reuse its local fill/stroke triangle geometry; per-label placement and coverage rasterization still occur.
-- Commit 937343b quantizes raster sizes for parsed outline fonts into supersampled tiers no more than 25% above the requested size. Neighboring zoom sizes in one tier reuse the whole-label texture; output quad scale derives from the actual raster size. It reduces repeated label raster work but still uses whole-label textures rather than per-symbol WebGL quads.
-- The current bitmap-font follow-up reads actual strike sizes from OpenType `EBLC`, `CBLC`, and `sbix` metadata. Label rasterization picks the smallest supported strike at least as large as requested; when none exists it records an explicit fallback rather than choosing a smaller strike. Unsupported/WOFF2 metadata formats and real embedded-bitmap-font visual parity still need coverage.
+- Commit 937343b quantizes raster sizes for parsed outline fonts into supersampled tiers no more than 25% above the requested size. Neighboring zoom sizes in one tier reuse the whole-label texture; output quad scale derives from the actual raster size.
+- Commit f1db635 reads actual strike sizes from OpenType `EBLC`, `CBLC`, and `sbix` metadata. Label rasterization picks the smallest supported strike at least as large as requested; when none exists it records an explicit fallback rather than choosing a smaller strike. Unsupported/WOFF2 metadata formats and real embedded-bitmap-font visual parity still need coverage.
+- The current uncommitted follow-up adds an opt-in per-symbol atlas path for sufficiently long labels backed by parsed outline fonts. It caches individual glyph raster masks by font/glyph/size/style, but preserves each full label's OpenType advances and kerning in the quad offsets. Short labels and unsupported fonts stay on the existing whole-label/fallback paths. The label/run cache expands to one retained quad per glyph and retires all glyph slots together on removal.
 - The generated single-file deliverable `index.html` was rebuilt to include the TypeScript changes.
 
 Detailed design nuances and guardrails
@@ -63,8 +64,8 @@ Performance and correctness evidence
 Recommended next work
 --------------------
 1. Continue from the current branch without resetting or overwriting its history. The direct visible-canvas path is pushed and covered by mock plus real-Chromium correctness tests; preserve `stash@{0}`.
-2. A repeatable Chromium/SwiftShader diagnostic now exercises a 240-node pan/zoom scene. The latest sampled pan had 102 draws across 50 pointer steps, 51 range uploads (9,792 bytes total), median rAF 49.9 ms, p95 200 ms, and p99 367 ms. This software-rendered result is not representative of hardware WebGL, but flags a scaling risk; obtain a hardware-GPU measurement before declaring interaction performance acceptable or adding another cache hierarchy.
-3. Outline-font zoom raster tiers are implemented and tested: 240 distinct long strings requested at 12 sizes rasterized at 6 tiers (1,440 label rasters instead of the 2,880 exact-size requests), with GL error zero. Continue measuring the live scene path and assess quality at tier boundaries and high DPR. Then implement actual glyph/symbol-level GPU reuse where it wins, preserving kerning, advances, baselines, anchors, outlines, Unicode fallback, and COLR color glyphs.
+2. A repeatable Chromium/SwiftShader diagnostic exercises a 240-node pan/zoom scene. Latest sampled pan p95/p99 rAF was 333/400 ms with 150 draws and 100 range uploads (211,200 bytes), while zoom-in p95/p99 was 283/300 ms. This software-rendered result is not representative of hardware WebGL, but flags a scaling risk; obtain a hardware-GPU measurement before declaring interaction performance acceptable.
+3. Outline-font zoom raster tiers are implemented and tested. The current opt-in per-symbol atlas path preserves shaped advances/kerning while sharing equal glyph masks across long labels; the new deterministic regression checks repeated-glyph reuse and per-symbol retained quads. The Chromium benchmark with 240 distinct long labels at 12 requested zoom sizes dropped from 1,440 whole-label rasterizations to 42 glyph rasterizations over six raster tiers (241 ms on this SwiftShader run, no GL error). Continue checking visual parity at fractional placement, tier boundaries, and high DPR; exercise Unicode shaping/fallback and COLR color glyphs before broadening eligibility.
 4. Separate text that can be rendered as opaque/background-backed content from text that requires transparency. Validate premultiplied alpha, label/plate ordering, and text-over-node/edge composition.
 5. Make the requested large per-symbol triangle representation explicit and visually faithful. Preserve glyph coverage/counters with a texture mask or equivalent; do not turn arbitrary symbols into solid triangles.
 6. Preserve full requested resolution. EBLC/CBLC/sbix strike selection is implemented for uploaded SFNT bytes and covered by a synthetic metadata fixture; add real embedded-strike font fixtures and cover additional metadata formats before treating this requirement as complete.
@@ -73,12 +74,12 @@ Recommended next work
 
 Verification at this checkpoint
 -------------------------------
-- `npm test`: 743 passed, 1 skipped (744 total); includes build/static checks and the full Node/jsdom suite.
-- `BROWSER_DIR=/tmp/browser-runtime npm run test:browser`: 51 passed, 1 skipped using real Chromium with SwiftShader; includes pixel tests and direct-path pan/zoom correctness.
-- `npm run typecheck`, build, and `git diff --check`: passed.
+- `node scripts/test.mjs`: 744 passed, 1 skipped (745 total); full Node/jsdom suite. `npm run build` and `npm run typecheck` pass.
+- `BROWSER_DIR=/tmp/browser-runtime npm run test:browser`: 52 passed, 1 skipped using real Chromium with SwiftShader; includes the new live per-symbol label test, pixel tests, and direct-path pan/zoom correctness.
+- `git diff --check`: passed after the follow-up changes.
 - Synthetic strike metadata tests verify EBLC/CBLC and sbix parsing, conservative axis handling, supported-size selection, and refusal to select below the requested size. A GlTextCache test verifies raster sizing and cache identity from that metadata; no real embedded-bitmap font fixture is available yet.
-- `BROWSER_DIR=/tmp/browser-runtime node scripts/benchmark-renderer.mjs`: the latest 240-node sample had p95 pan rAF 200 ms / p99 367 ms under SwiftShader, with 102 draws / 51 buffer range uploads over 50 pointer steps. Results are software-specific and noisy; this is a warning, not a hardware performance claim.
-- The same diagnostic's isolated long-label workload processed 240 distinct labels at 12 requested sizes using 6 outline raster tiers: 1,440 tessellations, 3.75 s CPU time, no GL error. The scene's uploaded session font parsed successfully, but live scene-label tessellation was not observed in the counters; treat the isolated workload as the evidence for tier reuse.
+- `BROWSER_DIR=/tmp/browser-runtime node scripts/benchmark-renderer.mjs`: latest 240-node sample under SwiftShader had p95/p99 pan rAF 333/400 ms (52 frames, 27 over 16.7 ms), scene zoom-in p95/p99 283/300 ms (26 frames), and zoom-out p95/p99 150/150 ms (25 frames). Camera pan used 150 draws / 100 range uploads (211,200 bytes); scene zoom-in had 1 texture image plus 18 subimage uploads (4.26M pixels, 10.57 MB uploaded). These are noisy software-rendered timings, not a hardware performance claim; despite much lower isolated label raster work, the scene pan timing is not yet acceptable evidence of smooth interaction.
+- The same diagnostic's isolated long-label workload processed 240 distinct labels at 12 requested sizes using six outline raster tiers: 42 per-glyph tessellations, 241 ms CPU time, no GL error. The repeated-symbol workload exercises glyph-mask reuse; the scene's uploaded session font parsed successfully, but live scene labels still recorded a `no-font-face` fallback, so isolate the workload result from live-scene renderer claims.
 - High-DPR browser regression checks remain in the suite; this benchmark itself ran at DPR 1 (backing store 1382x662).
 - The browser runtime comes from `@sparticuz/chromium` plus its extracted Linux libraries under `/tmp/browser-runtime`.
 

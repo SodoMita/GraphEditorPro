@@ -412,6 +412,32 @@ test('the live WebGL renderer draws fixture-font labels through tessellation', a
   assert.deepEqual(consoleErrors, []);
 });
 
+test('live WebGL batches long labels from shared per-symbol atlas entries', async t => {
+  const graph = JSON.parse(JSON.stringify(GRAPH));
+  graph.nodes[0].label = 'OBeAVI OBeAVI';
+  const { page, consoleErrors } = await open(t, { graph });
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 10);
+  const info = await page.evaluate(label => {
+    const cache = window.__tess.graphGl.textCache;
+    const parent = Array.from(cache.map.values()).find(entry => entry.glyphs && entry.key.includes(label));
+    const glyphEntries = Array.from(cache.map.keys()).filter(key => key.startsWith('glyph:'));
+    return {
+      parts: parent?.glyphs?.length || 0,
+      glyphTextures: glyphEntries.length,
+      tessellated: window.__tess.glyphRasterStats.tessellated,
+      glError: cache.gl.getError(),
+    };
+  }, graph.nodes[0].label);
+  assert.equal(info.parts, Array.from(graph.nodes[0].label).length, 'live scene keeps positioned glyph parts for the whole label');
+  assert.ok(info.glyphTextures > 0 && info.glyphTextures < info.parts, `repeated symbols share atlas entries (${info.glyphTextures} textures for ${info.parts} symbols)`);
+  assert.ok(info.tessellated > 0, 'live WebGL labels pass through glyph tessellation');
+  assert.equal(info.glError, 0, 'per-symbol draws leave the real WebGL context error-free');
+  await hideHud(page);
+  assert.ok(await colorInk(page, '#graphGlCanvas', '#ffffff') > 50, 'per-symbol atlas entries paint label pixels');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('the staged raster scales with the requested pixel size and device pixel ratio', async t => {
   const { browser, page, consoleErrors } = await open(t);
 
