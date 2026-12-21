@@ -11,7 +11,7 @@ function makeFakeGl(canvas) {
   let boundTex = null;
   let boundFbo = null;
   let useTex = 0;
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], subDataLog: null };
+  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null };
   const gl = {
     canvas,
     _lost: false,
@@ -126,8 +126,8 @@ function makeFakeGl(canvas) {
     },
     deleteTexture(tex) { calls.deleteTexture++; if (tex) deletedTextures.add(tex); },
     activeTexture() {},
-    createFramebuffer() { return { _fb: true }; },
-    bindFramebuffer(_t, fb) { boundFbo = fb || null; },
+    createFramebuffer() { calls.framebufferCreates++; return { _fb: true }; },
+    bindFramebuffer(_t, fb) { calls.framebufferBinds++; boundFbo = fb || null; },
     framebufferTexture2D(_t, _att, _tt, tex) {
       const d = tex && texDims.get(tex);
       if (d) calls.fboSizes.push(d);
@@ -1771,7 +1771,7 @@ test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels 
   domOn.window.close();
 });
 
-test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, avoids blanking when MAX_TEXTURE_SIZE clamps FBO, and uses vector fallback on deep zoom', async () => {
+test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan without a scene FBO', async () => {
   const graph = {
     version: 2,
     title: 'resolution-and-fbo',
@@ -1805,8 +1805,8 @@ test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, a
     dom.window.close();
   }
 
-  // 2. Odd viewport (1001x661, DPR 1): FBO padding stays even so pure-pan blits stay texel-aligned.
-  //    And when MAX_TEXTURE_SIZE < viewport, pure pan falls back to direct draw (never blank).
+  // 2. Odd viewport (1001x661, DPR 1): pure pan stays on the direct retained path,
+  //    independent of MAX_TEXTURE_SIZE because there is no intermediate scene texture.
   {
     const { dom } = createEditorDom(graph, {}, (window) => {
       installWebGLMock(window);
@@ -1827,20 +1827,23 @@ test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, a
       dispatchPointer(dom.window, wrap, 'pointerup', { button: 1, pointerId: 1, pointerType: 'mouse', clientX: 500 + dx, clientY: 330 });
       await settle(dom.window, 2);
     };
-    await panOnce(40);
-    assert.ok(gl.__calls.fboSizes.length > 0, 'pure pan allocates scene FBO on odd viewport');
-    const lastFbo = gl.__calls.fboSizes[gl.__calls.fboSizes.length - 1];
-    assert.equal((lastFbo.w - 1001) % 2, 0, `FBO width delta is even (fboW=${lastFbo.w}, vpW=1001)`);
-    assert.equal((lastFbo.h - 661) % 2, 0, `FBO height delta is even (fboH=${lastFbo.h}, vpH=661)`);
-
-    // Shrink MAX_TEXTURE_SIZE below viewport and force a fresh FBO allocation by panning past margin.
-    gl._maxTextureSize = 512;
-    gl.__calls.fboSizes.length = 0;
     const beforePan = { ...gl.__calls };
+    await panOnce(40);
+    assert.equal(gl.__calls.framebufferCreates, 0, 'pan does not allocate an intermediate framebuffer');
+    assert.equal(gl.__calls.framebufferBinds, 0, 'pan never switches away from the visible canvas');
+    assert.equal(gl.__calls.fboSizes.length, 0, 'pan does not allocate an intermediate scene texture');
+    assert.equal(gl.__calls.fboDrawCalls, beforePan.fboDrawCalls, 'all scene draws target the visible canvas');
+    assert.ok(gl.__calls.screenTexDraws > beforePan.screenTexDraws, 'pan redraws the retained textured node directly');
+
+    // Scene rendering no longer depends on the texture-size limit.
+    gl._maxTextureSize = 512;
+    const beforeFarPan = { ...gl.__calls };
     await panOnce(900);
-    assert.equal(gl.__calls.fboSizes.length, 0, 'undersized MAX_TEXTURE_SIZE does not allocate scene FBO');
-    assert.equal(gl.__calls.fboDrawCalls, beforePan.fboDrawCalls, 'undersized MAX_TEXTURE_SIZE does not render into FBO');
-    assert.ok(gl.__calls.screenTexDraws > beforePan.screenTexDraws, 'pure pan falls back to direct draw of the textured node quad');
+    assert.equal(gl.__calls.framebufferCreates, 0, 'large pan still allocates no framebuffer');
+    assert.equal(gl.__calls.framebufferBinds, 0, 'large pan stays bound to the visible canvas');
+    assert.equal(gl.__calls.fboSizes.length, 0, 'large pan still avoids an intermediate scene texture');
+    assert.equal(gl.__calls.fboDrawCalls, beforeFarPan.fboDrawCalls, 'large pan draws directly to the visible canvas');
+    assert.ok(gl.__calls.screenDrawCalls > beforeFarPan.screenDrawCalls, 'large pan presents retained scene geometry directly');
 
     // 3. Deep zoom (pixelScale > 8 via max zoom at DPR 2) switches circle node to crisp GPU vector geometry (no 6-vert atlas quad).
     Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 2 });
@@ -1854,4 +1857,3 @@ test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, a
     dom.window.close();
   }
 });
-

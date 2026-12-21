@@ -1686,17 +1686,9 @@
       for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
         try { if ((seg as any).vbo) gl.deleteBuffer((seg as any).vbo); } catch {}
       }
-      try { if ((graphGl as any).sceneTex) gl.deleteTexture((graphGl as any).sceneTex); } catch {}
-      try { if ((graphGl as any).sceneFbo) gl.deleteFramebuffer((graphGl as any).sceneFbo); } catch {}
       try { if (graphGl.prog) gl.deleteProgram(graphGl.prog.prog); } catch {}
     }
     shapeAtlas = null;
-    (graphGl as any).sceneTex = null;
-    (graphGl as any).sceneFbo = null;
-    (graphGl as any).sceneFboW = 0;
-    (graphGl as any).sceneFboH = 0;
-    (graphGl as any).sceneValid = false;
-    (graphGl as any).sceneCamKey = '';
     graphGl.gl = null; graphGl.prog = null; graphGl.vbo = null; graphGl.textCache = null;
     resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.edgeSelSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
@@ -2435,270 +2427,6 @@
       nodeSettingsKey: `${common}|${nodeStyle}`,
       edgeSettingsKey: `${common}|${Number(s.edgeArrowScale) || 0}|${edgeStyle}`,
     };
-  }
-
-  function graphGlSceneFingerprint() {
-    const { nodeSettingsKey, edgeSettingsKey } = graphGlSettingsKeys(shouldShowLabels(), false);
-    const [nh1, nh2] = graphGlHashNodesRange(state.nodes, 0, state.nodes.length);
-    const [eh1, eh2] = graphGlHashEdges(state.edges);
-    return `${nh1.toString(36)}-${nh2.toString(36)}-${eh1.toString(36)}-${eh2.toString(36)}:${state.nodes.length}:${state.edges.length}|${nodeSettingsKey}|${edgeSettingsKey}`;
-  }
-
-
-  function graphGlEnsureSceneFbo(gl: WebGLRenderingContext, w: number, h: number): boolean {
-    const g: any = graphGl as any;
-    try {
-      if (typeof gl.createFramebuffer !== 'function' || typeof gl.bindFramebuffer !== 'function') return false;
-      const maxTex = Math.min(8192, (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096);
-      const tw = Math.max(2, Math.min(maxTex, Math.floor(w)));
-      const th = Math.max(2, Math.min(maxTex, Math.floor(h)));
-      if (g.sceneFbo && g.sceneTex && g.sceneFboW === tw && g.sceneFboH === th) return true;
-      try { if (g.sceneTex) gl.deleteTexture(g.sceneTex); } catch {}
-      try { if (g.sceneFbo) gl.deleteFramebuffer(g.sceneFbo); } catch {}
-      const tex = gl.createTexture();
-      const fbo = gl.createFramebuffer();
-      if (!tex || !fbo) { g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0; return false; }
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      if (!ok) {
-        try { gl.deleteTexture(tex); } catch {}
-        try { gl.deleteFramebuffer(fbo); } catch {}
-        g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0;
-        return false;
-      }
-      g.sceneFbo = fbo;
-      g.sceneTex = tex;
-      g.sceneFboW = tw;
-      g.sceneFboH = th;
-      g.sceneCamKey = '';
-      return true;
-    } catch {
-      g.sceneFbo = null; g.sceneTex = null; g.sceneFboW = 0; g.sceneFboH = 0; g.sceneValid = false;
-      return false;
-    }
-  }
-
-  function graphGlSceneFboMargin(): number {
-    // 1.5x => 25% viewport margin on each side for pan reuse.
-    return 1.5;
-  }
-
-  function graphGlMakeFboMapping(m: GraphCameraMapping, fboW: number, fboH: number): GraphCameraMapping {
-    const fboLogicalW = fboW / m.dpr;
-    const fboLogicalH = fboH / m.dpr;
-    const dx = (fboLogicalW - m.vpW) / 2;
-    const dy = (fboLogicalH - m.vpH) / 2;
-    return {
-      ...m,
-      vpW: fboLogicalW,
-      vpH: fboLogicalH,
-      tx: m.tx + dx,
-      ty: m.ty + dy,
-      clipScaleX: 2 / fboLogicalW,
-      clipScaleY: -2 / fboLogicalH,
-      clipTx: -1,
-      clipTy: 1,
-    };
-  }
-
-  function graphGlRenderSceneToFbo(m: GraphCameraMapping): boolean {
-    const gl = graphGl.gl; const prog = graphGl.prog;
-    if (!gl || !prog) return false;
-    const g: any = graphGl as any;
-    try {
-    const margin = graphGlSceneFboMargin();
-    const vpPxW = Math.max(1, Math.round(m.vpW * m.dpr));
-    const vpPxH = Math.max(1, Math.round(m.vpH * m.dpr));
-    const maxTex = Math.min(8192, (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096);
-    if (vpPxW > maxTex || vpPxH > maxTex) { g.sceneValid = false; return false; }
-    // Keep FBO padding symmetric in device pixels so (fboW - vpPxW) is even and
-    // pure-pan LINEAR blits land on exact texel centers (no 0.5-texel blur).
-    const padPxW = Math.min((maxTex - vpPxW) >> 1, Math.ceil(vpPxW * (margin - 1) * 0.5));
-    const padPxH = Math.min((maxTex - vpPxH) >> 1, Math.ceil(vpPxH * (margin - 1) * 0.5));
-    const fboW = vpPxW + padPxW * 2;
-    const fboH = vpPxH + padPxH * 2;
-    if (!graphGlEnsureSceneFbo(gl, fboW, fboH)) return false;
-    if (g.sceneFboW < vpPxW || g.sceneFboH < vpPxH) { g.sceneValid = false; return false; }
-    const fboM = graphGlMakeFboMapping(m, g.sceneFboW, g.sceneFboH);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, g.sceneFbo);
-    gl.viewport(0, 0, g.sceneFboW, g.sceneFboH);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    // Clear transparent; the screen blit will composite over the canvas background.
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    // Avoid feedback loop: graphGlBlitSceneFbo() leaves sceneTex bound on TEXTURE0 for
-    // sampling. If we then render into the FBO that owns sceneTex while it is still
-    // bound, solid (non-textured) draws trigger undefined feedback-loop behavior and
-    // can silently disappear (edges vanish while nodes/textured quads remain).
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-
-    // Draw retained scene into FBO (grid excluded - drawn live on top/below as needed).
-    gl.useProgram(prog.prog);
-    const pointMode = !!(graphGl as any).lastPointMode;
-    // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
-    if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
-      currentSegKey = 'edges-sel';
-      glDrawPrepared(gl, prog, graphGl.edgeSelSeg.vbo, graphGl.edgeSelSeg.vertCount, fboM, false, null, 0, gl.TRIANGLES, 1);
-    }
-    if (graphGl.edgesSeg.vbo && graphGl.edgesSeg.vertCount > 0) {
-      currentSegKey = pointMode ? 'edges-lines' : 'edges';
-      glDrawPrepared(gl, prog, graphGl.edgesSeg.vbo, graphGl.edgesSeg.vertCount, fboM, false, null, 0, pointMode ? gl.LINES : gl.TRIANGLES, 1);
-    }
-    if (pointMode) {
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
-        const psize = Math.max(1, Math.min(64, Math.round(fboM.scale * 50 * (fboM.dpr || graphGl.lastDpr || 1))));
-        currentSegKey = 'nodes-points';
-        glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null, 0, gl.POINTS, psize);
-      }
-    } else {
-      if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
-        const slotCount = graphGl.lastQuadSlotCount;
-        const quadTexBySlot = graphGl.lastQuadTexBySlot;
-        const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
-        let i = 0;
-        while (i < slotCount) {
-          const tex = quadTexBySlot[i];
-          if (!tex || !quadVisibleBySlot[i]) { i++; continue; }
-          let j = i + 1;
-          while (j < slotCount && quadTexBySlot[j] === tex && quadVisibleBySlot[j]) j++;
-          const startVert = i * 6;
-          const vertCount = (j - i) * 6;
-          currentSegKey = 'node-quads';
-          glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, vertCount, fboM, true, tex, startVert);
-          i = j;
-        }
-      }
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) { currentSegKey = 'nodes-solid'; glDrawPrepared(gl, prog, graphGl.nodeSolidSeg.vbo, graphGl.nodeSolidSeg.vertCount, fboM, false, null); }
-      const textPlateSeg: GlBufSeg | null = (graphGl as any).textPlateSeg || null;
-      if (textPlateSeg && textPlateSeg.vbo && textPlateSeg.vertCount > 0) { currentSegKey = 'text-plates'; glDrawPrepared(gl, prog, textPlateSeg.vbo, textPlateSeg.vertCount, fboM, false, null); }
-      if (graphGl.textSeg.vbo && graphGl.textSeg.vertCount > 0 && graphGl.lastTextBatches && graphGl.lastTextBatches.length) {
-        for (const batch of graphGl.lastTextBatches) {
-          currentSegKey = 'text';
-          glDrawPrepared(gl, prog, graphGl.textSeg.vbo, batch.vertCount, fboM, true, batch.tex, batch.startVert);
-        }
-      }
-    }
-    if (!pointMode && graphGl.overlaySeg.vbo && graphGl.overlaySeg.vertCount > 0) { currentSegKey = (graphGl.overlaySeg.key || 'overlay'); glDrawPrepared(gl, prog, graphGl.overlaySeg.vbo, graphGl.overlaySeg.vertCount, fboM, false, null); }
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    // Restore screen viewport (FBO render changed it).
-    syncGraphGlCanvasSize();
-    gl.viewport(0, 0, graphGl.canvas!.width, graphGl.canvas!.height);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-
-    g.sceneCamKey = graphGl.lastCameraKey;
-    g.sceneCamTx = m.tx;
-    g.sceneCamTy = m.ty;
-    g.sceneCamScale = m.scale;
-    g.sceneCamVpW = m.vpW;
-    g.sceneCamVpH = m.vpH;
-    g.sceneCamDpr = m.dpr;
-    g.sceneFboLogicalW = g.sceneFboW / m.dpr;
-    g.sceneFboLogicalH = g.sceneFboH / m.dpr;
-    g.sceneValid = true;
-    return true;
-    } catch {
-      try { gl.bindFramebuffer((gl as any).FRAMEBUFFER || 0x8D40, null); } catch {}
-      try { if (graphGl.canvas) { syncGraphGlCanvasSize(); gl.viewport(0, 0, graphGl.canvas.width, graphGl.canvas.height); } } catch {}
-      g.sceneValid = false;
-      return false;
-    }
-  }
-
-  function graphGlCanBlitSceneFbo(m: GraphCameraMapping): boolean {
-    const g: any = graphGl as any;
-    if (!graphGl.gl || !graphGl.prog || !g.sceneFbo || !g.sceneTex || !g.sceneValid) return false;
-    if (g.sceneCamScale !== m.scale || g.sceneCamVpW !== m.vpW || g.sceneCamVpH !== m.vpH || g.sceneCamDpr !== m.dpr) return false;
-    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
-    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
-    const txRef = g.sceneCamTx as number;
-    const tyRef = g.sceneCamTy as number;
-    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
-    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
-    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
-    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
-    const minU = Math.min(u0, u1), maxU = Math.max(u0, u1);
-    const minV = Math.min(vTop, vBot), maxV = Math.max(vTop, vBot);
-    const eps = 1e-5;
-    return !(minU < -eps || maxU > 1 + eps || minV < -eps || maxV > 1 + eps);
-  }
-
-  function graphGlBlitSceneFbo(m: GraphCameraMapping): boolean {
-    const gl = graphGl.gl; const prog = graphGl.prog;
-    const g: any = graphGl as any;
-    if (!graphGlCanBlitSceneFbo(m)) return false;
-
-    const dxMargin = (g.sceneFboLogicalW - m.vpW) / 2;
-    const dyMargin = (g.sceneFboLogicalH - m.vpH) / 2;
-    const txRef = g.sceneCamTx as number;
-    const tyRef = g.sceneCamTy as number;
-    const u0 = ((0 - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
-    const u1 = ((m.vpW - m.tx + txRef) + dxMargin) / g.sceneFboLogicalW;
-    const vTop = 1 - ((0 - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
-    const vBot = 1 - ((m.vpH - m.ty + tyRef) + dyMargin) / g.sceneFboLogicalH;
-
-    // Draw fullscreen quad into the already-prepared screen framebuffer.
-    const rs = glRs();
-    const x0 = (0 - m.tx) * rs / m.scale;
-    const y0 = (0 - m.ty) * rs / m.scale;
-    const x1 = (m.vpW - m.tx) * rs / m.scale;
-    const y1 = (m.vpH - m.ty) * rs / m.scale;
-
-    const data = new Float32Array([
-      x0,y0, 1,1,1,1, u0,vTop,
-      x1,y0, 1,1,1,1, u1,vTop,
-      x1,y1, 1,1,1,1, u1,vBot,
-      x0,y0, 1,1,1,1, u0,vTop,
-      x1,y1, 1,1,1,1, u1,vBot,
-      x0,y1, 1,1,1,1, u0,vBot,
-    ]);
-
-    gl.useProgram(prog.prog);
-    gl.bindBuffer(gl.ARRAY_BUFFER, graphGl.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
-    const stride = 8 * 4;
-    gl.enableVertexAttribArray(prog.aPos);
-    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(prog.aColor);
-    gl.vertexAttribPointer(prog.aColor, 4, gl.FLOAT, false, stride, 2 * 4);
-    gl.enableVertexAttribArray(prog.aUv);
-    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 6 * 4);
-    const u = graphGlClipUniform(m);
-    gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
-    gl.uniform1f(prog.uUseTex, 1);
-    gl.uniform1f(prog.uPointSize, 1);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, g.sceneTex);
-    gl.uniform1i(prog.uTex, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    return true;
-  }
-
-  function graphGlPresentScene(m: GraphCameraMapping): void {
-    const gl = graphGl.gl; const prog = graphGl.prog;
-    if (!gl || !prog) return;
-    if (graphGlRenderSceneToFbo(m)) {
-      // Screen was cleared by caller; draw grid live, then blit cached scene.
-      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
-      graphGlBlitSceneFbo(m);
-      return;
-    }
-    graphGlDrawRetained(m);
   }
 
   function graphGlDrawRetained(m: GraphCameraMapping) {
@@ -3502,7 +3230,7 @@
     if (!ensureGraphGlReady()) return;
     cancelScheduledGraphGlRender();
     if (cssVarColorCache.size > 0) cssVarColorCache.clear();
-    const gl = graphGl.gl!, prog = graphGl.prog!;
+    const gl = graphGl.gl!;
     try {
       const m = graphCameraMapping(camera);
       const rs = glRs();
@@ -3720,7 +3448,6 @@
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
         gAny.lastDraftKey = draftKey;
-        gAny.sceneValid = false;
         const ob = new GlMeshBuilder();
         buildGraphGlOverlay(ob, m, rs, inv);
         glUploadSeg(graphGl.overlaySeg, gl, ob, 'overlay');
@@ -3728,71 +3455,17 @@
         return;
       }
       if (dataSame && !draftChanged && !selChanged && !anyNeedsReraster && !cameraSame) {
-        // Camera moved (pan/zoom) but scene data unchanged.
-        // Fast path: for pure pan, blit the cached scene FBO (no 486k-vert redraw).
-        const purePan = gAny.sceneCamScale === m.scale && gAny.sceneCamVpW === m.vpW && gAny.sceneCamVpH === m.vpH && gAny.sceneCamDpr === m.dpr;
+        // Camera-only movement is a direct redraw of retained geometry. Avoid
+        // an offscreen scene FBO and its second compositing pass; the same
+        // buffers are transformed by the current camera uniform.
         graphGl.lastCameraKey = cameraKey;
         graphGl.lastZoomKey = zoomKey;
-        // Grid geometry is updated by updateGridBackground() (apron-bounded). Rebuild
-        // the GL vertex buffer only when the grid key actually changes (zoom/decimation,
-        // render origin, or apron crossing) — not on every pan frame. No resolution/DPR
-        // change on pan.
-        const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
-        const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
-        if (gridBuildKey !== (graphGl as any).lastGridBuildKey) {
-          const b = new GlMeshBuilder();
-          if (grid) {
-            const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-            const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-            const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-            const lineW = Math.max(0.5, 1) * inv;
-            const lineWMajor = Math.max(0.5, 1.25) * inv;
-            for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
-            for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
-            for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
-            for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
-          }
-          glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
-          (graphGl as any).lastGridBuildKey = gridBuildKey;
-        }
-        if (purePan && graphGlCanBlitSceneFbo(m)) {
-          // Pure pan: no resolution/buffer changes; draw cached grid + blit cached scene FBO.
-          if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
-          graphGlBlitSceneFbo(m);
-          return;
-        }
-        if (purePan) {
-          // Pure pan but outside cached margin: refresh FBO (one full render) then blit.
-          // Vertex buffers unchanged.
-          if (graphGlRenderSceneToFbo(m) && graphGlCanBlitSceneFbo(m)) {
-            if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
-            graphGlBlitSceneFbo(m);
-            return;
-          }
-        }
-        // Zoom/resize or FBO unavailable: direct draw (avoid oversized-FBO cost on zoom).
-        // Store current camera as ref so the next pure-pan frame can detect "pure pan" and warm the FBO.
-        gAny.sceneCamScale = m.scale;
-        gAny.sceneCamVpW = m.vpW;
-        gAny.sceneCamVpH = m.vpH;
-        gAny.sceneCamDpr = m.dpr;
-        gAny.sceneCamTx = m.tx;
-        gAny.sceneCamTy = m.ty;
-        gAny.sceneValid = false;
+        graphGlSyncGrid(m, inv, gl);
         graphGlDrawRetained(m);
         return;
       }
 
-      // Scene/selection/text changed: cached FBO no longer matches.
-      // Keep camera ref updated so the next pure-pan frame can warm the FBO.
-      (graphGl as any).sceneValid = false;
-      (graphGl as any).sceneCamScale = m.scale;
-      (graphGl as any).sceneCamVpW = m.vpW;
-      (graphGl as any).sceneCamVpH = m.vpH;
-      (graphGl as any).sceneCamDpr = m.dpr;
-      (graphGl as any).sceneCamTx = m.tx;
-      (graphGl as any).sceneCamTy = m.ty;
-
+      // Scene, selection, or text changed; rebuild only the affected retained data.
       const prevSelNodes: Set<string> | null = gAny.lastSelNodeIds || null;
       const prevSelEdges: Set<string> | null = gAny.lastSelEdgeIds || null;
       const prevTextCacheGen = (typeof gAny.lastTextCacheGen === 'number') ? gAny.lastTextCacheGen : -1;

@@ -4,8 +4,9 @@ Graph Editor Pro — Renderer Further-Development Notes
 Current branch and checkpoint
 -----------------------------
 Branch: arena/6e748108-grapheditorpro
-Latest pushed code commit: 9c622d5 — Cache glyph triangle geometry across labels
-Latest pushed documentation commit: 69105c6 — Document renderer follow-up plan
+Latest synchronized remote checkpoint: f0a206b — Expand renderer design requirements
+Prior relevant code commit: 9c622d5 — Cache glyph triangle geometry across labels
+Direct-render changes described below are currently local and uncommitted.
 The requested renderer redesign is NOT complete. This checkpoint only reduces repeated glyph-outline work; it retains the existing renderer architecture and should not be described as the single-pass implementation.
 
 What the user wants next
@@ -24,7 +25,8 @@ Requirements and decisions to preserve:
 
 Current implementation and limitation
 -------------------------------------
-- `src/app/21-webgl-backend.ts` still contains the existing retained-buffer, text-atlas, cached-scene-FBO renderer. Text uses cached whole-label textures and textured quads. The FBO scene path and numerous renderer fast paths remain.
+- In the current working tree, `src/app/21-webgl-backend.ts` no longer contains the cached-scene-FBO creation, render, pan-blit, or presentation path. Camera-only changes draw the retained scene directly to the visible WebGL canvas through `graphGlDrawRetained`; this avoids the offscreen scene render plus composite step.
+- The renderer still uses retained per-layer buffers, whole-label text textures/textured quads, texture batching, incremental geometry edits, shape atlases, and multiple fast paths. It is a first structural simplification, not yet a minimal renderer or a direct per-symbol text pipeline.
 - `src/app/22-glyph-tessellation.ts` tessellates supported font outlines, rasterizes coverage, and stages the resulting label pixels for WebGL textures. Unsupported fonts/glyphs retain explicit Canvas fallback behavior.
 - Commit 9c622d5 adds a bounded per-parsed-font glyph triangle cache in `src/app/22-glyph-tessellation.ts` (up to 4096 entries / 2 MiB of triangle floats per font, LRU eviction). Different strings sharing a glyph at the same raster size reuse its local fill/stroke triangle geometry; per-label placement and coverage rasterization still occur.
 - This geometry cache is a localized performance optimization, not a replacement for whole-label textures, not direct per-symbol WebGL triangle rendering, and not a single-pass renderer.
@@ -60,21 +62,24 @@ Performance and correctness evidence
 
 Recommended next work
 --------------------
-1. Start from the current pushed branch and inspect the latest `src/app/21-webgl-backend.ts`, `src/app/22-glyph-tessellation.ts`, and relevant tests before making architectural changes.
-2. Design and implement the simplest viable single-pass path that meets the user's visual constraints. Make a deliberate call on symbol geometry and batching; do not simply add another cache around the whole-label texture pipeline.
-3. Keep opaque/background-backed text and transparent text in the appropriate separate rendering paths. Ensure shape color/textures and ordering are correct.
-4. Preserve full requested resolution and use supported font strike sizes when applicable.
-5. Add tests that prove output correctness and exercise many long, distinct labels through zoom, including frame-time or work-count evidence that zoom no longer triggers expensive full-string rerasterization per label.
-6. Run typecheck, build, the complete `npm test` suite, and Chromium rendering tests when a browser binary is available. The Chromium tests previously could not launch because `/opt/google/chrome/chrome` was absent.
-7. Push all requested changes to the current branch. Do not force-push or switch branches.
+1. Continue from the current branch without resetting or overwriting its existing history. The FBO removal is implemented and covered by mock plus real-Chromium correctness tests.
+2. Profile camera-only pan and zoom after removing the FBO. Direct retained draws may submit many more vertices than an FBO blit on pan; decide from measurements whether the simpler path is acceptable, without quietly rebuilding an elaborate cache hierarchy.
+3. Next implement the text-path decision: avoid per-zoom full-string rerasterization for many long distinct labels, with glyph/symbol reuse where it wins. Preserve kerning, advances, baselines, anchors, outlines, Unicode fallback, and COLR color glyphs.
+4. Separate text that can be rendered as opaque/background-backed content from text that requires transparency. Validate premultiplied alpha, label/plate ordering, and text-over-node/edge composition.
+5. Make the requested large per-symbol triangle representation explicit and visually faithful. Preserve glyph coverage/counters with a texture mask or equivalent; do not turn arbitrary symbols into solid triangles.
+6. Preserve full requested resolution and select supported bitmap-font strike sizes from metadata.
+7. Keep focused regression tests for direct pan/zoom rendering, no scene-FBO allocation, many long distinct labels, opacity paths, and glyph pixels. Run typecheck, build, the full `npm test` suite, and Chromium rendering tests when a browser binary is available (Chrome was previously missing at `/opt/google/chrome/chrome`).
+8. Once validated, commit and push the requested work to this current branch. Do not force-push or switch branches.
 
 Verification at this checkpoint
 -------------------------------
-- `npm test`: passed, 741 passed and 1 skipped.
-- `npm run typecheck` and `npm run build`: passed.
-- `node --test tests/chromium/text-tessellation.test.mjs`: could not execute browser assertions because the configured Chrome binary is missing in this environment.
+- `npm test`: 741 passed, 1 skipped (742 total).
+- `npm run build` and `npm run typecheck`: passed.
+- `node --test tests/render-backend.test.mjs`: all 28 passed, including the revised DPR/pan test asserting that pan creates/binds no framebuffer and redraws retained geometry directly.
+- `BROWSER_DIR=/tmp/browser-runtime npm run test:browser`: 50 passed, 1 skipped. This real-Chromium/SwiftShader run includes rendered-pixel checks and confirms camera pan/zoom continues painting after FBO removal.
+- The browser test runtime was assembled from the repository's `@sparticuz/chromium` package plus its extracted Linux libraries; the prior missing-Chrome limitation is resolved for this checkout.
 - The source test `tests/text-tessellation.test.mjs` includes coverage that distinct supported strings reuse cached glyph geometry.
 
-Repository history warning
---------------------------
-An earlier `git reset --hard origin/main` discarded pre-existing local modifications across app and test files. They were not restored and are not included in code commit 9c622d5 or the subsequent documentation commit 69105c6. Do not claim those edits remain, and do not perform destructive resets or cleanup without explicit authorization.
+Repository history and workspace safety
+----------------------------------------
+A prior session ran `git reset --hard origin/main` and discarded that session's then-local app/test edits. The current branch was subsequently synchronized to the pushed history through `f0a206b`, which contains the tracked implementation and test files. A safety stash named `snapshot workspace before syncing renderer branch` remains in the local repository; do not drop it or perform destructive resets/cleanup without explicit authorization.
