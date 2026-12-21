@@ -2670,8 +2670,8 @@
     if (!gl || !prog) return;
     gl.useProgram(prog.prog);
     const pointMode = !!(graphGl as any).lastPointMode;
-    // grid
-    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) { currentSegKey = 'grid'; glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null); }
+    // The world-locked grid is painted on the static CSS backdrop in WebGL
+    // mode; do not submit a full-width triangle mesh on every camera frame.
     // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
     if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
       currentSegKey = 'edges-sel';
@@ -3544,23 +3544,16 @@
     putOne(wk, texts.weightText, 0);
   }
 
-  function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, gl: WebGLRenderingContext): void {
+  function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, _gl: WebGLRenderingContext): void {
     const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
     const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
     if (gridBuildKey === (graphGl as any).lastGridBuildKey) return;
-    const b = new GlMeshBuilder();
-    if (grid) {
-      const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
-      const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-      const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
-      const lineW = Math.max(0.5, 1) * inv;
-      const lineWMajor = Math.max(0.5, 1.25) * inv;
-      for (const x of (grid.vMinor || [])) { b.pushLine(x, y0, x, y1, lineW, minor); }
-      for (const y of (grid.hMinor || [])) { b.pushLine(x0, y, x1, y, lineW, minor); }
-      for (const x of (grid.vMajor || [])) { b.pushLine(x, y0, x, y1, lineWMajor, major); }
-      for (const y of (grid.hMajor || [])) { b.pushLine(x0, y, x1, y, lineWMajor, major); }
-    }
-    glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
+    // The CSS backdrop owns grid color/position in WebGL mode. Keep this key
+    // for the renderer's style-only invalidation path, but never allocate or
+    // upload the former per-line triangle mesh.
+    graphGl.gridSeg.vertCount = 0;
+    graphGl.gridSeg.key = gridBuildKey;
+    glSegAnchor.delete('grid');
     (graphGl as any).lastGridBuildKey = gridBuildKey;
   }
 

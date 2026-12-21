@@ -417,7 +417,7 @@ test('webgl: distant parallel lanes on tiny nodes remain hit-testable', async t 
 
 test('webgl: grid color-only edits repaint the retained grid', async t => {
   const { page, consoleErrors } = await open(t);
-  const canvas = page.locator('#graphGlCanvas');
+  const canvas = page.locator('#canvasWrap');
   const before = await canvas.screenshot();
   await page.evaluate(() => {
     const input = document.getElementById('gridMinorColor');
@@ -426,8 +426,48 @@ test('webgl: grid color-only edits repaint the retained grid', async t => {
   });
   await settle(page, 6);
   const after = await canvas.screenshot();
-  assert.ok(!after.equals(before), 'the changed minor-grid color reaches the visible WebGL canvas');
+  assert.ok(!after.equals(before), 'the changed minor-grid color reaches the composited graph viewport');
+  const backdrop = await page.evaluate(() => getComputedStyle(document.getElementById('gridLayer')).backgroundImage);
+  assert.match(backdrop, /rgba\(255,\s*0,\s*0,\s*0\.10[56]\)/, 'color-only edits update the CSS grid layer');
   assert.equal((await glFlags(page)).glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL line mesh', async t => {
+  const graph = {
+    version: 2, title: 'css-grid-backdrop', mode: 'select', nodes: [], edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      window.__gridDrawCalls = 0;
+      const proto = WebGLRenderingContext.prototype;
+      for (const method of ['drawArrays', 'drawElements']) {
+        const draw = proto[method];
+        proto[method] = function (...args) {
+          window.__gridDrawCalls++;
+          return draw.apply(this, args);
+        };
+      }
+    },
+  });
+  await page.evaluate(() => {
+    const main = document.querySelector('.main');
+    if (main) main.classList.remove('v-matrix', 'v-edges');
+    window.dispatchEvent(new Event('resize'));
+  });
+  await settle(page, 6);
+  const result = await page.evaluate(() => ({
+    image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
+    position: getComputedStyle(document.getElementById('gridLayer')).backgroundPosition,
+    draws: window.__gridDrawCalls,
+    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+  }));
+  assert.match(result.image, /linear-gradient/, 'the CSS backdrop paints a world-grid pattern');
+  assert.match(result.position, /px/, 'the pattern is positioned from the active camera');
+  assert.equal(result.draws, 0, 'an empty graph submits no per-frame WebGL grid geometry');
+  assert.equal(result.error, 0, 'CSS grid path leaves WebGL error-free');
   assert.deepEqual(consoleErrors, []);
 });
 

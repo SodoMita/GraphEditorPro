@@ -1137,8 +1137,54 @@
     return Number(((v % m) + m) % m);
   }
   let webglGridGeom: any = null;
+  let webglGridCssKey = '';
   function getWebglGridGeom(){ return webglGridGeom; }
+  function clearWebglGridCss(){
+    if(!gridLayer) return;
+    setStyleIfChanged(gridLayer.style, 'backgroundImage', 'none');
+    setStyleIfChanged(gridLayer.style, 'backgroundSize', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundPosition', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundRepeat', '');
+    webglGridCssKey = '';
+  }
+  function cssGridLinePattern(direction, stepPx, every, widthPx, color){
+    const periodPx = stepPx * every;
+    if(!(periodPx > 0) || !Number.isFinite(periodPx)) return 'none';
+    if(every <= 1) return `linear-gradient(${direction}, ${color} 0px ${widthPx}px, transparent ${widthPx}px ${periodPx}px)`;
+    const stops = ['transparent 0px'];
+    for(let cell = 1; cell < every; cell++){
+      const start = cell * stepPx, end = start + widthPx, next = (cell + 1) * stepPx;
+      stops.push(`${color} ${start}px ${end}px`, `transparent ${end}px ${next}px`);
+    }
+    stops.push(`transparent ${periodPx}px`);
+    return `linear-gradient(${direction}, ${stops.join(', ')})`;
+  }
+  function syncWebglGridCss(cam, pitch, offX, offY){
+    const grid = webglGridGeom;
+    if(!gridLayer || !grid || !(pitch > 0) || !grid.stepX || !grid.stepY){ clearWebglGridCss(); return; }
+    const stepPxX = grid.stepX * pitch, stepPxY = grid.stepY * pitch;
+    const everyX = Math.max(1, Number(grid.majorEveryX) || 1), everyY = Math.max(1, Number(grid.majorEveryY) || 1);
+    const periodX = stepPxX * everyX, periodY = stepPxY * everyY;
+    const majorX = grid.vMajor?.[0] ?? grid.vMinor?.[0] ?? cam.x;
+    const majorY = grid.hMajor?.[0] ?? grid.hMinor?.[0] ?? cam.y;
+    const posX = offX + (majorX - cam.x) * pitch;
+    const posY = offY + (majorY - cam.y) * pitch;
+    const majorV = `linear-gradient(to right, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodX}px)`;
+    const majorH = `linear-gradient(to bottom, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodY}px)`;
+    const minorV = cssGridLinePattern('to right', stepPxX, everyX, 1, grid.minorColor);
+    const minorH = cssGridLinePattern('to bottom', stepPxY, everyY, 1, grid.minorColor);
+    const key = `${grid.__key}|${pitch.toPrecision(8)}|${stepPxX.toPrecision(8)}|${stepPxY.toPrecision(8)}`;
+    if(webglGridCssKey !== key){
+      setStyleIfChanged(gridLayer.style, 'backgroundImage', `${majorH}, ${majorV}, ${minorH}, ${minorV}`);
+      setStyleIfChanged(gridLayer.style, 'backgroundSize', `100% ${periodY}px, ${periodX}px 100%, 100% ${periodY}px, ${periodX}px 100%`);
+      setStyleIfChanged(gridLayer.style, 'backgroundRepeat', 'repeat, repeat, repeat, repeat');
+      webglGridCssKey = key;
+    }
+    const half = 0.5;
+    setStyleIfChanged(gridLayer.style, 'backgroundPosition', `0px ${posY - half}px, ${posX - half}px 0px, 0px ${posY - half}px, ${posX - half}px 0px`);
+  }
   function updateGridBackground(vb=renderCamera(), cachedRect=null){
+
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
     syncRenderOriginRepaint();
@@ -1147,13 +1193,15 @@
     updateCameraViewportAspect(rect);
     const bgColor = state.settings.canvasBgColor || '#020617';
     setStyleIfChanged(gridLayer.style, 'backgroundColor', bgColor);
+    const webglCssActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    if(!webglCssActive) clearWebglGridCss();
     const settings = state.settings;
     const gx = settings.gridSizeX || settings.gridSize || 40;
     const gy = settings.gridSizeY || settings.gridSize || 40;
     const cam = boundedCamera(vb);
     // Match SVG preserveAspectRatio="xMidYMid meet" exactly.
     const pitch = Math.min(rect.width / cam.w, rect.height / cam.h);
-    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; return; }
+    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return; }
     // Visible world rectangle (including letterboxing) is needed by the
     // decimation budget below.
     const offX = (rect.width - cam.w * pitch) / 2;
@@ -1206,7 +1254,7 @@
        visX0 < -L || visX1 > L || visY0 < -L || visY1 > L ||
        Math.max(Math.abs(visX0), Math.abs(visX1)) / stepX > GRID_INDEX_LIMIT ||
        Math.max(Math.abs(visY0), Math.abs(visY1)) / stepY > GRID_INDEX_LIMIT){
-      clearGridPaths(); gridBounds = null; webglGridGeom = null; return;
+      clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return;
     }
     // Keep the existing paths while the camera stays inside their apron.
     const marginX = spanX * 0.25, marginY = spanY * 0.25;
@@ -1220,7 +1268,8 @@
         webglGridGeom = { ...webglGridGeom, minorColor, majorColor,
           __key: [tileSig, minorColor, majorColor, webglGridGeom.x0, webglGridGeom.x1, webglGridGeom.y0, webglGridGeom.y1].join('|') };
       }
-      if(!webglActive){
+      if(webglActive) syncWebglGridCss(cam, pitch, offX, offY);
+      else {
         setAttr(gridMinorLines, 'stroke', minorColor);
         setAttr(gridMajorLines, 'stroke', majorColor);
       }
@@ -1283,11 +1332,14 @@
       if(k % majorEveryY === 0){ if(!webglActive) majorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMajor.push(y); }
       else { if(!webglActive) minorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMinor.push(y); }
     }
-    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, __key: [tileSig, minorColor, majorColor, drawnX0, drawnX1, drawnY0, drawnY1].join('|') };
+    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, stepX, stepY, majorEveryX, majorEveryY, __key: [tileSig, minorColor, majorColor, drawnX0, drawnX1, drawnY0, drawnY1].join('|') };
     if (webglActive) {
-      // Grid is drawn by the WebGL renderer in webgl mode.
+      // In WebGL mode the world-locked grid lives on the static backdrop CSS
+      // layer, not in the per-frame scene draw. The SVG paths remain empty so
+      // the transparent interaction layer cannot paint a duplicate grid.
       setAttr(gridMinorLines, 'd', '');
       setAttr(gridMajorLines, 'd', '');
+      syncWebglGridCss(cam, pitch, offX, offY);
       // No extra schedule here: applyCameraTransform() renders directly (or
       // renderCanvas() renders at the end of a full pass).
     } else {
