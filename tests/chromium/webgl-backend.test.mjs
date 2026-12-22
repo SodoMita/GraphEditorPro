@@ -677,6 +677,52 @@ test('webgl: no-uint text index fallback chunks large label pools into bounded 1
   assert.equal(result.error, 0, 'chunked fallback leaves WebGL error-free');
 });
 
+async function colorBounds(page, selector, color) {
+  const img = decodePng(await page.locator(selector).screenshot());
+  const [tr, tg, tb] = hex(color);
+  let count = 0, minX = img.width, maxX = -1, minY = img.height, maxY = -1;
+  for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+    const i = (y * img.width + x) * img.channels;
+    if (Math.abs(img.data[i] - tr) <= 80 && Math.abs(img.data[i + 1] - tg) <= 100 && Math.abs(img.data[i + 2] - tb) <= 80) {
+      count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+  }
+  return count ? { count, width: maxX - minX + 1, height: maxY - minY + 1 } : null;
+}
+
+test('webgl: node labels keep their size when returning from point LOD', async t => {
+  const graph = {
+    version: 2, title: 'lod-label-size', mode: 'select', nodes: [
+      { id: 'label', label: 'Label size probe', x: 0, y: 0, order: 0, shape: 'circle', width: 90, height: 60, labelSize: 24, labelColor: '#ff00ff' },
+    ], edges: [], customAttributes: [], graphCustom: {},
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { page } = await open(t, { graph });
+  const box = await page.locator('#canvasWrap').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  let beforeLod = null;
+  let enteredLod = false;
+  for (let i = 0; i < 50; i++) {
+    await page.mouse.wheel(0, 240);
+    await settle(page, 3);
+    const summary = await page.locator('#graphA11yLayer').textContent();
+    if (/zoomed out/i.test(summary)) { enteredLod = true; break; }
+    beforeLod = await colorBounds(page, '#graphGlCanvas', '#ff00ff');
+  }
+  assert.ok(enteredLod, 'real wheel input crosses into point/line LOD');
+  assert.ok(beforeLod?.count > 0, 'the node label is visible immediately before LOD');
+  await page.mouse.wheel(0, -240);
+  await settle(page, 4);
+  assert.doesNotMatch(await page.locator('#graphA11yLayer').textContent(), /zoomed out/i, 'one reverse wheel step restores normal rendering');
+  const afterLod = await colorBounds(page, '#graphGlCanvas', '#ff00ff');
+  assert.ok(afterLod?.count > 0, 'the node label is visible after restoring normal rendering');
+  for (const dimension of ['width', 'height']) {
+    const delta = Math.abs(afterLod[dimension] - beforeLod[dimension]);
+    assert.ok(delta <= Math.max(3, beforeLod[dimension] * 0.15), `label ${dimension} stays stable across the LOD boundary (${beforeLod[dimension]} -> ${afterLod[dimension]})`);
+  }
+  assert.equal((await glFlags(page)).glError, 0);
+});
+
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
   const { page, consoleErrors } = await open(t);
   const box = await page.locator('#canvasWrap').boundingBox();

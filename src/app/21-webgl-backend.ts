@@ -3592,7 +3592,7 @@
   }
 
   function pushNodeLabelPlate(b: GlMeshBuilder, n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): void {
-    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    const fontSizeScreen = (v.labelSize || 13) * m.scale;
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
     const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
@@ -4238,7 +4238,10 @@
   }
 
   function makeEdgeLabelEntry(txt: string, yOff: number, lp: {x:number;y:number}, v: any, m: GraphCameraMapping, _rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; scale: number; plateW: number; plateH: number } | null {
-    const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
+    // Keep the target size tied to the model font size. The atlas raster has a
+    // 6px floor for glyph quality, but applying that floor to the quad scale
+    // makes labels jump larger when normal rendering is rebuilt after point LOD.
+    const fontSizeCss = (v.labelSize || 12) * m.scale;
     const fontSizeRS = fontSizeCss * inv;
     const fontFamily = v.labelFont || 'Inter, sans-serif';
     const labelColor = v.labelColor || '#dbeafe';
@@ -4256,7 +4259,10 @@
 
   function makeNodeLabelEntry(n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; anchor: string; baseline: string; scale: number } | null {
     if (!n.label) return null;
-    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    // Rasterize tiny labels at a readable minimum, while scaling their quads to
+    // the true world-space font size. Otherwise rebuilding after point LOD
+    // clamps them to 6 CSS pixels and they visibly grow at the LOD boundary.
+    const fontSizeScreen = (v.labelSize || 13) * m.scale;
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
     const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
