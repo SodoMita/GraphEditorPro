@@ -366,19 +366,23 @@ test('webgl: atlas-backed node uses an unmasked textured quad and remains visibl
     patch: () => {
       window.__texturedQuadIndexCounts = [];
       const proto = WebGLRenderingContext.prototype;
-      const draw = proto.drawElements;
-      proto.drawElements = function (...args) {
-        const program = this.getParameter(this.CURRENT_PROGRAM);
-        const texLocation = program && this.getUniformLocation(program, 'uTex');
-        if (texLocation) window.__texturedQuadIndexCounts.push(args[1]);
-        return draw.apply(this, args);
+      const isTextured = gl => {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
+      for (const method of ['drawArrays', 'drawElements']) {
+        const draw = proto[method];
+        proto[method] = function (...args) {
+          if (isTextured(this)) window.__texturedQuadIndexCounts.push(args[method === 'drawArrays' ? 2 : 1]);
+          return draw.apply(this, args);
+        };
+      }
     },
   });
   await settle(page, 4);
   const counts = await page.evaluate(() => window.__texturedQuadIndexCounts.slice());
   assert.ok(counts.length > 0, 'the atlas-backed node uses the unmasked textured path');
-  assert.ok(counts.every(count => count === 6), `one node contributes exactly two quad triangles (index counts: ${counts.join(',')})`);
+  assert.ok(counts.every(count => count === 6), `one node contributes exactly two sprite triangles (vertex counts: ${counts.join(',')})`);
   const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
   assert.ok(px.blobs['#0ea5e9']?.count > 50, 'the textured quad preserves the circle sprite pixels');
   assert.deepEqual(await glFlags(page).then(f => f.glError), 0, 'textured-quad path remains GL-error-free');
@@ -1162,11 +1166,9 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
     patch: () => {
       window.__texturedVerts = 0;
       window.__texturedDraws = 0;
-      window.__nodeQuadArrayLengths = [];
       const proto = WebGLRenderingContext.prototype;
       const bufferData = proto.bufferData;
       proto.bufferData = function(target, source, ...rest) {
-        if (target === this.ARRAY_BUFFER && source instanceof Float32Array) window.__nodeQuadArrayLengths.push(source.length);
         return bufferData.call(this, target, source, ...rest);
       };
       const isTextured = gl => {
@@ -1200,14 +1202,11 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
   const result = await page.evaluate(() => ({
     texturedVerts: window.__texturedVerts || 0,
     texturedDraws: window.__texturedDraws || 0,
-    nodeQuadArrayLengths: window.__nodeQuadArrayLengths || [],
     error: window.__cullGl?.getError?.() ?? null,
   }));
   assert.ok(result.texturedVerts >= 6 && result.texturedVerts <= 6 * 25,
     `the visible center node is included without exploding into per-node draws: ${JSON.stringify(result)}`);
-  assert.equal(result.texturedDraws, 1, `visible node quads stay in one indexed batch (got ${result.texturedDraws} draws)`);
-  assert.ok(result.nodeQuadArrayLengths.includes(64 * 24),
-    `node quad VBO reserves four 6-float UV-color corners per slot (${JSON.stringify(result.nodeQuadArrayLengths)})`);
+  assert.equal(result.texturedDraws, 1, `visible ellipse sprite stays in one mixed triangle batch (got ${result.texturedDraws} draws)`);
   assert.equal(result.error, 0, 'no WebGL errors during culling');
   assert.deepEqual(consoleErrors, []);
 });

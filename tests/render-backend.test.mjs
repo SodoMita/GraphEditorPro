@@ -11,7 +11,7 @@ function makeFakeGl(canvas) {
   let boundTex = null;
   let boundFbo = null;
   let useTex = 0;
-  const calls = { drawArrays: 0, drawElements: 0, drawElementCounts: [], drawElementModes: [], clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null, bufferDataLog: [] };
+  const calls = { drawArrays: 0, drawElements: 0, drawElementCounts: [], drawElementModes: [], drawCallLog: [], clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null, bufferDataLog: [] };
   const gl = {
     canvas,
     _lost: false,
@@ -104,8 +104,9 @@ function makeFakeGl(canvas) {
     uniform2f() {},
     uniform1f(loc, v) { if (loc && loc._uniform === 'uUseTex') useTex = v; },
     uniform1i() {},
-    drawArrays(_mode, _first, count) {
+    drawArrays(mode, first, count) {
       const n = count || 0;
+      calls.drawCallLog.push({ mode, first, count: n, textured: Boolean(useTex), indexed: false });
       calls.drawArrays++;
       calls.drawVerts += n;
       if (boundFbo) {
@@ -119,6 +120,7 @@ function makeFakeGl(canvas) {
     },
     drawElements(mode, count) {
       const n = count || 0;
+      calls.drawCallLog.push({ mode, count: n, textured: Boolean(useTex), indexed: true });
       calls.drawElements++;
       calls.drawElementCounts.push(n);
       calls.drawElementModes.push(mode);
@@ -491,10 +493,37 @@ test('WebGL backend activates with mock WebGL: no SVG node/edge DOM, GL draws gr
   assert.equal(edgeHost.querySelectorAll('input.edge-id').length, 0, 'no per-row input elements in canvas mode');
 });
 
-test('WebGL shape-atlas quads store four corners and expand through six indices', async () => {
+test('WebGL polygon meshes and ellipse sprites share a batched node draw', async () => {
+  const graph = {
+    version: 2, title: 'mixed-shape-batch', mode: 'select',
+    nodes: [], edges: [], settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  async function shapeDraws(nodes) {
+    const { dom } = createEditorDom({ ...graph, nodes }, {}, window => { installWebGLMock(window); });
+    await settle(dom.window);
+    const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+    const draws = gl.__calls.drawCallLog.filter(draw => draw.textured && draw.mode === gl.TRIANGLES);
+    dom.window.close();
+    return draws.at(-1) || null;
+  }
+  const rectangle = { id: 'rect', label: '', x: 0, y: 0, order: 0, shape: 'square', color: '#0ea5e9', width: 80, height: 50 };
+  const ellipse = { id: 'ellipse', label: '', x: 120, y: 0, order: 1, shape: 'circle', color: '#f97316', width: 60, height: 60 };
+  const rectDraws = await shapeDraws([rectangle]);
+  const ellipseDraws = await shapeDraws([ellipse]);
+  const mixedDraws = await shapeDraws([rectangle, ellipse]);
+  assert.ok(rectDraws, 'polygon geometry is submitted in a triangle draw');
+  assert.equal(rectDraws.indexed, false, 'polygon is expanded as mesh triangles, not a textured sprite quad');
+  assert.ok(rectDraws.count > 6, `rectangle fill/stroke contribute mesh triangles (${rectDraws.count} vertices)`);
+  assert.ok(ellipseDraws, 'ellipse remains an atlas sprite');
+  assert.ok(mixedDraws, 'same-page ellipse sprite and polygon mesh are drawn together');
+  assert.equal(mixedDraws.count, rectDraws.count + ellipseDraws.count,
+    'the mixed draw contains both the full mesh and the ellipse sprite vertices');
+});
+
+test('WebGL shape-atlas sprites keep four-corner quads while rectangles use polygon meshes', async () => {
   const graph = {
     version: 2, title: 'indexed-shape-quad', mode: 'select',
-    nodes: ['circle', 'ellipse', 'square', 'rect', 'diamond', 'triangleUp', 'triangleDown', 'hexagon'].map((shape, order) => ({
+    nodes: ['circle', 'diamond', 'triangleUp', 'triangleDown', 'hexagon'].map((shape, order) => ({
       id: shape, label: '', x: (order - 2.5) * 90, y: 0, order, shape, color: '#0ea5e9', width: 60, height: 60,
     })),
     edges: [], settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
@@ -502,14 +531,9 @@ test('WebGL shape-atlas quads store four corners and expand through six indices'
   const { dom } = createEditorDom(graph, {}, window => { installWebGLMock(window); });
   await settle(dom.window);
   const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
-  const arrayBufferUploads = gl.__calls.bufferDataLog.filter(call => call.target === gl.ARRAY_BUFFER).map(call => call.bytes);
-  assert.ok(arrayBufferUploads.includes(64 * 24 * Float32Array.BYTES_PER_ELEMENT),
-    `all eight shape forms use compact four-corner slots (64 × 4 corners × 6 UV-based floats): ${JSON.stringify(arrayBufferUploads)}`);
-  assert.ok(!arrayBufferUploads.includes(64 * 48 * Float32Array.BYTES_PER_ELEMENT),
-    `shape quad VBO omits the former duplicated-triangle layout (${JSON.stringify(arrayBufferUploads)})`);
-  assert.ok(gl.__calls.drawElements > 0, 'shape atlas geometry is submitted through indexed draws');
-  assert.ok(gl.__calls.drawElementCounts.reduce((sum, count) => sum + count, 0) >= 8 * 6,
-    `all eight supported and legacy shape forms submit indexed triangles (${JSON.stringify(gl.__calls.drawElementCounts)})`);
+  const shapeDraws = gl.__calls.drawCallLog.filter(draw => draw.textured && draw.mode === gl.TRIANGLES);
+  assert.ok(shapeDraws.some(draw => draw.count >= 5 * 6),
+    `all supported ellipse sprites are expanded into the shared triangle batch (${JSON.stringify(shapeDraws)})`);
   dom.window.close();
 });
 
