@@ -720,6 +720,40 @@ test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)'
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: reduces backing resolution only during camera motion and restores after settling', async t => {
+  const { page, consoleErrors } = await open(t);
+  const canvasScale = () => page.evaluate(() => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const rect = canvas.getBoundingClientRect();
+    return { x: canvas.width / rect.width, y: canvas.height / rect.height, error: canvas.getContext('webgl')?.getError() ?? null };
+  });
+  const initial = await canvasScale();
+  assert.ok(initial.x > 0.95 && initial.y > 0.95, `idle canvas uses full DPR (${JSON.stringify(initial)})`);
+
+  const box = await page.locator('#canvasWrap').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(() => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const rect = canvas?.getBoundingClientRect();
+    return Boolean(rect?.width && rect?.height && canvas.width / rect.width < 0.9 && canvas.height / rect.height < 0.9);
+  }, undefined, { timeout: 3000 });
+  const duringMotion = await canvasScale();
+  assert.ok(duringMotion.x > 0.75 && duringMotion.x < 0.85 && duringMotion.y > 0.75 && duringMotion.y < 0.85,
+    `camera motion uses the reduced backing store (${JSON.stringify(duringMotion)})`);
+  assert.equal(duringMotion.error, 0, 'reduced-resolution frame remains WebGL error-free');
+
+  await page.waitForFunction(() => {
+    const canvas = document.getElementById('graphGlCanvas');
+    const rect = canvas?.getBoundingClientRect();
+    return Boolean(rect?.width && rect?.height && canvas.width / rect.width > 0.95 && canvas.height / rect.height > 0.95);
+  }, undefined, { timeout: 3000 });
+  const restored = await canvasScale();
+  assert.ok(restored.x > 0.95 && restored.y > 0.95, `settled canvas returns to full DPR (${JSON.stringify(restored)})`);
+  assert.equal(restored.error, 0, 'full-resolution restoration remains WebGL error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: matrix and edge list use canvas renderers with working cell editing', async t => {
   const { page, consoleErrors } = await open(t);
   await page.click('[data-view-btn="graph"]'); // hide graph, show matrix+edges

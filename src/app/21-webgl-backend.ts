@@ -45,6 +45,49 @@
     return clamp(Number.isFinite(dpr) ? dpr : 1, 1, 4);
   }
 
+  // Camera previews can be fill-rate bound, especially on software GL. Render
+  // the opaque canvas at 80% backing resolution while a gesture is active, then
+  // restore native DPR after the camera settles; geometry/text caches stay at
+  // their normal DPR and the browser scales only the transient presentation.
+  const GRAPH_GL_MOTION_RESOLUTION_SCALE = 0.8;
+  const GRAPH_GL_MOTION_SETTLE_MS = 180;
+  let graphGlMotionResolutionScale = 1;
+  let graphGlMotionResolutionTimer: number | null = null;
+  let graphGlMotionCameraKey = '';
+  let graphGlRestoringResolution = false;
+  function updateGraphGlMotionResolution(camera: any, cameraMotion: boolean): void {
+    if (graphGlRestoringResolution) {
+      graphGlMotionResolutionScale = 1;
+      return;
+    }
+    const cameraKey = [camera?.x, camera?.y, camera?.w, camera?.h].map(value => Number(value) || 0).join('|');
+    if (cameraMotion) {
+      // A render of the same preview camera (notably the debounce commit) must
+      // not restart the idle timer forever; only new camera positions extend it.
+      if (cameraKey !== graphGlMotionCameraKey) {
+        graphGlMotionCameraKey = cameraKey;
+        graphGlMotionResolutionScale = GRAPH_GL_MOTION_RESOLUTION_SCALE;
+        (graphGl as any).screenDirty = true;
+        if (graphGlMotionResolutionTimer !== null) clearTimeout(graphGlMotionResolutionTimer);
+        graphGlMotionResolutionTimer = window.setTimeout(() => {
+          graphGlMotionResolutionTimer = null;
+          graphGlMotionResolutionScale = 1;
+          (graphGl as any).screenDirty = true;
+          graphGlRestoringResolution = true;
+          try { graphGlRender(currentCamera(), true); }
+          finally { graphGlRestoringResolution = false; }
+        }, GRAPH_GL_MOTION_SETTLE_MS);
+      }
+      return;
+    }
+    // Do not resize the backing store synchronously in the camera-commit path.
+    // Keep the pending quiet-window timer so the final gesture frame stays cheap.
+    if (graphGlMotionResolutionScale >= 1) graphGlMotionCameraKey = '';
+  }
+  function graphGlBackingDimension(cssPixels: number, dpr: number): number {
+    return Math.max(1, Math.round(cssPixels * dpr * graphGlMotionResolutionScale));
+  }
+
   // --- Shared camera mapping (matches SVG camera + reference viewBox) ---
   type GraphCameraMapping = {
     refX: number; refY: number; refW: number; refH: number;
@@ -2418,8 +2461,8 @@
     if (!canvas) return false;
     const { width, height } = graphViewportSize();
     const dpr = graphCanvasDpr();
-    const w = Math.max(1, Math.round(width * dpr));
-    const h = Math.max(1, Math.round(height * dpr));
+    const w = graphGlBackingDimension(width, dpr);
+    const h = graphGlBackingDimension(height, dpr);
     let changed = false;
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w; canvas.height = h;
@@ -4334,6 +4377,7 @@
 
   function graphGlRender(camera: any = currentCamera(), cameraOnlyHint = false) {
     if (requestedRenderBackend() !== 'webgl') return;
+    updateGraphGlMotionResolution(camera, cameraOnlyHint);
     if (!ensureGraphGlReady()) return;
     cancelScheduledGraphGlRender();
     if (cssVarColorCache.size > 0) cssVarColorCache.clear();
@@ -4377,7 +4421,7 @@
         && (typeof styleRev !== 'undefined' ? styleRev : 0) === gAny.fpStyleRev
         && graphRev === gAny.fpGraphRev
         && m.dpr === graphGl.lastDpr
-        && Math.round(m.vpW * m.dpr) === graphGl.lastW && Math.round(m.vpH * m.dpr) === graphGl.lastH
+        && graphGlBackingDimension(m.vpW, m.dpr) === graphGl.lastW && graphGlBackingDimension(m.vpH, m.dpr) === graphGl.lastH
         && selNodeKey === gAny.lastSelNodeKey && selEdgeKey === gAny.lastSelEdgeKey
         && nodePointMode === prevPointMode;
       if (cameraSceneStable) {
@@ -4434,7 +4478,7 @@
         && nodeCount === gAny.lastFpNodeCount && edgeCount === gAny.lastFpEdgeCount
         && curDocRev === gAny.fpDocRev && curStyleRev === gAny.fpStyleRev && graphRev === gAny.fpGraphRev
         && m.dpr === graphGl.lastDpr
-        && Math.round(m.vpW * m.dpr) === graphGl.lastW && Math.round(m.vpH * m.dpr) === graphGl.lastH
+        && graphGlBackingDimension(m.vpW, m.dpr) === graphGl.lastW && graphGlBackingDimension(m.vpH, m.dpr) === graphGl.lastH
         && cheapBaseKey === gAny.lastCheapBaseKey;
       let geomHash = cameraOnlyStable ? (Number(gAny.lastGeomHash) || 0) : 0;
       let prefixGeomHash = 0;
