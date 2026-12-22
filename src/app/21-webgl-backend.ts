@@ -2632,7 +2632,10 @@
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1i(drawProg.uTex, 0);
     }
-    if (elementOffset === null) return;
+    if (elementOffset === null) {
+      gl.drawArrays(mode >= 0 ? mode : gl.TRIANGLES, firstVert, vertCount);
+      return;
+    }
     gl.drawElements(mode >= 0 ? mode : gl.TRIANGLES, vertCount, elementType ?? gl.UNSIGNED_SHORT, elementOffset);
   }
 
@@ -3224,8 +3227,11 @@
     if (!gl || !prog) return;
     gl.useProgram(prog.prog);
     const pointMode = !!(graphGl as any).lastPointMode;
-    // The world-locked grid is painted on the static CSS backdrop in WebGL
-    // mode; do not submit a full-width triangle mesh on every camera frame.
+    // Draw the retained world-space grid first so graph geometry paints over it.
+    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) {
+      currentSegKey = 'grid';
+      glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+    }
     // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
     if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
       currentSegKey = 'edges-sel';
@@ -4117,16 +4123,23 @@
     putOne(wk, texts.weightText, 0);
   }
 
-  function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, _gl: WebGLRenderingContext): void {
+  function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, gl: WebGLRenderingContext): void {
     const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
     const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
     if (gridBuildKey === (graphGl as any).lastGridBuildKey) return;
-    // The CSS backdrop owns grid color/position in WebGL mode. Keep this key
-    // for the renderer's style-only invalidation path, but never allocate or
-    // upload the former per-line triangle mesh.
-    graphGl.gridSeg.vertCount = 0;
-    graphGl.gridSeg.key = gridBuildKey;
-    glSegAnchor.delete('grid');
+    const b = new GlMeshBuilder();
+    if (grid) {
+      const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+      const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+      const y0 = grid.y0, y1 = grid.y1, x0 = grid.x0, x1 = grid.x1;
+      const lineW = inv;
+      const lineWMajor = 1.25 * inv;
+      for (const x of (grid.vMinor || [])) b.pushLine(x, y0, x, y1, lineW, minor);
+      for (const y of (grid.hMinor || [])) b.pushLine(x0, y, x1, y, lineW, minor);
+      for (const x of (grid.vMajor || [])) b.pushLine(x, y0, x, y1, lineWMajor, major);
+      for (const y of (grid.hMajor || [])) b.pushLine(x0, y, x1, y, lineWMajor, major);
+    }
+    glUploadSeg(graphGl.gridSeg, gl, b, gridBuildKey);
     (graphGl as any).lastGridBuildKey = gridBuildKey;
   }
 
@@ -4401,9 +4414,8 @@
         return;
       }
       // The canvas is transparent (alpha:true, premultiplied). Filling it with
-      // an opaque canvasBgColor here would paint over the CSS grid and replace
-      // the themed background with a flat colour; the DOM grid layer already
-      // owns the background, exactly like the SVG backend. Clear to transparent.
+      // an opaque canvasBgColor here would paint over the themed DOM background.
+      // Keep the scene transparent; grid geometry is drawn in the GL grid segment.
       graphGlClear();
       gAny.screenDirty = false;
       if (repaintOnly) {

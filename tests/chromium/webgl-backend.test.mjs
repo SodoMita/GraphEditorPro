@@ -469,14 +469,14 @@ test('webgl: grid color-only edits repaint the retained grid', async t => {
   const after = await canvas.screenshot();
   assert.ok(!after.equals(before), 'the changed minor-grid color reaches the composited graph viewport');
   const backdrop = await page.evaluate(() => getComputedStyle(document.getElementById('gridLayer')).backgroundImage);
-  assert.match(backdrop, /rgba\(255,\s*0,\s*0,\s*0\.10[56]\)/, 'color-only edits update the CSS grid layer');
+  assert.equal(backdrop, 'none', 'WebGL grid colors are not painted through a CSS gradient backdrop');
   assert.equal((await glFlags(page)).glError, 0);
   assert.deepEqual(consoleErrors, []);
 });
 
-test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL line mesh', async t => {
+test('webgl: empty scene draws the world grid through the retained WebGL segment', async t => {
   const graph = {
-    version: 2, title: 'css-grid-backdrop', mode: 'select', nodes: [], edges: [],
+    version: 2, title: 'webgl-grid-segment', mode: 'select', nodes: [], edges: [],
     settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
   };
   const { page, consoleErrors } = await open(t, {
@@ -499,13 +499,13 @@ test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL li
     window.dispatchEvent(new Event('resize'));
   });
   await settle(page, 6);
-  const beforeCameraChange = await page.evaluate(() => {
-    const style = getComputedStyle(document.getElementById('gridLayer'));
-    return { image: style.backgroundImage, position: style.backgroundPosition, size: style.backgroundSize, transform: style.transform };
-  });
+  const first = await page.evaluate(() => ({
+    draws: window.__gridDrawCalls,
+    image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
+    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+  }));
   await page.evaluate(() => document.getElementById('btnZoomIn')?.click());
   await settle(page, 6);
-  const afterZoom = await page.evaluate(() => getComputedStyle(document.getElementById('gridLayer')).transform);
   const box = await page.locator('#canvasWrap').boundingBox();
   const panX = box.x + box.width / 2, panY = box.y + box.height / 2;
   await page.mouse.move(panX, panY);
@@ -513,23 +513,17 @@ test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL li
   await page.mouse.move(panX + 40, panY + 25, { steps: 3 });
   await page.mouse.up({ button: 'middle' });
   await settle(page, 6);
-  const result = await page.evaluate(() => {
-    const style = getComputedStyle(document.getElementById('gridLayer'));
-    return {
-      image: style.backgroundImage, position: style.backgroundPosition, size: style.backgroundSize, transform: style.transform,
-      draws: window.__gridDrawCalls,
-      error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
-    };
-  });
-  assert.match(result.image, /linear-gradient/, 'the CSS backdrop paints a world-grid pattern');
-  assert.match(result.position, /px/, 'the cached pattern keeps its raster-time world position');
-  assert.equal(result.image, beforeCameraChange.image, 'zoom does not regenerate the CSS grid gradients');
-  assert.equal(result.position, beforeCameraChange.position, 'camera motion does not change background-position and trigger repaint');
-  assert.equal(result.size, beforeCameraChange.size, 'zoom preserves cached gradient tile dimensions');
-  assert.notEqual(afterZoom, beforeCameraChange.transform, 'zoom scales the cached grid using a compositor transform');
-  assert.notEqual(result.transform, afterZoom, 'pan moves the cached grid using a compositor transform');
-  assert.equal(result.draws, 0, 'an empty graph submits no per-frame WebGL grid geometry');
-  assert.equal(result.error, 0, 'CSS grid transform path leaves WebGL error-free');
+  const afterCameraMotion = await page.evaluate(() => ({
+    draws: window.__gridDrawCalls,
+    image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
+    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+  }));
+  assert.ok(first.draws > 0, `an empty graph still submits the grid through WebGL: ${JSON.stringify(first)}`);
+  assert.equal(first.image, 'none', 'the grid is not rasterized as a CSS gradient');
+  assert.ok(afterCameraMotion.draws > first.draws, 'pan and zoom redraw the retained WebGL grid');
+  assert.equal(afterCameraMotion.image, 'none', 'camera updates do not move or repaint a CSS grid backdrop');
+  assert.equal(first.error, 0, 'the retained GL grid starts without WebGL errors');
+  assert.equal(afterCameraMotion.error, 0, 'camera-updated GL grid remains error-free');
   assert.deepEqual(consoleErrors, []);
 });
 

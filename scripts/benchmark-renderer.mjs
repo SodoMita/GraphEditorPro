@@ -546,38 +546,31 @@ try {
   });
   console.log(`retained-camera-zoom-frames: ${JSON.stringify(retainedZoom)}`);
 
-  // Whole-frame camera workload: update the actual app camera and grid from
-  // inside requestAnimationFrame, avoiding Playwright mouse/wheel dispatch
-  // latency. RAF intervals are end-to-end browser cadence, not renderer CPU
-  // time or GPU timer time; report those dimensions separately.
+  // Whole-frame camera workload: update the actual app camera and retained
+  // WebGL grid from inside rAF, avoiding Playwright input dispatch latency.
+  // rAF intervals are browser frame cadence, distinct from renderer CPU/GPU time.
   const wholeFrameCamera = await page.evaluate(async ({ frameCount, repeats }) => {
     const h = window.__rendererBenchHook;
     const base = { ...h.currentCamera() };
     const run = async (name, cameraAt) => {
       const intervals = [], updateMs = [];
-      let previous = 0, first = 0, last = 0, index = 0, gridPatternChanges = 0, gridTransformChanges = 0;
+      let previous = 0, first = 0, last = 0, index = 0;
       await new Promise(resolve => {
         const tick = timestamp => {
           if (!first) first = timestamp;
           if (previous) intervals.push(timestamp - previous);
           previous = last = timestamp;
-          const gridStyle = gridLayer?.style;
-          const beforePattern = gridStyle ? `${gridStyle.backgroundImage}|${gridStyle.backgroundSize}|${gridStyle.backgroundPosition}` : '';
-          const beforeTransform = gridStyle?.transform || '';
           const start = performance.now();
           h.applyPreviewCamera(cameraAt(index));
           updateMs.push(performance.now() - start);
-          if (gridStyle && beforePattern !== `${gridStyle.backgroundImage}|${gridStyle.backgroundSize}|${gridStyle.backgroundPosition}`) gridPatternChanges++;
-          if (gridStyle && beforeTransform !== gridStyle.transform) gridTransformChanges++;
           index++;
           if (index >= frameCount) resolve();
           else requestAnimationFrame(tick);
         };
         requestAnimationFrame(tick);
       });
-      const sorted = values => values.slice().sort((a, b) => a - b);
       const percentile = (values, q) => {
-        const a = sorted(values);
+        const a = values.slice().sort((x, y) => x - y);
         return a.length ? +a[Math.min(a.length - 1, Math.floor((a.length - 1) * q))].toFixed(2) : 0;
       };
       const elapsedMs = Math.max(0, last - first);
@@ -592,12 +585,14 @@ try {
         resolve();
       }));
       return {
-        name, frames: updateMs.length, elapsedMs: +elapsedMs.toFixed(2), averageFps: elapsedMs > 0 ? +(intervals.length * 1000 / elapsedMs).toFixed(2) : 0,
+        name, frames: updateMs.length, elapsedMs: +elapsedMs.toFixed(2),
+        averageFps: elapsedMs > 0 ? +(intervals.length * 1000 / elapsedMs).toFixed(2) : 0,
         intervalMedianMs: percentile(intervals, 0.5), intervalP95Ms: percentile(intervals, 0.95), intervalP99Ms: percentile(intervals, 0.99),
         intervalsOver16_7ms: intervals.filter(value => value > 16.7).length,
         updateMedianMs: percentile(updateMs, 0.5), updateP95Ms: percentile(updateMs, 0.95), updateMaxMs: percentile(updateMs, 0.99),
-        commitMs: +commitMs.toFixed(2), postCommitIntervalP95Ms: percentile(postCommitIntervals, 0.95), postCommitIntervalMaxMs: percentile(postCommitIntervals, 0.99),
-        gridPatternChanges, gridTransformChanges,
+        commitMs: +commitMs.toFixed(2), postCommitIntervalP95Ms: percentile(postCommitIntervals, 0.95),
+        postCommitIntervalMaxMs: percentile(postCommitIntervals, 0.99),
+        gridVertices: h.graphGl.gridSeg?.vertCount || 0,
         glError: h.graphGl.gl?.getError?.() ?? null,
       };
     };
@@ -609,38 +604,29 @@ try {
     };
     const zoomInCamera = i => zoomCamera(i, 0.992);
     const zoomOutCamera = i => zoomCamera(i, 1.008);
-    const gridLayer = document.getElementById('gridLayer');
     const rounds = [];
     for (let repeat = 0; repeat < repeats; repeat++) {
-      const runGrid = async visible => {
-        if (gridLayer) gridLayer.style.visibility = visible ? '' : 'hidden';
-        return {
-          pan: await run(`${visible ? 'grid' : 'no-grid'}-pan`, panCamera),
-          zoomIn: await run(`${visible ? 'grid' : 'no-grid'}-zoom-in`, zoomInCamera),
-          zoomOut: await run(`${visible ? 'grid' : 'no-grid'}-zoom-out`, zoomOutCamera),
-        };
-      };
-      const firstGrid = repeat % 2 === 0;
-      const first = await runGrid(firstGrid);
-      const second = await runGrid(!firstGrid);
-      rounds.push(firstGrid ? { withGrid: first, withoutGrid: second } : { withoutGrid: first, withGrid: second });
+      rounds.push({
+        pan: await run('pan', panCamera),
+        zoomIn: await run('zoom-in', zoomInCamera),
+        zoomOut: await run('zoom-out', zoomOutCamera),
+      });
     }
-    if (gridLayer) gridLayer.style.visibility = '';
     const median = values => {
       const sorted = values.slice().sort((a, b) => a - b);
       if (!sorted.length) return 0;
       const middle = Math.floor(sorted.length / 2);
       return +((sorted.length % 2) ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2).toFixed(2);
     };
-    const summary = condition => Object.fromEntries(['pan', 'zoomIn', 'zoomOut'].map(kind => {
-      const samples = rounds.map(round => round[condition][kind]);
+    const summary = Object.fromEntries(['pan', 'zoomIn', 'zoomOut'].map(kind => {
+      const samples = rounds.map(round => round[kind]);
       return [kind, {
         medianFps: median(samples.map(sample => sample.averageFps)),
         fpsSamples: samples.map(sample => sample.averageFps),
         medianIntervalP95Ms: median(samples.map(sample => sample.intervalP95Ms)),
       }];
     }));
-    return { frameCount, repeats, summary: { withGrid: summary('withGrid'), withoutGrid: summary('withoutGrid') }, rounds };
+    return { frameCount, repeats, summary, rounds };
   }, {
     frameCount: Number(process.env.BENCH_WHOLE_FRAME_COUNT || '120'),
     repeats: Math.max(1, Number.parseInt(process.env.BENCH_WHOLE_FRAME_REPEATS || '2', 10) || 2),

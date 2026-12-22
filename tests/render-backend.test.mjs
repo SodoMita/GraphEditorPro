@@ -1801,7 +1801,7 @@ test('WebGL camera zoom reuses mesh and textures across raster buckets; only DPR
   await settle(domOff.window, 3);
   assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom does not recreate shape/text textures');
   assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom does not reallocate mesh/index buffers');
-  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData, 'zoom does not update mesh/index buffer contents');
+  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData + 1, 'zoom uploads only the retained WebGL grid segment');
 
   // Reverse direction across multiple buckets as well; only the camera uniform changes.
   domOff.window.document.getElementById('btnZoomOut').click();
@@ -1810,7 +1810,7 @@ test('WebGL camera zoom reuses mesh and textures across raster buckets; only DPR
   await settle(domOff.window, 3);
   assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom-out does not recreate textures');
   assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom-out does not reallocate buffers');
-  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData, 'zoom-out does not update buffers');
+  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData + 2, 'zoom-out updates only the retained WebGL grid segment on each camera bucket');
 
   // DPR 1->2 with labels off (even paired with a slight zoom-out so only DPR lifts pixelScale) re-rasterizes shapes.
   Object.defineProperty(domOff.window, 'devicePixelRatio', { configurable: true, value: 2 });
@@ -1915,7 +1915,7 @@ test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan 
     assert.equal(gl.__calls.framebufferBinds, 0, 'large pan stays bound to the visible canvas');
     assert.equal(gl.__calls.fboSizes.length, 0, 'large pan still avoids an intermediate scene texture');
     assert.equal(gl.__calls.fboDrawCalls, beforeFarPan.fboDrawCalls, 'large pan draws directly to the visible canvas');
-    assert.equal(gl.__calls.screenDrawCalls, beforeFarPan.screenDrawCalls, 'large pan culls the now-offscreen node instead of submitting a scene mesh or grid draw');
+    assert.equal(gl.__calls.screenDrawCalls, beforeFarPan.screenDrawCalls + 1, 'large pan culls the now-offscreen node and submits only the retained WebGL grid');
 
     // 3. Once DPR-dependent assets are prepared, deep zoom and pan reuse the
     // same retained atlas quads and index buffers; only camera uniforms change.
@@ -1928,12 +1928,12 @@ test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan 
     await settle(dom.window, 2);
     assert.equal(gl.__calls.texImage2D, beforeDeepZoom.texImage2D, 'deep zoom does not recreate atlas textures');
     assert.equal(gl.__calls.bufferData, beforeDeepZoom.bufferData, 'deep zoom does not recreate mesh/index buffers');
-    assert.equal(gl.__calls.bufferSubData, beforeDeepZoom.bufferSubData, 'deep zoom does not upload new mesh/index data');
+    assert.equal(gl.__calls.bufferSubData, beforeDeepZoom.bufferSubData + 1, 'deep zoom uploads only the retained WebGL grid segment');
     const beforeDeepPan = { ...gl.__calls };
     await panOnce(10);
     assert.ok(gl.__calls.clear > beforeDeepPan.clear, 'deep-zoom pan redraws the visible canvas');
     assert.equal(gl.__calls.texImage2D, beforeDeepPan.texImage2D, 'deep-zoom pan keeps textures unchanged');
-    assert.equal(gl.__calls.bufferSubData, beforeDeepPan.bufferSubData, 'deep-zoom pan keeps buffers unchanged');
+    assert.equal(gl.__calls.bufferSubData, beforeDeepPan.bufferSubData, 'deep-zoom pan reuses the grid segment within its retained bounds');
     dom.window.close();
   }
 });
