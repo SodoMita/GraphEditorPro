@@ -2116,9 +2116,13 @@
     return Math.max(0, worldUnits * glRs());
   }
 
-  type GlBufSeg = { vbo: WebGLBuffer|null; data: Float32Array|null; gpuBytes:number; vertCount:number; key:string; elementBuffer?: WebGLBuffer|null; indexData?: Uint32Array|null; indexData16?: Uint16Array|null; indexGpuBytes?: number; indexCount?: number; indexDirty?: boolean; indexDirtyRanges?: number[]; fallbackVbo?: WebGLBuffer|null; fallbackData?: Float32Array|null; fallbackGpuBytes?: number; fallbackElementBuffer?: WebGLBuffer|null; fallbackIndexData?: Uint16Array|null; fallbackIndexGpuBytes?: number; };
+  type GlBufSeg = { vbo: WebGLBuffer|null; data: Float32Array|null; gpuBytes:number; vertCount:number; key:string; opaqueCacheDirty?: boolean; opaqueCacheKnown?: boolean; opaqueCacheValue?: boolean; indexMaxDirty?: boolean; indexMaxKnown?: boolean; indexMaxCache?: number; elementBuffer?: WebGLBuffer|null; indexData?: Uint32Array|null; indexData16?: Uint16Array|null; indexGpuBytes?: number; indexCount?: number; indexDirty?: boolean; indexDirtyRanges?: number[]; fallbackVbo?: WebGLBuffer|null; fallbackData?: Float32Array|null; fallbackGpuBytes?: number; fallbackElementBuffer?: WebGLBuffer|null; fallbackIndexData?: Uint16Array|null; fallbackIndexGpuBytes?: number; };
   type GlNodeQuadSeg = { vbo: WebGLBuffer|null; data: Float32Array|null; gpuBytes:number; vertCount:number; key:string; nodeSlot: Map<string,number>; slots:number; itemCount:number; };
   type GraphGlRenderer = {
+    opacityScanCalls: number;
+    opacityScanVertices: number;
+    indexScanCalls: number;
+    indexScanEntries: number;
     canvas: HTMLCanvasElement | null;
     gl: WebGLRenderingContext | null;
     prog: GlProg | null;
@@ -2150,10 +2154,12 @@
     textSeg: GlBufSeg;
   };
 
-  function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'' }; }
+  function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', opaqueCacheDirty:true, opaqueCacheKnown:false, opaqueCacheValue:false, indexMaxDirty:true, indexMaxKnown:false, indexMaxCache:0 }; }
   function makeGlNodeQuadSeg(): GlNodeQuadSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', nodeSlot:new Map(), slots:0, itemCount:0 }; }
 
   const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; } = {
+    opacityScanCalls: 0, opacityScanVertices: 0,
+    indexScanCalls: 0, indexScanEntries: 0,
     canvas: null, gl: null, prog: null, solidProg: null, vbo: null, textCache: null,
     textBuilder: new GlMeshBuilder(1024, true), shapeBuilder: new GlMeshBuilder(1024, true),
     ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
@@ -2185,7 +2191,7 @@
   function cancelScheduledGraphGlRender() {
     if (graphGlRaf) { cancelAnimationFrame(graphGlRaf); graphGlRaf = 0; }
   }
-  function resetGlSeg(seg: GlBufSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; seg.elementBuffer = null; seg.indexData = null; seg.indexData16 = null; seg.indexGpuBytes = 0; seg.indexCount = 0; seg.indexDirty = false; seg.indexDirtyRanges = []; seg.fallbackVbo = null; seg.fallbackData = null; seg.fallbackGpuBytes = 0; seg.fallbackElementBuffer = null; seg.fallbackIndexData = null; seg.fallbackIndexGpuBytes = 0; }
+  function resetGlSeg(seg: GlBufSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.opaqueCacheDirty = true; seg.opaqueCacheKnown = false; seg.opaqueCacheValue = false; seg.indexMaxDirty = true; seg.indexMaxKnown = false; seg.indexMaxCache = 0; seg.vbo = null; seg.elementBuffer = null; seg.indexData = null; seg.indexData16 = null; seg.indexGpuBytes = 0; seg.indexCount = 0; seg.indexDirty = false; seg.indexDirtyRanges = []; seg.fallbackVbo = null; seg.fallbackData = null; seg.fallbackGpuBytes = 0; seg.fallbackElementBuffer = null; seg.fallbackIndexData = null; seg.fallbackIndexGpuBytes = 0; }
   function resetGlNodeQuadSeg(seg: GlNodeQuadSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; seg.nodeSlot = new Map(); seg.slots = 0; seg.itemCount = 0; }
   function disposeGraphGl() {
     if (graphGl.gl) {
@@ -2647,8 +2653,20 @@
     const indices = seg.indexData;
     const count = Math.max(0, Math.min(requestedCount ?? (totalCount - firstIndex), totalCount - firstIndex));
     if (!count || !indices || !seg.vbo) return;
+    const fullIndexRange = firstIndex === 0 && count === totalCount;
     let maxIndex = 0;
-    for (let i = firstIndex; i < firstIndex + count; i++) if (indices[i] > maxIndex) maxIndex = indices[i];
+    if (fullIndexRange && seg.indexMaxKnown && !seg.indexMaxDirty) {
+      maxIndex = seg.indexMaxCache || 0;
+    } else {
+      for (let i = firstIndex; i < firstIndex + count; i++) if (indices[i] > maxIndex) maxIndex = indices[i];
+      graphGl.indexScanCalls++;
+      graphGl.indexScanEntries += count;
+      if (fullIndexRange) {
+        seg.indexMaxCache = maxIndex;
+        seg.indexMaxKnown = true;
+        seg.indexMaxDirty = false;
+      }
+    }
     if (maxIndex <= 0xffff) {
       let data16 = seg.indexData16;
       let fullUpload = !seg.elementBuffer;
@@ -2857,6 +2875,7 @@
   function glUploadIndexArray(seg: GlBufSeg, _gl: WebGLRenderingContext, indices: ArrayLike<number>): boolean {
     if (!indices.length) {
       const changed = (seg.indexCount || 0) !== 0;
+      if (changed) seg.indexMaxDirty = true;
       seg.indexCount = 0;
       seg.indexDirty = changed;
       if (changed) seg.indexDirtyRanges = [0, 0];
@@ -2867,6 +2886,7 @@
       for (let i = 0; i < indices.length; i++) if (seg.indexData[i] !== indices[i]) { changed = true; break; }
     }
     if (!changed) return false;
+    seg.indexMaxDirty = true;
     let data = seg.indexData;
     if (!data || data.length < indices.length) {
       let cap = Math.max(256, data?.length || 0);
@@ -2882,6 +2902,7 @@
   }
 
   function glUploadSeg(seg: GlBufSeg, gl: WebGLRenderingContext, builder: GlMeshBuilder, key: string): boolean {
+    seg.opaqueCacheDirty = true;
     const indexChanged = glUploadIndexArray(seg, gl, builder.indices);
     const view = builder.view();
     const len = view.length;
@@ -2934,6 +2955,8 @@
 
   function glAppendFloatsToSeg(seg: GlBufSeg, gl: WebGLRenderingContext, extra: Float32Array, extraLen: number, key: string, appendSequentialIndices = false): void {
     if (extraLen <= 0) return;
+    seg.opaqueCacheDirty = true;
+    if (appendSequentialIndices) seg.indexMaxDirty = true;
     const usedFloats = seg.vertCount * GL_VERTEX_FLOATS;
     const needFloats = usedFloats + extraLen;
     if (!seg.vbo) seg.vbo = gl.createBuffer();
@@ -3200,15 +3223,23 @@
 
   const MAX_INDEXED_QUAD_SLOTS = Math.floor(0x10000 / 4);
   function glGeometryIsOpaque(seg: GlBufSeg): boolean {
+    if (seg.opaqueCacheKnown && !seg.opaqueCacheDirty) return Boolean(seg.opaqueCacheValue);
     const data = seg.data;
-    if (!data || seg.vertCount <= 0) return false;
-    for (let i = 0; i < seg.vertCount; i++) {
-      const colorU = data[i * GL_VERTEX_FLOATS + 2];
-      const colorV = data[i * GL_VERTEX_FLOATS + 3];
-      const index = Math.floor(colorU * 256) + Math.floor(colorV * 256) * 256;
-      if (glPaletteBytes[index * 4 + 3] !== 255) return false;
+    let opaque = Boolean(data && seg.vertCount > 0);
+    if (opaque && data) {
+      for (let i = 0; i < seg.vertCount; i++) {
+        const colorU = data[i * GL_VERTEX_FLOATS + 2];
+        const colorV = data[i * GL_VERTEX_FLOATS + 3];
+        const index = Math.floor(colorU * 256) + Math.floor(colorV * 256) * 256;
+        if (glPaletteBytes[index * 4 + 3] !== 255) { opaque = false; break; }
+      }
     }
-    return true;
+    graphGl.opacityScanCalls++;
+    graphGl.opacityScanVertices += seg.vertCount;
+    seg.opaqueCacheKnown = true;
+    seg.opaqueCacheValue = opaque;
+    seg.opaqueCacheDirty = false;
+    return opaque;
   }
 
   function glQuadSlotVisible(data: Float32Array, slot: number, m: GraphCameraMapping, vertexStride = GL_QUAD_FLOATS): boolean {
@@ -3514,6 +3545,8 @@
     private key: string;
     constructor(key: string) { this.key = key; }
     clear(seg: GlBufSeg): void {
+      seg.opaqueCacheDirty = true;
+      seg.indexMaxDirty = true;
       this.entries.clear();
       this.usedFloats = 0;
       this.usedIndices = 0;
@@ -3627,6 +3660,8 @@
       this.deadFloats += prev.cap;
     }
     flush(seg: GlBufSeg, gl: WebGLRenderingContext): void {
+      seg.opaqueCacheDirty = true;
+      seg.indexMaxDirty = true;
       seg.key = this.key;
       if (this.entries.size === 0 || this.usedFloats === 0) {
         this.usedFloats = 0; this.usedIndices = 0; this.deadFloats = 0;

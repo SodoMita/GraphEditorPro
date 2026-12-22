@@ -569,6 +569,8 @@ try {
     const base = { ...h.currentCamera() };
     const run = async (name, cameraAt) => {
       const glStatsStart = { ...window.__rendererBenchStats };
+      const opacityStart = { calls: h.graphGl.opacityScanCalls || 0, vertices: h.graphGl.opacityScanVertices || 0 };
+      const indexStart = { calls: h.graphGl.indexScanCalls || 0, entries: h.graphGl.indexScanEntries || 0 };
       const intervals = [], updateMs = [];
       let previous = 0, first = 0, last = 0, index = 0;
       await new Promise(resolve => {
@@ -611,6 +613,14 @@ try {
         gridVertices: h.graphGl.gridSeg?.vertCount || 0,
         glDrawCalls: window.__rendererBenchStats.draws - glStatsStart.draws,
         glBufferSubDataCalls: window.__rendererBenchStats.bufferSubDataCalls - glStatsStart.bufferSubDataCalls,
+        opacityScan: {
+          calls: h.graphGl.opacityScanCalls - opacityStart.calls,
+          vertices: h.graphGl.opacityScanVertices - opacityStart.vertices,
+        },
+        indexScan: {
+          calls: h.graphGl.indexScanCalls - indexStart.calls,
+          entries: h.graphGl.indexScanEntries - indexStart.entries,
+        },
         glError: h.graphGl.gl?.getError?.() ?? null,
       };
     };
