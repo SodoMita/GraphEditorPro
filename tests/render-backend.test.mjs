@@ -520,6 +520,30 @@ test('WebGL polygon meshes and ellipse sprites share a batched node draw', async
     'the mixed draw contains both the full mesh and the ellipse sprite vertices');
 });
 
+test('WebGL polygon outlines use sharp miter joins without round-corner fans', async () => {
+  const graph = {
+    version: 2, title: 'sharp-polygon-outline', mode: 'select',
+    nodes: [{ id: 'diamond', label: '', x: 0, y: 0, order: 0, shape: 'diamond', color: '#0ea5e9', width: 60, height: 60 }],
+    edges: [], settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  async function nodeTriangleCount(strokeStyle, strokeColor) {
+    const fixture = structuredClone(graph);
+    fixture.nodes[0].strokeStyle = strokeStyle;
+    fixture.nodes[0].strokeColor = strokeColor;
+    fixture.nodes[0].strokeSize = 3;
+    const { dom } = createEditorDom(fixture, {}, window => { installWebGLMock(window); });
+    await settle(dom.window);
+    const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+    const draw = gl.__calls.drawCallLog.filter(item => item.textured && item.mode === gl.TRIANGLES).at(-1);
+    dom.window.close();
+    return draw?.count ?? 0;
+  }
+  const withoutOutline = await nodeTriangleCount('none', null);
+  const withOutline = await nodeTriangleCount('solid', '#ffffff');
+  assert.equal(withOutline - withoutOutline, 4 * 6,
+    'each diamond edge contributes one mesh quad; polygon corners add no rounded join fans');
+});
+
 test('WebGL shape-atlas sprites keep four-corner quads while rectangles use polygon meshes', async () => {
   const graph = {
     version: 2, title: 'indexed-shape-quad', mode: 'select',

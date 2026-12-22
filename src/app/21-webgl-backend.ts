@@ -504,7 +504,46 @@
       for (let i=1;i<points.length-1;i++) this.pushTri(points[0].x,points[0].y,points[i].x,points[i].y,points[i+1].x,points[i+1].y,c);
     }
     pushPolygonStroke(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number]) {
-      this.pushPolyline(points, thickness, c, true);
+      const n = points.length;
+      if (n < 3 || thickness <= 0) return;
+      const half = thickness / 2;
+      const sides: [Array<{x:number;y:number}>, Array<{x:number;y:number}>] = [[], []];
+      for (let i = 0; i < n; i++) {
+        const prev = points[(i + n - 1) % n], p = points[i], next = points[(i + 1) % n];
+        const pLen = Math.hypot(p.x - prev.x, p.y - prev.y) || 1;
+        const nLen = Math.hypot(next.x - p.x, next.y - p.y) || 1;
+        const d0 = { x: (p.x - prev.x) / pLen, y: (p.y - prev.y) / pLen };
+        const d1 = { x: (next.x - p.x) / nLen, y: (next.y - p.y) / nLen };
+        const n0 = { x: -d0.y, y: d0.x }, n1 = { x: -d1.y, y: d1.x };
+        const denom = d0.x * d1.y - d0.y * d1.x;
+        for (let side = 0; side < 2; side++) {
+          const offset = side === 0 ? -half : half;
+          let mx: number, my: number;
+          if (Math.abs(denom) < 1e-8) {
+            // Collinear edges share a straight offset; no join wedge is needed.
+            mx = n0.x * offset;
+            my = n0.y * offset;
+          } else {
+            const ox = (n1.x - n0.x) * offset, oy = (n1.y - n0.y) * offset;
+            const t = (ox * d1.y - oy * d1.x) / denom;
+            mx = n0.x * offset + d0.x * t;
+            my = n0.y * offset + d0.y * t;
+          }
+          sides[side].push({ x: p.x + mx, y: p.y + my });
+        }
+      }
+      // Adjacent edge strips meet at their miter intersections, keeping every
+      // polygon vertex crisp without the round-join circles used by polylines.
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        this.pushQuad(
+          sides[0][i].x, sides[0][i].y,
+          sides[1][i].x, sides[1][i].y,
+          sides[1][j].x, sides[1][j].y,
+          sides[0][j].x, sides[0][j].y,
+          c,
+        );
+      }
     }
     pushDashedPolyline(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number], pattern: number[]) {
       // walk the polyline and draw dash segments
