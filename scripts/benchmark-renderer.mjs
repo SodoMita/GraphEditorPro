@@ -553,6 +553,7 @@ try {
     const h = window.__rendererBenchHook;
     const base = { ...h.currentCamera() };
     const run = async (name, cameraAt) => {
+      const glStatsStart = { ...window.__rendererBenchStats };
       const intervals = [], updateMs = [];
       let previous = 0, first = 0, last = 0, index = 0;
       await new Promise(resolve => {
@@ -593,6 +594,8 @@ try {
         commitMs: +commitMs.toFixed(2), postCommitIntervalP95Ms: percentile(postCommitIntervals, 0.95),
         postCommitIntervalMaxMs: percentile(postCommitIntervals, 0.99),
         gridVertices: h.graphGl.gridSeg?.vertCount || 0,
+        glDrawCalls: window.__rendererBenchStats.draws - glStatsStart.draws,
+        glBufferSubDataCalls: window.__rendererBenchStats.bufferSubDataCalls - glStatsStart.bufferSubDataCalls,
         glError: h.graphGl.gl?.getError?.() ?? null,
       };
     };
@@ -612,6 +615,34 @@ try {
         zoomOut: await run('zoom-out', zoomOutCamera),
       });
     }
+    const canvas = document.getElementById('graphGlCanvas');
+    const canvasVisibility = canvas?.style.visibility || '';
+    if (canvas) canvas.style.visibility = 'hidden';
+    const panWithoutVisibleCanvas = await run('pan-with-gl-canvas-hidden', panCamera);
+    if (canvas) canvas.style.visibility = canvasVisibility;
+
+    const blurNodes = [...document.querySelectorAll('.status-pill, .mode-fab, .sel-tools, .edge-tools, .gizmo-tools')];
+    const blurStyles = blurNodes.map(node => [node.style.backdropFilter, node.style.webkitBackdropFilter]);
+    for (const node of blurNodes) {
+      node.style.backdropFilter = 'none';
+      node.style.webkitBackdropFilter = 'none';
+    }
+    const panWithoutBackdropBlur = await run('pan-with-backdrop-blur-disabled', panCamera);
+    blurNodes.forEach((node, index) => {
+      [node.style.backdropFilter, node.style.webkitBackdropFilter] = blurStyles[index];
+    });
+
+    const toolbarSelectors = '.canvas-hud, .mode-fab, .sel-tools, .edge-tools, .gizmo-tools';
+    const toolbarNodes = [...document.querySelectorAll(toolbarSelectors)];
+    const toolbarDisplays = toolbarNodes.map(node => node.style.display);
+    for (const node of toolbarNodes) node.style.display = 'none';
+    let panWithoutToolbars;
+    try {
+      panWithoutToolbars = await run('pan-with-toolbars-hidden', panCamera);
+    } finally {
+      toolbarNodes.forEach((node, index) => { node.style.display = toolbarDisplays[index]; });
+    }
+
     const median = values => {
       const sorted = values.slice().sort((a, b) => a - b);
       if (!sorted.length) return 0;
@@ -626,7 +657,15 @@ try {
         medianIntervalP95Ms: median(samples.map(sample => sample.intervalP95Ms)),
       }];
     }));
-    return { frameCount, repeats, summary, rounds };
+    return {
+      frameCount, repeats, summary, rounds,
+      attributionPan: {
+        visibleCanvas: rounds[0]?.pan,
+        canvasHidden: panWithoutVisibleCanvas,
+        backdropBlurDisabled: panWithoutBackdropBlur,
+        toolbarsHidden: panWithoutToolbars,
+      },
+    };
   }, {
     frameCount: Number(process.env.BENCH_WHOLE_FRAME_COUNT || '120'),
     repeats: Math.max(1, Number.parseInt(process.env.BENCH_WHOLE_FRAME_REPEATS || '2', 10) || 2),
