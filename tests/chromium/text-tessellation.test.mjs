@@ -455,7 +455,7 @@ test('live WebGL composes shared glyph masks into one quad sprite per long label
   assert.deepEqual(consoleErrors, []);
 });
 
-test('zoom-preview frames defer text and shape rerasterization until camera commit', async t => {
+test('zoom-preview and committed frames reuse the current text and shape raster tiers', async t => {
   const { page, consoleErrors } = await open(t);
   await uploadFont(page, FONT_FAMILY, OTF());
   await settle(page, 8);
@@ -486,8 +486,8 @@ test('zoom-preview frames defer text and shape rerasterization until camera comm
   });
   assert.equal(result.textPreview, result.textBefore, 'zoom preview keeps the current text raster tier');
   assert.equal(result.shapePreview, result.shapeBefore, 'zoom preview keeps the current shape raster tier');
-  assert.ok(result.textCommitted > result.textBefore, 'commit rerasterizes text at the final zoom tier');
-  assert.ok(result.shapeCommitted > result.shapeBefore, 'commit rerasterizes shapes at the final zoom tier');
+  assert.equal(result.textCommitted, result.textBefore, 'camera zoom changes sampling, not the text raster tier');
+  assert.equal(result.shapeCommitted, result.shapeBefore, 'camera zoom changes sampling, not the shape raster tier');
   assert.equal(result.previewError, 0, 'preview draw is error-free');
   assert.equal(result.commitError, 0, 'committed reraster draw is error-free');
   assert.deepEqual(consoleErrors, []);
@@ -498,12 +498,20 @@ test('retained camera-only frames reuse the verified scene geometry hash', async
   const result = await page.evaluate(() => {
     const g = window.__tess.graphGl;
     const cam = window.__tess.currentCamera();
-    g.cameraOnlyGeomHashSkips = 0;
-    window.__tess.graphGlRender({ ...cam, x: cam.x + 1 }, true);
-    window.__tess.graphGlRender({ ...cam, x: cam.x + 2 }, true);
+    // Ensure a completed ordinary render has committed the scene fingerprint
+    // before checking the preview fast path.
+    window.__tess.graphGlRender(cam, false);
+    const hash = g.lastGeomHash;
+    const sceneKey = g.lastSceneKeyFull;
+    g.geomHashNodesVisitedTotal = 0;
+    window.__tess.graphGlRender({ ...cam, x: cam.x + 10 }, true);
+    window.__tess.graphGlRender({ ...cam, x: cam.x + 20 }, true);
     return {
-      skips: g.cameraOnlyGeomHashSkips || 0,
-      visited: g.lastGeomHashNodesVisited || 0,
+      hash,
+      finalHash: g.lastGeomHash,
+      sceneKey,
+      finalSceneKey: g.lastSceneKeyFull,
+      visited: g.geomHashNodesVisitedTotal || 0,
       hashValid: g.fpHashValid,
       nodeRef: g.fpNodesRef === window.__tess.state.nodes,
       edgeRef: g.fpEdgesRef === window.__tess.state.edges,
@@ -511,7 +519,8 @@ test('retained camera-only frames reuse the verified scene geometry hash', async
     };
   });
   assert.ok(result.hashValid && result.nodeRef && result.edgeRef, 'the full rendered scene has a verified, unchanged snapshot');
-  assert.equal(result.skips, 2, 'each camera-only preview reuses its scene hash');
+  assert.equal(result.finalHash, result.hash, 'camera-only previews retain the verified geometry hash');
+  assert.equal(result.finalSceneKey, result.sceneKey, 'camera-only previews retain the scene fingerprint');
   assert.equal(result.visited, 0, 'camera previews scan no node geometry');
   assert.equal(result.glError, 0);
   assert.deepEqual(consoleErrors, []);

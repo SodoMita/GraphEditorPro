@@ -1878,6 +1878,8 @@
       const ctx = canvas.getContext('2d');
       if (!ctx) { this.disabled = true; return null; }
       ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, 4, 4);
       const tex = this.gl.createTexture();
       if (!tex) { this.disabled = true; return null; }
       const gl = this.gl;
@@ -1891,7 +1893,7 @@
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.pageSize, this.pageSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      const page: ShapeAtlasPage = { canvas, ctx, tex, x: 0, y: 0, rowH: 0, dirty: false, dirtyX0: 1e9, dirtyY0: 1e9, dirtyX1: -1e9, dirtyY1: -1e9 };
+      const page: ShapeAtlasPage = { canvas, ctx, tex, x: 4, y: 0, rowH: 4, dirty: true, dirtyX0: 0, dirtyY0: 0, dirtyX1: 4, dirtyY1: 4 };
       this.pages.push(page);
       return page;
     }
@@ -2188,6 +2190,7 @@
     edgesSeg: GlBufSeg;
     edgeSelSeg: GlBufSeg;
     nodeSolidSeg: GlBufSeg;
+    nodeMixSeg: GlBufSeg;
     overlaySeg: GlBufSeg;
     nodeQuadSeg: GlNodeQuadSeg;
     nodeQuadIndexBuffer: WebGLBuffer | null;
@@ -2202,7 +2205,7 @@
   function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', opaqueCacheDirty:true, opaqueCacheKnown:false, opaqueCacheValue:false, indexMaxDirty:true, indexMaxKnown:false, indexMaxCache:0 }; }
   function makeGlNodeQuadSeg(): GlNodeQuadSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', nodeSlot:new Map(), slots:0, itemCount:0 }; }
 
-  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; } = {
+  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; nodeMixBatches: Array<{tex:WebGLTexture|null; startVert:number; vertCount:number}>; nodeMixNodeMeta: Array<{id:string; startVert:number; vertCount:number; tex:WebGLTexture|null}>; nodeMixDirty:boolean; nodeMixDirtyIds:Set<string>; } = {
     opacityScanCalls: 0, opacityScanVertices: 0,
     indexScanCalls: 0, indexScanEntries: 0,
     canvas: null, gl: null, prog: null, solidProg: null, textBatchProg: null,
@@ -2215,6 +2218,7 @@
     edgesSeg: makeGlSeg(),
     edgeSelSeg: makeGlSeg(),
     nodeSolidSeg: makeGlSeg(),
+    nodeMixSeg: makeGlSeg(),
     overlaySeg: makeGlSeg(),
     nodeQuadSeg: makeGlNodeQuadSeg(),
     nodeQuadIndexBuffer: null,
@@ -2232,6 +2236,10 @@
     lastNodeCount: 0,
     lastQuadSlotCount: 0,
     lastTextBatches: [],
+    nodeMixBatches: [],
+    nodeMixNodeMeta: [],
+    nodeMixDirty: true,
+    nodeMixDirtyIds: new Set(),
   };
 
   let graphGlRaf = 0;
@@ -2251,7 +2259,7 @@
       try { if (graphGl.textBatchTextureBuffer) gl.deleteBuffer(graphGl.textBatchTextureBuffer); } catch {}
       try { if ((graphGl as any).textIndex32Buffer) gl.deleteBuffer((graphGl as any).textIndex32Buffer); } catch {}
       const extra: any = (graphGl as any).textPlateSeg;
-      for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
+      for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.nodeMixSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
         try { if ((seg as any).vbo) gl.deleteBuffer((seg as any).vbo); } catch {}
         try { if ((seg as any).elementBuffer) gl.deleteBuffer((seg as any).elementBuffer); } catch {}
         try { if ((seg as any).fallbackVbo) gl.deleteBuffer((seg as any).fallbackVbo); } catch {}
@@ -2267,7 +2275,7 @@
     graphGl.textBatchTextureSignature = ''; graphGl.textBatchTexturesOpaque = false;
     graphGl.textBatchTextures = []; graphGl.textBatchTextureUnits = [];
     graphGl.vbo = null; graphGl.textCache = null;
-    resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.edgeSelSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
+    resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.edgeSelSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.nodeMixSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
     graphGl.nodeQuadIndexBuffer = null;
     graphGl.nodeQuadIndexData = new Uint16Array(0);
@@ -2288,6 +2296,10 @@
     graphGl.lastNodeCount = 0;
     graphGl.lastQuadSlotCount = 0;
     graphGl.lastTextBatches = [];
+    graphGl.nodeMixBatches = [];
+    graphGl.nodeMixNodeMeta = [];
+    graphGl.nodeMixDirty = true;
+    graphGl.nodeMixDirtyIds.clear();
     const gAny: any = graphGl as any;
     cancelScheduledGraphGlRender();
     gAny.lastFpNodeCount = -1; gAny.lastFpNodeH1 = 0; gAny.lastFpNodeH2 = 0;
@@ -2509,24 +2521,24 @@
     const sagitta = Math.min(0.95, 0.5 / Math.max(1, screenR));
     const ellipseSegs = Math.max(12, Math.min(192, Math.ceil(Math.PI / Math.acos(1 - sagitta))));
     const pushFillStroke = (drawFill: () => void, drawStroke: () => void) => {
-      if (selected) {
-        // selection ring behind shape
-        const ringColor = parseCssColorToRgba('rgba(34,211,238,0.95)', '#22d3ee');
-        const rs = SEL_RING_SCALE;
-        // draw ring scaled
-        const drawRing = () => {
-          if (shape === 'circle' || shape === 'ellipse') {
-            builder.pushEllipse(cx,cy,hw*rs,hh*rs, ringColor, ellipseSegs);
-          } else if (shape === 'square' || shape === 'rect') {
-            builder.pushRect(cx,cy,w*rs,h*rs, ringColor);
-          } else {
-            // polygon ring
-            const pts = nodeShapePoints(shape, cx, cy, w*rs, h*rs);
-            builder.pushPolygon(pts, ringColor);
-          }
-        };
-        drawRing();
-      }
+      // Reserve the ring triangles even when unselected. Zero-alpha colors
+      // keep mesh topology stable so selection edits only patch that node's
+      // vertex range instead of shifting every following mesh in the batch.
+      const ringColor = selected ? parseCssColorToRgba('rgba(34,211,238,0.95)', '#22d3ee') : [0, 0, 0, 0] as [number,number,number,number];
+      const rs = SEL_RING_SCALE;
+      // draw ring scaled
+      const drawRing = () => {
+        if (shape === 'circle' || shape === 'ellipse') {
+          builder.pushEllipse(cx,cy,hw*rs,hh*rs, ringColor, ellipseSegs);
+        } else if (shape === 'square' || shape === 'rect') {
+          builder.pushRect(cx,cy,w*rs,h*rs, ringColor);
+        } else {
+          // polygon ring
+          const pts = nodeShapePoints(shape, cx, cy, w*rs, h*rs);
+          builder.pushPolygon(pts, ringColor);
+        }
+      };
+      drawRing();
       drawFill();
       if (stroke && strokeW > 0 && strokeStyle !== 'none') drawStroke();
     };
@@ -3423,49 +3435,19 @@
         glDrawMeshSeg(gl, prog, graphGl.nodeSolidSeg, m, gl.POINTS, false, null, 0, undefined, psize);
       }
     } else {
-      // node atlas quads
-      if (graphGl.nodeQuadSeg.vbo && graphGl.nodeQuadSeg.vertCount > 0 && graphGl.lastQuadVisibleBySlot) {
-        const slotCount = graphGl.lastQuadSlotCount;
-        const quadTexBySlot = graphGl.lastQuadTexBySlot;
-        const quadVisibleBySlot = graphGl.lastQuadVisibleBySlot;
-        const quadData = graphGl.nodeQuadSeg.data;
-        // Atlas-backed nodes store four unique corners per sprite; the element
-        // buffer expands each slot to two triangles. Visible quads remain
-        // indexed and in painter order; large scenes are split into bounded
-        // 16-bit index chunks rather than falling back to one draw per quad.
-        // Keep using 16-bit indices for arbitrarily large scenes by rebasing
-        // each chunk's indices against its first vertex; this avoids the
-        // per-quad fallback once the complete slot range exceeds 64K.
-        const indexBuffer = graphGl.nodeQuadIndexBuffer;
-        if (!indexBuffer) throw new Error('Node quad index buffer is unavailable');
-        const chunkSlots = MAX_INDEXED_QUAD_SLOTS;
-        const cullOffscreenNodes = slotCount === 1 || slotCount > 512;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-        for (let chunkStart = 0; chunkStart < slotCount; chunkStart += chunkSlots) {
-          const chunkEnd = Math.min(slotCount, chunkStart + chunkSlots);
-          let slot = chunkStart;
-          while (slot < chunkEnd) {
-            const tex = quadTexBySlot[slot];
-            if (!tex || !quadVisibleBySlot[slot] || (cullOffscreenNodes && !glQuadSlotVisible(quadData, slot, m))) { slot++; continue; }
-            const batchStart = slot;
-            let batchEnd = slot + 1;
-            while (batchEnd < chunkEnd && quadVisibleBySlot[batchEnd] && quadTexBySlot[batchEnd] === tex
-              && (!cullOffscreenNodes || glQuadSlotVisible(quadData, batchEnd, m))) batchEnd++;
-            currentSegKey = 'node-quads';
-            glDrawPrepared(gl, prog, graphGl.nodeQuadSeg.vbo!, (batchEnd - batchStart) * 6, m, true, tex,
-              chunkStart * 4, gl.TRIANGLES, 1,
-              (batchStart - chunkStart) * 6 * Uint16Array.BYTES_PER_ELEMENT, gl.UNSIGNED_SHORT);
-            slot = batchEnd;
-          }
+      // Ellipse sprites and all polygonal node meshes share a triangle stream.
+      // Mesh UVs sample the atlas' reserved white swatch, so contiguous sprite
+      // and mesh geometry on the same page is submitted in one draw call.
+      const nodeMixSeg = graphGl.nodeMixSeg;
+      const nodeBounds = glSegAnchor.get('node-mixed');
+      const nodeMixVisible = Boolean(nodeBounds
+        && m.tx + nodeBounds.maxX * m.scale >= 0 && m.tx + nodeBounds.minX * m.scale <= m.vpW
+        && m.ty + nodeBounds.maxY * m.scale >= 0 && m.ty + nodeBounds.minY * m.scale <= m.vpH);
+      if (nodeMixVisible && nodeMixSeg.vbo && nodeMixSeg.vertCount > 0) {
+        for (const batch of graphGl.nodeMixBatches) {
+          currentSegKey = 'node-mixed';
+          glDrawPrepared(gl, prog, nodeMixSeg.vbo, batch.vertCount, m, Boolean(batch.tex), batch.tex, batch.startVert, gl.TRIANGLES);
         }
-      }
-      // fallback node solid shapes + plates
-      if (graphGl.nodeSolidSeg.vbo && graphGl.nodeSolidSeg.vertCount > 0) {
-        currentSegKey = pointMode ? 'nodes-points' : 'nodes-solid';
-        const opaqueNodes = glGeometryIsOpaque(graphGl.nodeSolidSeg);
-        if (opaqueNodes) gl.disable(gl.BLEND);
-        glDrawMeshSeg(gl, prog, graphGl.nodeSolidSeg, m, gl.TRIANGLES);
-        if (opaqueNodes) gl.enable(gl.BLEND);
       }
       // Text and node sprites share the same immutable canonical quad EBO.
       // Draw whole texture batches and let viewport clipping discard offscreen
@@ -3592,7 +3574,7 @@
   }
 
   function pushNodeLabelPlate(b: GlMeshBuilder, n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): void {
-    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    const fontSizeScreen = (v.labelSize || 13) * m.scale;
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
     const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
@@ -4238,7 +4220,10 @@
   }
 
   function makeEdgeLabelEntry(txt: string, yOff: number, lp: {x:number;y:number}, v: any, m: GraphCameraMapping, _rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; scale: number; plateW: number; plateH: number } | null {
-    const fontSizeCss = Math.max(6, (v.labelSize || 12) * m.scale);
+    // Keep the target size tied to the model font size. The atlas raster has a
+    // 6px floor for glyph quality, but applying that floor to the quad scale
+    // makes labels jump larger when normal rendering is rebuilt after point LOD.
+    const fontSizeCss = (v.labelSize || 12) * m.scale;
     const fontSizeRS = fontSizeCss * inv;
     const fontFamily = v.labelFont || 'Inter, sans-serif';
     const labelColor = v.labelColor || '#dbeafe';
@@ -4256,7 +4241,10 @@
 
   function makeNodeLabelEntry(n: any, v: any, p: {x:number;y:number}, m: GraphCameraMapping, rs: number, inv: number, outlineConf: any): { tex: TextTex; x: number; y: number; anchor: string; baseline: string; scale: number } | null {
     if (!n.label) return null;
-    const fontSizeScreen = Math.max(6, (v.labelSize || 13) * m.scale);
+    // Rasterize tiny labels at a readable minimum, while scaling their quads to
+    // the true world-space font size. Otherwise rebuilding after point LOD
+    // clamps them to 6 CSS pixels and they visibly grow at the LOD boundary.
+    const fontSizeScreen = (v.labelSize || 13) * m.scale;
     const fontSizeRS = fontSizeScreen * inv;
     const dpr = (m as any).dpr || graphGl.lastDpr || 1;
     const fontPxRaster = Math.max(6, Math.round(fontSizeScreen * dpr));
@@ -4801,7 +4789,6 @@
           graphGl.nodeQuadSeg.slots = 0;
           graphGl.nodeQuadSeg.nodeSlot = new Map();
           (graphGl.nodeQuadSeg as any)._hashes = null;
-          graphGl.nodeQuadSeg.gpuBytes = 0;
           graphGl.lastQuadVisibleBySlot = null;
           graphGl.lastQuadTexBySlot = [];
           graphGl.lastNodeCount = 0;
@@ -4843,9 +4830,13 @@
       const quadFloatsPerNode = GL_QUAD_FLOATS; // four corners; six indices expand two triangles
 
       const emitNodeQuad = (slot: number, n: any, v: any, quadData: Float32Array, quadTexBySlot: Array<WebGLTexture | null>, quadVisibleBySlot: Uint8Array): boolean => {
+        graphGl.nodeMixDirty = true;
+        graphGl.nodeMixDirtyIds.add(typeof n.id === 'string' ? n.id : String(n.id));
         const shape = v.shape || 'circle';
         let entry: any = null;
-        if (atlasObj && !atlasObj.disabled) {
+        // Curved ellipses benefit from antialiased atlas coverage; every
+        // polygonal node shape stays actual indexed mesh geometry.
+        if (atlasObj && !atlasObj.disabled && (shape === 'circle' || shape === 'ellipse')) {
           const fillCss = v.color || '#0ea5e9';
           const strokeCss = (v.strokeStyle === 'none') ? 'transparent' : (v.strokeColor || '#e2e8f0');
           const strokeWWorld = (v.strokeStyle === 'none') ? 0 : (v.strokeSize ?? 2.2);
@@ -4880,6 +4871,8 @@
       };
 
       const emitNodeSolid = (id: string, n: any, v: any, usedAtlas: boolean, ringOffMap: Map<string, number>): void => {
+        graphGl.nodeMixDirty = true;
+        graphGl.nodeMixDirtyIds.add(id);
         if (usedAtlas) {
           solidPool.remove(graphGl.nodeSolidSeg, id);
           ringOffMap.delete(id);
@@ -4981,7 +4974,7 @@
         const curData = graphGl.nodeQuadSeg.data;
         let curVis = graphGl.lastQuadVisibleBySlot;
         let grew = false;
-        if (!curData || curData.length < needFloats || graphGl.nodeQuadSeg.gpuBytes < needFloats * 4 || !curVis || curVis.length < needSlots) {
+        if (!curData || curData.length < needFloats || !curVis || curVis.length < needSlots) {
           let cap = Math.max(64, curData ? ((curData.length / quadFloatsPerNode) | 0) : 0);
           while (cap < needSlots) cap *= 2;
           const nextData = new Float32Array(cap * quadFloatsPerNode);
@@ -4999,8 +4992,152 @@
         return grew;
       };
 
+      const rebuildMixedNodeGeometry = (): void => {
+        if (!graphGl.nodeMixDirty) return;
+        const oldMeta = graphGl.nodeMixNodeMeta;
+        const ids = _nodesForKey.map((n: any) => typeof n.id === 'string' ? n.id : String(n.id));
+        if (oldMeta.length !== ids.length) graphGl.nodeMixDirty = true;
+        let firstMismatch = 0;
+        while (firstMismatch < oldMeta.length && firstMismatch < ids.length && oldMeta[firstMismatch].id === ids[firstMismatch]) firstMismatch++;
+        const orderSame = firstMismatch === oldMeta.length && firstMismatch === ids.length;
+        if (!graphGl.nodeMixDirty && orderSame) return;
+
+        const quadData = graphGl.nodeQuadSeg.data;
+        const quadTex = graphGl.lastQuadTexBySlot;
+        const quadVisible = graphGl.lastQuadVisibleBySlot;
+        const slotById = graphGl.nodeQuadSeg.nodeSlot;
+        const meshData = graphGl.nodeSolidSeg.data;
+        const meshIndices = solidPool.indexData;
+        const meshEntries = solidPool.entries;
+        const whitePage = shapeAtlas && !shapeAtlas.disabled ? shapeAtlas.pages[0] : null;
+        const whiteUv: [number, number] = whitePage ? [1.5 / shapeAtlas!.pageSize, 1.5 / shapeAtlas!.pageSize] : [0, 0];
+        const whiteTex = whitePage?.tex || null;
+        const triQuad = [0, 1, 2, 0, 2, 3];
+        const describe = (id: string) => {
+          const slot = slotById.get(id);
+          const tex = slot == null ? null : (quadVisible?.[slot] ? quadTex[slot] : null);
+          if (tex && quadData) return { id, slot: slot!, tex, meshEntry: null as any, vertCount: 6 };
+          const entry: any = meshEntries.get(id);
+          const vertCount = entry?.indexOff != null ? (entry.indexLen || 0) : 0;
+          if (vertCount > 0 && meshData && meshIndices) return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: entry, vertCount };
+          return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: null as any, vertCount: 0 };
+        };
+        const indexById = new Map<string, number>();
+        for (let i = 0; i < ids.length; i++) indexById.set(ids[i], i);
+        const dirtyIds = graphGl.nodeMixDirtyIds;
+        let incremental = orderSame && dirtyIds.size > 0;
+        let startNode = orderSame ? ids.length : firstMismatch;
+        const updates: Array<{ id: string; slot: number; tex: WebGLTexture | null; meshEntry: any; vertCount: number; startVert: number }> = [];
+        if (incremental) {
+          for (const id of dirtyIds) {
+            const idx = indexById.get(id);
+            const prev = oldMeta[idx ?? -1];
+            if (idx == null || !prev) { incremental = false; startNode = Math.min(startNode, idx ?? 0); continue; }
+            const item = describe(id);
+            if (item.vertCount !== prev.vertCount) { incremental = false; startNode = Math.min(startNode, idx); }
+            updates.push({ ...item, startVert: prev.startVert });
+          }
+        }
+        if (!incremental) {
+          if (orderSame && startNode === ids.length) startNode = 0;
+          if (!orderSame) {
+            startNode = firstMismatch;
+            for (const id of dirtyIds) {
+              const idx = indexById.get(id);
+              if (idx != null) startNode = Math.min(startNode, idx);
+            }
+          }
+          updates.length = 0;
+          for (let i = startNode; i < ids.length; i++) updates.push({ ...describe(ids[i]), startVert: 0 });
+        }
+
+        let nextMeta: Array<{id:string; startVert:number; vertCount:number; tex:WebGLTexture|null}>;
+        let uploadStartVert: number;
+        let totalVerts: number;
+        if (incremental) {
+          nextMeta = oldMeta.slice();
+          totalVerts = graphGl.nodeMixSeg.vertCount;
+          uploadStartVert = updates.length ? Math.min(...updates.map(item => item.startVert)) : totalVerts;
+          for (const item of updates) {
+            const idx = indexById.get(item.id)!;
+            nextMeta[idx] = { id: item.id, startVert: item.startVert, vertCount: item.vertCount, tex: item.tex };
+          }
+        } else {
+          nextMeta = oldMeta.slice(0, startNode);
+          uploadStartVert = nextMeta.length ? nextMeta[nextMeta.length - 1].startVert + nextMeta[nextMeta.length - 1].vertCount : 0;
+          totalVerts = uploadStartVert;
+          for (const item of updates) {
+            item.startVert = totalVerts;
+            nextMeta.push({ id: item.id, startVert: totalVerts, vertCount: item.vertCount, tex: item.tex });
+            totalVerts += item.vertCount;
+          }
+        }
+        const seg = graphGl.nodeMixSeg;
+        const needFloats = totalVerts * GL_VERTEX_FLOATS;
+        let data = seg.data;
+        if (!data || data.length < needFloats) {
+          let cap = Math.max(1024, data?.length || 0);
+          while (cap < needFloats) cap *= 2;
+          data = new Float32Array(cap);
+          if (seg.data && uploadStartVert > 0) data.set(seg.data.subarray(0, Math.min(seg.data.length, uploadStartVert * GL_VERTEX_FLOATS)));
+          seg.data = data;
+          seg.gpuBytes = 0;
+        }
+        for (const item of updates) {
+          let off = item.startVert * GL_VERTEX_FLOATS;
+          if (item.meshEntry) {
+            const e = item.meshEntry;
+            for (let i = 0; i < item.vertCount; i++) {
+              const srcVertex = meshIndices![e.indexOff + i] * GL_VERTEX_FLOATS;
+              data.set(meshData!.subarray(srcVertex, srcVertex + GL_VERTEX_FLOATS), off);
+              if (item.tex) { data[off + 4] = whiteUv[0]; data[off + 5] = whiteUv[1]; }
+              off += GL_VERTEX_FLOATS;
+            }
+          } else if (item.vertCount > 0 && quadData) {
+            const quadOff = item.slot * GL_QUAD_FLOATS;
+            for (const vertex of triQuad) {
+              const src = quadOff + vertex * GL_VERTEX_FLOATS;
+              data.set(quadData.subarray(src, src + GL_VERTEX_FLOATS), off);
+              off += GL_VERTEX_FLOATS;
+            }
+          }
+        }
+        const batches: Array<{ tex: WebGLTexture | null; startVert: number; vertCount: number }> = [];
+        for (const item of nextMeta) {
+          if (!item.vertCount) continue;
+          const last = batches[batches.length - 1];
+          if (last && last.tex === item.tex && last.startVert + last.vertCount === item.startVert) last.vertCount += item.vertCount;
+          else batches.push({ tex: item.tex, startVert: item.startVert, vertCount: item.vertCount });
+        }
+        seg.vertCount = totalVerts;
+        seg.key = `node-mix:${nodeCount}:${totalVerts}`;
+        graphGl.nodeMixNodeMeta = nextMeta;
+        graphGl.nodeMixBatches = batches;
+        const anchorStart = uploadStartVert * GL_VERTEX_FLOATS;
+        if (needFloats > anchorStart) expandGlSegBounds('node-mixed', data.subarray(anchorStart, needFloats), needFloats - anchorStart);
+        if (totalVerts > 0) {
+          const vbo = glEnsureVbo(seg, gl);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          if (seg.gpuBytes < needFloats * Float32Array.BYTES_PER_ELEMENT) {
+            gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+            seg.gpuBytes = data.byteLength;
+          } else if (incremental) {
+            for (const item of updates) {
+              const start = item.startVert * GL_VERTEX_FLOATS;
+              const end = start + item.vertCount * GL_VERTEX_FLOATS;
+              gl.bufferSubData(gl.ARRAY_BUFFER, start * Float32Array.BYTES_PER_ELEMENT, data.subarray(start, end));
+            }
+          } else if (needFloats > anchorStart) {
+            gl.bufferSubData(gl.ARRAY_BUFFER, anchorStart * Float32Array.BYTES_PER_ELEMENT, data.subarray(anchorStart, needFloats));
+          }
+        }
+        graphGl.nodeMixDirty = false;
+        dirtyIds.clear();
+      };
+
       const finishRetainedFrame = (): void => {
         gAny.lastRasterDpr = m.dpr;
+        rebuildMixedNodeGeometry();
         if (shapeAtlas) { try { shapeAtlas.flush(); } catch {} }
         graphGl.lastNodeCount = nodeCount;
         graphGlDrawRetained(m);
@@ -5052,22 +5189,12 @@
           emitNodeSolid(nid, n, v, usedAtlas, ringOffMap);
         };
 
-        const flushQuadUpdates = (grew: boolean, dirtySlots: number[]): void => {
-          const qd = graphGl.nodeQuadSeg.data!;
-          const sc = graphGl.lastQuadSlotCount;
-          graphGl.nodeQuadSeg.slots = sc;
+        const flushQuadUpdates = (_grew: boolean, _dirtySlots: number[]): void => {
+          graphGl.nodeQuadSeg.slots = graphGl.lastQuadSlotCount;
           graphGl.nodeQuadSeg.itemCount = nodeCount;
-          graphGl.nodeQuadSeg.vertCount = sc * 4;
-          if (grew || !graphGl.nodeQuadSeg.vbo || graphGl.nodeQuadSeg.gpuBytes < qd.byteLength) {
-            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            gl.bufferData(gl.ARRAY_BUFFER, qd, gl.DYNAMIC_DRAW);
-            graphGl.nodeQuadSeg.gpuBytes = qd.byteLength;
-          } else if (dirtySlots.length > 0) {
-            const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            glUploadCoalescedSlots(gl, qd, dirtySlots, quadFloatsPerNode, 16);
-          }
+          graphGl.nodeQuadSeg.vertCount = graphGl.lastQuadSlotCount * 4;
+          // Sprite corners remain in CPU memory as input to the interleaved
+          // ellipse-sprite + mesh VBO; there is no separate quad GPU upload.
         };
 
         // B1: node-selection-only, or combined non-bulk node+edge replacing click
@@ -5407,6 +5534,7 @@
             if (deletedNodeIds.length > 0) {
               for (let i = 0; i < deletedNodeIds.length; i++) {
                 const id = deletedNodeIds[i];
+                graphGl.nodeMixDirty = true;
                 const rec = incNodeMap.get(id);
                 if (!rec) continue;
                 qv[rec.slot] = 0;
@@ -5621,17 +5749,6 @@
         }
         solidPool.endBulk();
         solidPool.flush(graphGl.nodeSolidSeg, gl);
-        const slotCount = graphGl.lastQuadSlotCount;
-        if (slotCount > 0) {
-          const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-          if (graphGl.nodeQuadSeg.gpuBytes < qd.byteLength) {
-            gl.bufferData(gl.ARRAY_BUFFER, qd, gl.DYNAMIC_DRAW);
-            graphGl.nodeQuadSeg.gpuBytes = qd.byteLength;
-          } else {
-            gl.bufferSubData(gl.ARRAY_BUFFER, 0, qd.subarray(0, slotCount * quadFloatsPerNode));
-          }
-        }
         gAny.lastNodePsBucket = psBucket;
         if (showLabels) {
           if (textNeedsReraster || (graphGl.textCache?.generation ?? 0) !== prevTextCacheGen) {
@@ -5691,15 +5808,12 @@
         ? indexFor(edgeIndex, edges) : null;
       rebuildEdgeSelSeg(selectedEdges, bulk, incEdgeMap, edgeMapFull, m, rs, gl);
 
-      // 2. Node atlas quads + solid fallback shapes (and optional node label plates)
+      // 2. CPU-side ellipse quads + polygon meshes (and optional node label plates)
       const needQuadFloats = nodeCount * quadFloatsPerNode;
-      let quadNeedFullUpload = false;
-      if (!graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.data.length < needQuadFloats || graphGl.nodeQuadSeg.gpuBytes < needQuadFloats * 4) {
+      if (!graphGl.nodeQuadSeg.data || graphGl.nodeQuadSeg.data.length < needQuadFloats) {
         let cap = Math.max(64, graphGl.nodeQuadSeg.data ? ((graphGl.nodeQuadSeg.data.length / quadFloatsPerNode) | 0) : 0);
         while (cap < nodeCount) cap *= 2;
         graphGl.nodeQuadSeg.data = new Float32Array(cap * quadFloatsPerNode);
-        graphGl.nodeQuadSeg.gpuBytes = 0;
-        quadNeedFullUpload = true;
       }
       const quadData = graphGl.nodeQuadSeg.data;
       const quadCap = (quadData.length / quadFloatsPerNode) | 0;
@@ -5736,19 +5850,6 @@
       graphGl.lastQuadVisibleBySlot = quadVisibleBySlot;
       graphGl.lastQuadSlotCount = nodeCount;
       gAny.lastNodePsBucket = psBucket;
-      if (quadNeedFullUpload || !graphGl.nodeQuadSeg.vbo || graphGl.nodeQuadSeg.gpuBytes < quadData.byteLength) {
-        if (nodeCount > 0) {
-          const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-          gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.DYNAMIC_DRAW);
-          graphGl.nodeQuadSeg.gpuBytes = quadData.byteLength;
-        }
-      } else if (nodeCount > 0) {
-        const vbo = glEnsureVbo(graphGl.nodeQuadSeg, gl);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, quadData.subarray(0, needQuadFloats));
-      }
-
       // 3. Overlay (drag line / selection draft)
       const ob = new GlMeshBuilder(1024, true);
       buildGraphGlOverlay(ob, m, rs, inv);

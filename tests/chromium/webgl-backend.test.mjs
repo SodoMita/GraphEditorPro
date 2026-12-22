@@ -366,19 +366,23 @@ test('webgl: atlas-backed node uses an unmasked textured quad and remains visibl
     patch: () => {
       window.__texturedQuadIndexCounts = [];
       const proto = WebGLRenderingContext.prototype;
-      const draw = proto.drawElements;
-      proto.drawElements = function (...args) {
-        const program = this.getParameter(this.CURRENT_PROGRAM);
-        const texLocation = program && this.getUniformLocation(program, 'uTex');
-        if (texLocation) window.__texturedQuadIndexCounts.push(args[1]);
-        return draw.apply(this, args);
+      const isTextured = gl => {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
+      for (const method of ['drawArrays', 'drawElements']) {
+        const draw = proto[method];
+        proto[method] = function (...args) {
+          if (isTextured(this)) window.__texturedQuadIndexCounts.push(args[method === 'drawArrays' ? 2 : 1]);
+          return draw.apply(this, args);
+        };
+      }
     },
   });
   await settle(page, 4);
   const counts = await page.evaluate(() => window.__texturedQuadIndexCounts.slice());
   assert.ok(counts.length > 0, 'the atlas-backed node uses the unmasked textured path');
-  assert.ok(counts.every(count => count === 6), `one node contributes exactly two quad triangles (index counts: ${counts.join(',')})`);
+  assert.ok(counts.every(count => count === 6), `one node contributes exactly two sprite triangles (vertex counts: ${counts.join(',')})`);
   const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
   assert.ok(px.blobs['#0ea5e9']?.count > 50, 'the textured quad preserves the circle sprite pixels');
   assert.deepEqual(await glFlags(page).then(f => f.glError), 0, 'textured-quad path remains GL-error-free');
@@ -675,6 +679,52 @@ test('webgl: no-uint text index fallback chunks large label pools into bounded 1
       `each large quad pass uses bounded UNSIGNED_SHORT chunks (${JSON.stringify(result.draws)})`);
   }
   assert.equal(result.error, 0, 'chunked fallback leaves WebGL error-free');
+});
+
+async function colorBounds(page, selector, color) {
+  const img = decodePng(await page.locator(selector).screenshot());
+  const [tr, tg, tb] = hex(color);
+  let count = 0, minX = img.width, maxX = -1, minY = img.height, maxY = -1;
+  for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+    const i = (y * img.width + x) * img.channels;
+    if (Math.abs(img.data[i] - tr) <= 80 && Math.abs(img.data[i + 1] - tg) <= 100 && Math.abs(img.data[i + 2] - tb) <= 80) {
+      count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+  }
+  return count ? { count, width: maxX - minX + 1, height: maxY - minY + 1 } : null;
+}
+
+test('webgl: node labels keep their size when returning from point LOD', async t => {
+  const graph = {
+    version: 2, title: 'lod-label-size', mode: 'select', nodes: [
+      { id: 'label', label: 'Label size probe', x: 0, y: 0, order: 0, shape: 'circle', width: 90, height: 60, labelSize: 24, labelColor: '#ff00ff' },
+    ], edges: [], customAttributes: [], graphCustom: {},
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { page } = await open(t, { graph });
+  const box = await page.locator('#canvasWrap').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  let beforeLod = null;
+  let enteredLod = false;
+  for (let i = 0; i < 50; i++) {
+    await page.mouse.wheel(0, 240);
+    await settle(page, 3);
+    const summary = await page.locator('#graphA11yLayer').textContent();
+    if (/zoomed out/i.test(summary)) { enteredLod = true; break; }
+    beforeLod = await colorBounds(page, '#graphGlCanvas', '#ff00ff');
+  }
+  assert.ok(enteredLod, 'real wheel input crosses into point/line LOD');
+  assert.ok(beforeLod?.count > 0, 'the node label is visible immediately before LOD');
+  await page.mouse.wheel(0, -240);
+  await settle(page, 4);
+  assert.doesNotMatch(await page.locator('#graphA11yLayer').textContent(), /zoomed out/i, 'one reverse wheel step restores normal rendering');
+  const afterLod = await colorBounds(page, '#graphGlCanvas', '#ff00ff');
+  assert.ok(afterLod?.count > 0, 'the node label is visible after restoring normal rendering');
+  for (const dimension of ['width', 'height']) {
+    const delta = Math.abs(afterLod[dimension] - beforeLod[dimension]);
+    assert.ok(delta <= Math.max(3, beforeLod[dimension] * 0.15), `label ${dimension} stays stable across the LOD boundary (${beforeLod[dimension]} -> ${afterLod[dimension]})`);
+  }
+  assert.equal((await glFlags(page)).glError, 0);
 });
 
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
@@ -1116,11 +1166,9 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
     patch: () => {
       window.__texturedVerts = 0;
       window.__texturedDraws = 0;
-      window.__nodeQuadArrayLengths = [];
       const proto = WebGLRenderingContext.prototype;
       const bufferData = proto.bufferData;
       proto.bufferData = function(target, source, ...rest) {
-        if (target === this.ARRAY_BUFFER && source instanceof Float32Array) window.__nodeQuadArrayLengths.push(source.length);
         return bufferData.call(this, target, source, ...rest);
       };
       const isTextured = gl => {
@@ -1154,14 +1202,11 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
   const result = await page.evaluate(() => ({
     texturedVerts: window.__texturedVerts || 0,
     texturedDraws: window.__texturedDraws || 0,
-    nodeQuadArrayLengths: window.__nodeQuadArrayLengths || [],
     error: window.__cullGl?.getError?.() ?? null,
   }));
   assert.ok(result.texturedVerts >= 6 && result.texturedVerts <= 6 * 25,
     `the visible center node is included without exploding into per-node draws: ${JSON.stringify(result)}`);
-  assert.equal(result.texturedDraws, 1, `visible node quads stay in one indexed batch (got ${result.texturedDraws} draws)`);
-  assert.ok(result.nodeQuadArrayLengths.includes(64 * 24),
-    `node quad VBO reserves four 6-float UV-color corners per slot (${JSON.stringify(result.nodeQuadArrayLengths)})`);
+  assert.equal(result.texturedDraws, 1, `visible ellipse sprite stays in one mixed triangle batch (got ${result.texturedDraws} draws)`);
   assert.equal(result.error, 0, 'no WebGL errors during culling');
   assert.deepEqual(consoleErrors, []);
 });
