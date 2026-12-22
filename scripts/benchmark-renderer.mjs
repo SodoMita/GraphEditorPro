@@ -32,7 +32,8 @@ const browser = await chromium.launch({
 });
 const benchWidth = Math.max(320, Number.parseInt(process.env.BENCH_WIDTH || '1400', 10) || 1400);
 const benchHeight = Math.max(240, Number.parseInt(process.env.BENCH_HEIGHT || '1000', 10) || 1000);
-const benchNodeCount = Math.max(1, Number.parseInt(process.env.BENCH_NODES || '240', 10) || 240);
+const benchNodeRaw = process.env.BENCH_NODES;
+const benchNodeCount = Math.max(0, Number.parseInt(benchNodeRaw ?? '240', 10) || (benchNodeRaw === '0' ? 0 : 240));
 const benchEdgeCount = Math.max(0, Number.parseInt(process.env.BENCH_EDGES || '0', 10) || 0);
 const benchLabelRatio = Math.max(0, Math.min(1, Number(process.env.BENCH_LABEL_RATIO ?? (process.env.BENCH_LABELS === 'off' ? 0 : 1))));
 const benchDpr = Math.max(0.5, Number(process.env.BENCH_DPR || '1') || 1);
@@ -119,7 +120,7 @@ if (requestedMaxAtlasSize > 0 && sourceHtml === sourceHtmlRaw) throw new Error('
 const closureAt = sourceHtml.lastIndexOf('})();');
 if (closureAt < 0) throw new Error('Could not find app closure for benchmark counters');
 writeFileSync(benchmarkHtml, sourceHtml.slice(0, closureAt) +
-  '\n globalThis.__rendererBenchHook = { glyphRasterStats, graphGl, sessionFonts, runtimeParsedFonts, runtimeFontResolution, state, currentCamera, ensureRuntimeFont, parseRuntimeFont, graphGlRender, addNode, addEdge, deleteSelected, queueRender, get currentSegKey() { return currentSegKey; }, get webglGridGeom() { return webglGridGeom; }, get shapeAtlas() { return shapeAtlas; } };\n' +
+  '\n globalThis.__rendererBenchHook = { glyphRasterStats, graphGl, sessionFonts, runtimeParsedFonts, runtimeFontResolution, state, currentCamera, applyPreviewCamera, applyCameraTransform, ensureRuntimeFont, parseRuntimeFont, graphGlRender, addNode, addEdge, deleteSelected, queueRender, get currentSegKey() { return currentSegKey; }, get webglGridGeom() { return webglGridGeom; }, get shapeAtlas() { return shapeAtlas; } };\n' +
   sourceHtml.slice(closureAt));
 try {
   const alphabet = 'OBeAVI';
@@ -544,6 +545,107 @@ try {
     return { zoomIn, zoomOut, cameraOnlyGeomHashSkips: h.graphGl.cameraOnlyGeomHashSkips || 0, geomHashNodesVisitedTotal: h.graphGl.geomHashNodesVisitedTotal || 0, restoreMs: +(performance.now() - start).toFixed(2), glError: h.graphGl.gl?.getError?.() ?? null };
   });
   console.log(`retained-camera-zoom-frames: ${JSON.stringify(retainedZoom)}`);
+
+  // Whole-frame camera workload: update the actual app camera and grid from
+  // inside requestAnimationFrame, avoiding Playwright mouse/wheel dispatch
+  // latency. RAF intervals are end-to-end browser cadence, not renderer CPU
+  // time or GPU timer time; report those dimensions separately.
+  const wholeFrameCamera = await page.evaluate(async ({ frameCount, repeats }) => {
+    const h = window.__rendererBenchHook;
+    const base = { ...h.currentCamera() };
+    const run = async (name, cameraAt) => {
+      const intervals = [], updateMs = [];
+      let previous = 0, first = 0, last = 0, index = 0, gridPatternChanges = 0, gridTransformChanges = 0;
+      await new Promise(resolve => {
+        const tick = timestamp => {
+          if (!first) first = timestamp;
+          if (previous) intervals.push(timestamp - previous);
+          previous = last = timestamp;
+          const gridStyle = gridLayer?.style;
+          const beforePattern = gridStyle ? `${gridStyle.backgroundImage}|${gridStyle.backgroundSize}|${gridStyle.backgroundPosition}` : '';
+          const beforeTransform = gridStyle?.transform || '';
+          const start = performance.now();
+          h.applyPreviewCamera(cameraAt(index));
+          updateMs.push(performance.now() - start);
+          if (gridStyle && beforePattern !== `${gridStyle.backgroundImage}|${gridStyle.backgroundSize}|${gridStyle.backgroundPosition}`) gridPatternChanges++;
+          if (gridStyle && beforeTransform !== gridStyle.transform) gridTransformChanges++;
+          index++;
+          if (index >= frameCount) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      const sorted = values => values.slice().sort((a, b) => a - b);
+      const percentile = (values, q) => {
+        const a = sorted(values);
+        return a.length ? +a[Math.min(a.length - 1, Math.floor((a.length - 1) * q))].toFixed(2) : 0;
+      };
+      const elapsedMs = Math.max(0, last - first);
+      const commitStart = performance.now();
+      h.applyCameraTransform(base);
+      const commitMs = performance.now() - commitStart;
+      const postCommitIntervals = [];
+      let priorPostCommit = 0;
+      for (let i = 0; i < 12; i++) await new Promise(resolve => requestAnimationFrame(timestamp => {
+        if (priorPostCommit) postCommitIntervals.push(timestamp - priorPostCommit);
+        priorPostCommit = timestamp;
+        resolve();
+      }));
+      return {
+        name, frames: updateMs.length, elapsedMs: +elapsedMs.toFixed(2), averageFps: elapsedMs > 0 ? +(intervals.length * 1000 / elapsedMs).toFixed(2) : 0,
+        intervalMedianMs: percentile(intervals, 0.5), intervalP95Ms: percentile(intervals, 0.95), intervalP99Ms: percentile(intervals, 0.99),
+        intervalsOver16_7ms: intervals.filter(value => value > 16.7).length,
+        updateMedianMs: percentile(updateMs, 0.5), updateP95Ms: percentile(updateMs, 0.95), updateMaxMs: percentile(updateMs, 0.99),
+        commitMs: +commitMs.toFixed(2), postCommitIntervalP95Ms: percentile(postCommitIntervals, 0.95), postCommitIntervalMaxMs: percentile(postCommitIntervals, 0.99),
+        gridPatternChanges, gridTransformChanges,
+        glError: h.graphGl.gl?.getError?.() ?? null,
+      };
+    };
+    const panCamera = i => ({ ...base, x: base.x + i * 2.5, y: base.y + i * 1.25 });
+    const zoomCamera = (i, factor) => {
+      const scale = Math.pow(factor, i);
+      const w = base.w * scale, hgt = base.h * scale;
+      return { ...base, x: base.x + (base.w - w) / 2, y: base.y + (base.h - hgt) / 2, w, h: hgt };
+    };
+    const zoomInCamera = i => zoomCamera(i, 0.992);
+    const zoomOutCamera = i => zoomCamera(i, 1.008);
+    const gridLayer = document.getElementById('gridLayer');
+    const rounds = [];
+    for (let repeat = 0; repeat < repeats; repeat++) {
+      const runGrid = async visible => {
+        if (gridLayer) gridLayer.style.visibility = visible ? '' : 'hidden';
+        return {
+          pan: await run(`${visible ? 'grid' : 'no-grid'}-pan`, panCamera),
+          zoomIn: await run(`${visible ? 'grid' : 'no-grid'}-zoom-in`, zoomInCamera),
+          zoomOut: await run(`${visible ? 'grid' : 'no-grid'}-zoom-out`, zoomOutCamera),
+        };
+      };
+      const firstGrid = repeat % 2 === 0;
+      const first = await runGrid(firstGrid);
+      const second = await runGrid(!firstGrid);
+      rounds.push(firstGrid ? { withGrid: first, withoutGrid: second } : { withoutGrid: first, withGrid: second });
+    }
+    if (gridLayer) gridLayer.style.visibility = '';
+    const median = values => {
+      const sorted = values.slice().sort((a, b) => a - b);
+      if (!sorted.length) return 0;
+      const middle = Math.floor(sorted.length / 2);
+      return +((sorted.length % 2) ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2).toFixed(2);
+    };
+    const summary = condition => Object.fromEntries(['pan', 'zoomIn', 'zoomOut'].map(kind => {
+      const samples = rounds.map(round => round[condition][kind]);
+      return [kind, {
+        medianFps: median(samples.map(sample => sample.averageFps)),
+        fpsSamples: samples.map(sample => sample.averageFps),
+        medianIntervalP95Ms: median(samples.map(sample => sample.intervalP95Ms)),
+      }];
+    }));
+    return { frameCount, repeats, summary: { withGrid: summary('withGrid'), withoutGrid: summary('withoutGrid') }, rounds };
+  }, {
+    frameCount: Number(process.env.BENCH_WHOLE_FRAME_COUNT || '120'),
+    repeats: Math.max(1, Number.parseInt(process.env.BENCH_WHOLE_FRAME_REPEATS || '2', 10) || 2),
+  });
+  console.log(`whole-frame-camera-pan-zoom: ${JSON.stringify(wholeFrameCamera)}`);
 
   // Measure both topology transitions into point/line LOD and back to indexed
   // triangle meshes. This stays separate from ordinary same-LOD camera frames.

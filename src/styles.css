@@ -144,11 +144,15 @@
       overflow:hidden;
     }
     .canvas-wrap{grid-area:canvas; position:relative; overflow:hidden; min-height:0; border-radius:0; border-width:0; touch-action:none}
-    /* Static backdrop, never transformed: it always fills the canvas, so a
-       gesture can never expose an unpainted corner. */
     .grid-layer{
       position:absolute; inset:0; pointer-events:none;
       background-color:#020617;
+    }
+    /* Oversized cached WebGL grid backdrop. Camera motion transforms this
+       promoted layer instead of changing gradient background-position (which
+       invalidates and repaints the full canvas on every gesture frame). */
+    .canvas-wrap.webgl-active .grid-layer{
+      inset:-50%; transform-origin:0 0; will-change:transform;
     }
     /* The camera is ONE matrix on the SVG cameraLayer group. Keeping it
        inside the SVG is mandatory: an HTML wrapper transformed around the SVG

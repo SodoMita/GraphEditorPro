@@ -1071,7 +1071,7 @@
     const cam = renderCamera(camera);
     syncRenderOriginRepaint();
     setAttr(cameraLayer, 'transform', cameraMatrixText(cameraDeltaMatrix(cam, REFERENCE_VIEWBOX, projViewport)));
-    updateGridBackground(cam, projViewport);
+    updateGridBackground(cam, projViewport, Boolean(opts && opts.cameraOnly));
     if(!opts || !opts.skipLabelSync) syncEdgeLabelVisibility();
     if(typeof isWebglBackendActive === 'function' && isWebglBackendActive() && !renderCanvasActive){
       try { graphGlRender(camera, Boolean(opts && opts.cameraOnly)); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
@@ -1138,14 +1138,27 @@
   }
   let webglGridGeom: any = null;
   let webglGridCssKey = '';
+  let webglGridGeometryKey = '';
+  let webglGridAppearanceKey = '';
+  let webglGridRasterPitch = 0;
+  let webglGridRasterPosX = 0;
+  let webglGridRasterPosY = 0;
+  let webglGridRefreshTimer: number | null = null;
+  let webglGridForceRaster = false;
   function getWebglGridGeom(){ return webglGridGeom; }
   function clearWebglGridCss(){
+    if(webglGridRefreshTimer !== null){ window.clearTimeout(webglGridRefreshTimer); webglGridRefreshTimer = null; }
+    webglGridGeometryKey = '';
+    webglGridAppearanceKey = '';
+    webglGridForceRaster = false;
     if(!gridLayer) return;
     setStyleIfChanged(gridLayer.style, 'backgroundImage', 'none');
     setStyleIfChanged(gridLayer.style, 'backgroundSize', '');
     setStyleIfChanged(gridLayer.style, 'backgroundPosition', '');
     setStyleIfChanged(gridLayer.style, 'backgroundRepeat', '');
+    setStyleIfChanged(gridLayer.style, 'transform', '');
     webglGridCssKey = '';
+    webglGridRasterPitch = 0;
   }
   function cssGridLinePattern(direction, stepPx, every, widthPx, color){
     const periodPx = stepPx * every;
@@ -1159,31 +1172,78 @@
     stops.push(`transparent ${periodPx}px`);
     return `linear-gradient(${direction}, ${stops.join(', ')})`;
   }
-  function syncWebglGridCss(cam, pitch, offX, offY){
+  function scheduleWebglGridRasterRefresh(){
+    if(webglGridRefreshTimer !== null) window.clearTimeout(webglGridRefreshTimer);
+    webglGridRefreshTimer = window.setTimeout(() => {
+      webglGridRefreshTimer = null;
+      webglGridForceRaster = true;
+      try { updateGridBackground(renderCamera()); }
+      finally { webglGridForceRaster = false; }
+    }, 140);
+  }
+  function syncWebglGridCss(cam, pitch, offX, offY, deferRaster=false){
     const grid = webglGridGeom;
     if(!gridLayer || !grid || !(pitch > 0) || !grid.stepX || !grid.stepY){ clearWebglGridCss(); return; }
-    const stepPxX = grid.stepX * pitch, stepPxY = grid.stepY * pitch;
     const everyX = Math.max(1, Number(grid.majorEveryX) || 1), everyY = Math.max(1, Number(grid.majorEveryY) || 1);
-    const periodX = stepPxX * everyX, periodY = stepPxY * everyY;
     const majorX = grid.vMajor?.[0] ?? grid.vMinor?.[0] ?? cam.x;
     const majorY = grid.hMajor?.[0] ?? grid.hMinor?.[0] ?? cam.y;
     const posX = offX + (majorX - cam.x) * pitch;
     const posY = offY + (majorY - cam.y) * pitch;
-    const majorV = `linear-gradient(to right, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodX}px)`;
-    const majorH = `linear-gradient(to bottom, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodY}px)`;
-    const minorV = cssGridLinePattern('to right', stepPxX, everyX, 1, grid.minorColor);
-    const minorH = cssGridLinePattern('to bottom', stepPxY, everyY, 1, grid.minorColor);
-    const key = `${grid.__key}|${pitch.toPrecision(8)}|${stepPxX.toPrecision(8)}|${stepPxY.toPrecision(8)}`;
-    if(webglGridCssKey !== key){
+    const layerWidth = gridLayer.offsetWidth || 0, layerHeight = gridLayer.offsetHeight || 0;
+    const apronX = layerWidth / 4, apronY = layerHeight / 4;
+    // Rasterize the CSS grid pattern only when its world-space decimation,
+    // colors or backing layer dimensions change. Pan and animated zoom update
+    // only a transform; the repeating gradients stay on the cached layer.
+    const geometryKey = [grid.stepX, grid.stepY, everyX, everyY].join('|');
+    const appearanceKey = [grid.minorColor, grid.majorColor, layerWidth, layerHeight].join('|');
+    const key = `${geometryKey}|${appearanceKey}`;
+    const geometryChanged = webglGridGeometryKey !== geometryKey;
+    const appearanceChanged = webglGridAppearanceKey !== appearanceKey;
+    let scale = webglGridRasterPitch > 0 ? pitch / webglGridRasterPitch : 1;
+    let tx = posX - scale * webglGridRasterPosX + apronX * (1 - scale);
+    let ty = posY - scale * webglGridRasterPosY + apronY * (1 - scale);
+    const scaleOutOfRange = scale < 0.5 || scale > 2;
+    const viewWidth = gridLayer.parentElement?.clientWidth || layerWidth / 2;
+    const viewHeight = gridLayer.parentElement?.clientHeight || layerHeight / 2;
+    const layerLeft = -apronX + tx, layerTop = -apronY + ty;
+    const exposesViewport = layerWidth > 0 && layerHeight > 0
+      && (layerLeft > 0 || layerTop > 0 || layerLeft + layerWidth * scale < viewWidth || layerTop + layerHeight * scale < viewHeight);
+    // Zoom-adaptive decimation may change its ideal line step during a gesture.
+    // Keep scaling the current cached grid while moving, then rasterize once
+    // after a short quiet period. Color/size changes raster immediately; only
+    // rebase mid-gesture if the overscanned layer would expose a blank corner.
+    if((geometryChanged || scaleOutOfRange) && !appearanceChanged && !webglGridForceRaster && webglGridRasterPitch > 0){
+      if(deferRaster){
+        if(webglGridRefreshTimer !== null){ window.clearTimeout(webglGridRefreshTimer); webglGridRefreshTimer = null; }
+      } else scheduleWebglGridRasterRefresh();
+    }
+    const needsRebase = !(webglGridRasterPitch > 0) || appearanceChanged || webglGridForceRaster || exposesViewport;
+    if(needsRebase){
+      const stepPxX = grid.stepX * pitch, stepPxY = grid.stepY * pitch;
+      const periodX = stepPxX * everyX, periodY = stepPxY * everyY;
+      const majorV = `linear-gradient(to right, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodX}px)`;
+      const majorH = `linear-gradient(to bottom, ${grid.majorColor} 0px 1.25px, transparent 1.25px ${periodY}px)`;
+      const minorV = cssGridLinePattern('to right', stepPxX, everyX, 1, grid.minorColor);
+      const minorH = cssGridLinePattern('to bottom', stepPxY, everyY, 1, grid.minorColor);
       setStyleIfChanged(gridLayer.style, 'backgroundImage', `${majorH}, ${majorV}, ${minorH}, ${minorV}`);
       setStyleIfChanged(gridLayer.style, 'backgroundSize', `100% ${periodY}px, ${periodX}px 100%, 100% ${periodY}px, ${periodX}px 100%`);
       setStyleIfChanged(gridLayer.style, 'backgroundRepeat', 'repeat, repeat, repeat, repeat');
+      setStyleIfChanged(gridLayer.style, 'backgroundPosition', `0px ${posY + apronY - 0.5}px, ${posX + apronX - 0.5}px 0px, 0px ${posY + apronY - 0.5}px, ${posX + apronX - 0.5}px 0px`);
       webglGridCssKey = key;
+      webglGridGeometryKey = geometryKey;
+      webglGridAppearanceKey = appearanceKey;
+      if(webglGridRefreshTimer !== null){ window.clearTimeout(webglGridRefreshTimer); webglGridRefreshTimer = null; }
+      webglGridRasterPitch = pitch;
+      webglGridRasterPosX = posX;
+      webglGridRasterPosY = posY;
+      scale = 1; tx = 0; ty = 0;
     }
-    const half = 0.5;
-    setStyleIfChanged(gridLayer.style, 'backgroundPosition', `0px ${posY - half}px, ${posX - half}px 0px, 0px ${posY - half}px, ${posX - half}px 0px`);
+    // The backdrop has a half-viewport apron on every side. Compensate for
+    // that element origin so a world line at rasterPos maps to the current
+    // camera's screen position while CSS only composites the cached layer.
+    setStyleIfChanged(gridLayer.style, 'transform', `translate3d(${tx.toFixed(3)}px, ${ty.toFixed(3)}px, 0) scale(${scale.toPrecision(8)})`);
   }
-  function updateGridBackground(vb=renderCamera(), cachedRect=null){
+  function updateGridBackground(vb=renderCamera(), cachedRect=null, deferWebglRaster=false){
 
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
@@ -1268,7 +1328,7 @@
         webglGridGeom = { ...webglGridGeom, minorColor, majorColor,
           __key: [tileSig, minorColor, majorColor, webglGridGeom.x0, webglGridGeom.x1, webglGridGeom.y0, webglGridGeom.y1].join('|') };
       }
-      if(webglActive) syncWebglGridCss(cam, pitch, offX, offY);
+      if(webglActive) syncWebglGridCss(cam, pitch, offX, offY, deferWebglRaster);
       else {
         setAttr(gridMinorLines, 'stroke', minorColor);
         setAttr(gridMajorLines, 'stroke', majorColor);
@@ -1339,7 +1399,7 @@
       // the transparent interaction layer cannot paint a duplicate grid.
       setAttr(gridMinorLines, 'd', '');
       setAttr(gridMajorLines, 'd', '');
-      syncWebglGridCss(cam, pitch, offX, offY);
+syncWebglGridCss(cam, pitch, offX, offY, deferWebglRaster);
       // No extra schedule here: applyCameraTransform() renders directly (or
       // renderCanvas() renders at the end of a full pass).
     } else {

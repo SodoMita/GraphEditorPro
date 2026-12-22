@@ -499,16 +499,37 @@ test('webgl: empty scene draws the world grid from the CSS backdrop, not a GL li
     window.dispatchEvent(new Event('resize'));
   });
   await settle(page, 6);
-  const result = await page.evaluate(() => ({
-    image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
-    position: getComputedStyle(document.getElementById('gridLayer')).backgroundPosition,
-    draws: window.__gridDrawCalls,
-    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
-  }));
+  const beforeCameraChange = await page.evaluate(() => {
+    const style = getComputedStyle(document.getElementById('gridLayer'));
+    return { image: style.backgroundImage, position: style.backgroundPosition, size: style.backgroundSize, transform: style.transform };
+  });
+  await page.evaluate(() => document.getElementById('btnZoomIn')?.click());
+  await settle(page, 6);
+  const afterZoom = await page.evaluate(() => getComputedStyle(document.getElementById('gridLayer')).transform);
+  const box = await page.locator('#canvasWrap').boundingBox();
+  const panX = box.x + box.width / 2, panY = box.y + box.height / 2;
+  await page.mouse.move(panX, panY);
+  await page.mouse.down({ button: 'middle' });
+  await page.mouse.move(panX + 40, panY + 25, { steps: 3 });
+  await page.mouse.up({ button: 'middle' });
+  await settle(page, 6);
+  const result = await page.evaluate(() => {
+    const style = getComputedStyle(document.getElementById('gridLayer'));
+    return {
+      image: style.backgroundImage, position: style.backgroundPosition, size: style.backgroundSize, transform: style.transform,
+      draws: window.__gridDrawCalls,
+      error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+    };
+  });
   assert.match(result.image, /linear-gradient/, 'the CSS backdrop paints a world-grid pattern');
-  assert.match(result.position, /px/, 'the pattern is positioned from the active camera');
+  assert.match(result.position, /px/, 'the cached pattern keeps its raster-time world position');
+  assert.equal(result.image, beforeCameraChange.image, 'zoom does not regenerate the CSS grid gradients');
+  assert.equal(result.position, beforeCameraChange.position, 'camera motion does not change background-position and trigger repaint');
+  assert.equal(result.size, beforeCameraChange.size, 'zoom preserves cached gradient tile dimensions');
+  assert.notEqual(afterZoom, beforeCameraChange.transform, 'zoom scales the cached grid using a compositor transform');
+  assert.notEqual(result.transform, afterZoom, 'pan moves the cached grid using a compositor transform');
   assert.equal(result.draws, 0, 'an empty graph submits no per-frame WebGL grid geometry');
-  assert.equal(result.error, 0, 'CSS grid path leaves WebGL error-free');
+  assert.equal(result.error, 0, 'CSS grid transform path leaves WebGL error-free');
   assert.deepEqual(consoleErrors, []);
 });
 
