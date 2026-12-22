@@ -1,5 +1,4 @@
 // it UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs it
 I18N.registerLocale('it', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('it', {
     'help_edge': '<b>Arco:</b> scegli la modalità Arco, poi trascina da un nodo di origine a un nodo di destinazione. Su schermi touch, tocca un nodo di origine, poi tocca un nodo di destinazione.',
     'help_move_nodes': '<b>Sposta i nodi:</b> scegli la modalità Seleziona o Nodo e trascina i nodi.',
     'help_gizmo': '<b>Gizmo di trasformazione:</b> con i nodi selezionati nella modalità Seleziona, usa la riga del gizmo (tasti <span class="kbd">1</span>–<span class="kbd">4</span>) per spostare, ruotare, ridimensionare o allungare in rettangolo le <i>posizioni</i> dei nodi selezionati — le dimensioni e gli stili dei nodi non cambiano mai. Trascina il punto perno in Ruota o Ridimensiona per spostare il centro di rotazione (il doppio clic ripristina). <span class="kbd">Maiusc</span> aggancia la rotazione a 15° e blocca le proporzioni di scala e rettangolo; <span class="kbd">Alt</span> allunga il rettangolo dal suo centro; <span class="kbd">Esc</span> annulla un trascinamento del gizmo. Le frecce regolano la selezione (Maiusc = passo più grande; passo della griglia se l\'aggancio è attivo). Il tasto <span class="kbd">G</span> mostra o nasconde il gizmo.',
-    'help_move_canvas': '<b>Sposta il canvas:</b> scegli la modalità Sposta, tieni premuto <span class="kbd">Space</span> o trascina con <span class="kbd">RMB</span>/<span class="kbd">MMB</span> in qualsiasi modalità. Su schermi touch, pizzica per zoomare e spostare.',
+    'help_move_canvas': '<b>Sposta il canvas:</b> scegli la modalità Sposta, tieni premuto <span class="kbd">Spazio</span> o trascina con <span class="kbd">tasto destro</span>/<span class="kbd">tasto centrale</span> in qualsiasi modalità. Su schermi touch, pizzica per zoomare e spostare.',
     'help_center_edge': '<b>Centra sull\'arco:</b> nella modalità Sposta, fai clic su un arco — la vista si centra sull\'estremità più lontana dal centro attuale della vista.',
     'help_adjust_numbers': '<b>Regola i numeri:</b> passa il mouse su un campo numerico con la maniglia ⇆ e trascina orizzontalmente per cambiare il valore (Maiusc = fine). Digita direttamente per inserire un valore esatto.',
     'help_matrix_editing': '<b>Modifica della matrice:</b> fai clic una volta su una cella per selezionarla senza attivare la tastiera; fai clic di nuovo per modificarla. In questo modo puoi selezionare su mobile senza che la tastiera a schermo compaia.',

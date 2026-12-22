@@ -1,5 +1,4 @@
 // ko UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs ko
 I18N.registerLocale('ko', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('ko', {
     'help_edge': '<b>간선:</b> 간선 모드를 선택한 뒤 소스 노드에서 대상 노드로 드래그합니다. 터치스크린에서는 소스 노드를 탭한 다음 대상 노드를 탭하세요.',
     'help_move_nodes': '<b>노드 이동:</b> 선택 또는 노드 모드를 선택하고 노드를 드래그하세요.',
     'help_gizmo': '<b>변형 기즈모:</b> 선택 모드에서 노드를 선택한 상태로 기즈모 행(키 <span class="kbd">1</span>–<span class="kbd">4</span>)을 사용해 선택 노드의 <i>위치</i>를 이동, 회전, 스케일, 사각형으로 늘립니다 — 노드 크기와 스타일은 절대 바뀌지 않습니다. 회전/스케일에서 흰 축을 드래그하면 회전 중심이 이동합니다 (더블 클릭으로 재설정). <span class="kbd">Shift</span>는 회전을 15°에 스냅하고 스케일/사각형 비율을 잠그고, <span class="kbd">Alt</span>는 중심에서 사각형을 늘리고, <span class="kbd">Esc</span>는 기즈모 드래그를 취소합니다. 방향키로 선택을 미세 조정합니다 (Shift = 더 큰 단계, 스냅 중에는 격자 크기). 키 <span class="kbd">G</span>로 기즈모 표시/숨김.',
-    'help_move_canvas': '<b>캔버스 이동:</b> 이동 모드를 선택하거나 <span class="kbd">Space</span>를 누르거나, 어느 모드에서든 <span class="kbd">RMB</span>/<span class="kbd">MMB</span>로 드래그하세요. 터치스크린에서는 집어넣어 확대하고 팬합니다.',
+    'help_move_canvas': '<b>캔버스 이동:</b> 이동 모드를 선택하거나 <span class="kbd">스페이스</span>를 누르거나, 어느 모드에서든 <span class="kbd">오른쪽 버튼</span>/<span class="kbd">가운데 버튼</span>로 드래그하세요. 터치스크린에서는 집어넣어 확대하고 팬합니다.',
     'help_center_edge': '<b>간선 중심으로:</b> 이동 모드에서 간선을 클릭하면 뷰가 현재 뷰 중심에서 먼 끝점 중심으로 이동합니다.',
     'help_adjust_numbers': '<b>숫자 조정:</b> ⇆ 손잡이가 있는 숫자 필드에 마우스를 올리고 가로로 드래그하면 값이 바뀝니다 (Shift = 미세 조정). 직접 입력하면 정확한 값을 넣을 수 있습니다.',
     'help_matrix_editing': '<b>행렬 편집:</b> 셀을 한 번 클릭하면 키보드 없이 선택되고, 다시 클릭하면 편집됩니다. 모바일에서 화면 키보드 없이 선택할 수 있습니다.',

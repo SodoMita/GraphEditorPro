@@ -1,5 +1,4 @@
 // es UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs es
 I18N.registerLocale('es', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('es', {
     'help_edge': '<b>Arista:</b> elige el modo Arista y arrastra desde un nodo de origen hasta un nodo de destino. En pantallas táctiles, toca un nodo de origen y luego toca un nodo de destino.',
     'help_move_nodes': '<b>Mover nodos:</b> elige el modo Seleccionar o Nodo y arrastra los nodos.',
     'help_gizmo': '<b>Gizmo de transformación:</b> con nodos seleccionados en el modo Seleccionar, usa la fila de gizmo (teclas <span class="kbd">1</span>–<span class="kbd">4</span>) para mover, rotar, escalar o estirar en rectángulo las <i>posiciones</i> de los nodos seleccionados — los tamaños y estilos de los nodos nunca cambian. Arrastra el punto de pivote en Rotar/Escalar para mover el centro de rotación (el doble clic lo restablece). <span class="kbd">Shift</span> ajusta la rotación a 15° y bloquea las proporciones de escala y rectángulo; <span class="kbd">Alt</span> estira el rectángulo desde su centro; <span class="kbd">Esc</span> cancela un arrastre de gizmo. Las flechas ajustan la selección (Shift = paso más grande; paso de cuadrícula si el ajuste está activado). La tecla <span class="kbd">G</span> muestra u oculta el gizmo.',
-    'help_move_canvas': '<b>Mover el lienzo:</b> elige el modo Mover, mantén pulsado <span class="kbd">Space</span> o arrastra con <span class="kbd">RMB</span>/<span class="kbd">MMB</span> en cualquier modo. En pantallas táctiles, pellizca para zoom y desplazamiento.',
+    'help_move_canvas': '<b>Mover el lienzo:</b> elige el modo Mover, mantén pulsado <span class="kbd">Espacio</span> o arrastra con <span class="kbd">botón derecho</span>/<span class="kbd">botón central</span> en cualquier modo. En pantallas táctiles, pellizca para zoom y desplazamiento.',
     'help_center_edge': '<b>Centrar en una arista:</b> en el modo Mover, haz clic en una arista — la vista se centra en el extremo más alejado del centro actual de la vista.',
     'help_adjust_numbers': '<b>Ajustar números:</b> pasa el cursor por cualquier campo numérico con una manija ⇆ y arrastra horizontalmente para cambiar el valor (Shift = fino). Escribe directamente para introducir un valor exacto.',
     'help_matrix_editing': '<b>Edición de matriz:</b> haz clic una vez en una celda para seleccionarla sin activar el teclado; haz clic de nuevo para editarla. Así puedes seleccionar en móvil sin que aparezca el teclado en pantalla.',

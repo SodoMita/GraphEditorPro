@@ -1,5 +1,4 @@
 // zh UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs zh
 I18N.registerLocale('zh', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('zh', {
     'help_edge': '<b>边：</b>选择边模式，然后从源节点拖到目标节点。在触摸屏上，轻点源节点，再轻点目标节点。',
     'help_move_nodes': '<b>移动节点：</b>选择选择或节点模式并拖动节点。',
     'help_gizmo': '<b>变换小部件：</b>在选择模式下选中节点后，使用小部件行（按键 <span class="kbd">1</span>–<span class="kbd">4</span>）来平移、旋转、缩放或矩形拉伸所选节点的<i>位置</i> — 节点大小和样式永不改变。在旋转/缩放中拖动轴心点可移动旋转中心（双击重置）。<span class="kbd">Shift</span> 将旋转吸附到 15° 并锁定缩放/矩形比例；<span class="kbd">Alt</span> 从中心拉伸矩形；<span class="kbd">Esc</span> 取消小部件拖动。方向键微调选择（Shift = 更大步长；开启吸附时为网格步长）。按键 <span class="kbd">G</span> 显示/隐藏小部件。',
-    'help_move_canvas': '<b>移动画布：</b>选择移动模式、按住 <span class="kbd">Space</span>，或在任意模式下用 <span class="kbd">RMB</span>/<span class="kbd">MMB</span> 拖动。在触摸屏上，捏合可缩放和平移。',
+    'help_move_canvas': '<b>移动画布：</b>选择移动模式、按住 <span class="kbd">空格</span>，或在任意模式下用 <span class="kbd">右键</span>/<span class="kbd">中键</span> 拖动。在触摸屏上，捏合可缩放和平移。',
     'help_center_edge': '<b>居中于边：</b>在移动模式下点击一条边 — 视图会居中到距当前视图中心较远的端点。',
     'help_adjust_numbers': '<b>调整数字：</b>将鼠标悬停在带 ⇆ 手柄的数字字段上并水平拖动可更改数值（Shift = 微调）。直接输入可键入精确值。',
     'help_matrix_editing': '<b>矩阵编辑：</b>单击单元格可选中而不会触发键盘；再次单击即可编辑。这样可以在移动端选择而不会弹出屏幕键盘。',

@@ -1,5 +1,4 @@
 // fr UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs fr
 I18N.registerLocale('fr', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('fr', {
     'help_edge': '<b>Arête :</b> choisir le mode Arête, puis faire glisser d\'un nœud source vers un nœud cible. Sur écran tactile, toucher un nœud source, puis toucher un nœud cible.',
     'help_move_nodes': '<b>Déplacer les nœuds :</b> choisir le mode Sélection ou Nœud et faire glisser les nœuds.',
     'help_gizmo': '<b>Gizmo de transformation :</b> avec des nœuds sélectionnés en mode Sélection, utiliser la rangée de gizmo (touches <span class="kbd">1</span>–<span class="kbd">4</span>) pour déplacer, pivoter, mettre à l\'échelle ou étirer en rectangle les <i>positions</i> des nœuds sélectionnés — les tailles et styles des nœuds ne changent jamais. Tirez le point de pivot dans Pivoter/Échelle pour déplacer le centre de rotation (double-cliquer réinitialise). <span class="kbd">Shift</span> accroche la rotation à 15° et verrouille les proportions échelle/rectangle ; <span class="kbd">Alt</span> étire le rectangle depuis son centre ; <span class="kbd">Esc</span> annule un tir de gizmo. Les flèches décalent la sélection (Shift = pas plus grand ; pas de grille si l\'accrochage est activé). La touche <span class="kbd">G</span> affiche ou masque le gizmo.',
-    'help_move_canvas': '<b>Déplacer le canevas :</b> choisir le mode Déplacement, maintenir <span class="kbd">Space</span>, ou faire glisser avec <span class="kbd">RMB</span>/<span class="kbd">MMB</span> dans n\'importe quel mode. Sur écran tactile, pincer pour zoomer et se déplacer.',
+    'help_move_canvas': '<b>Déplacer le canevas :</b> choisir le mode Déplacement, maintenir <span class="kbd">Espace</span>, ou faire glisser avec <span class="kbd">clic droit</span>/<span class="kbd">clic du milieu</span> dans n\'importe quel mode. Sur écran tactile, pincer pour zoomer et se déplacer.',
     'help_center_edge': '<b>Centrer sur une arête :</b> en mode Déplacement, cliquer sur une arête — la vue se centre sur l\'extrémité la plus éloignée du centre actuel de la vue.',
     'help_adjust_numbers': '<b>Ajuster les nombres :</b> survoler un champ numérique avec une poignée ⇆ et faire glisser horizontalement pour changer la valeur (Shift = fin). Saisir directement pour entrer une valeur exacte.',
     'help_matrix_editing': '<b>Édition de la matrice :</b> cliquer une fois sur une cellule pour la sélectionner sans déclencher le clavier ; cliquer à nouveau pour l\'éditer. Cela permet de sélectionner sur mobile sans que le clavier à l\'écran s\'affiche.',

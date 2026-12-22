@@ -1,5 +1,4 @@
 // ja UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs ja
 I18N.registerLocale('ja', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('ja', {
     'help_edge': '<b>辺：</b>辺モードを選んでから、ソースノードからターゲットノードへドラッグします。タッチスクリーンではソースノードをタップしてからターゲットノードをタップします。',
     'help_move_nodes': '<b>ノードの移動：</b>選択モードかノードモードを選んでノードをドラッグします。',
     'help_gizmo': '<b>変形ギズモ：</b>選択モードでノードを選択した状態で、ギズモの行（キー <span class="kbd">1</span>–<span class="kbd">4</span>）を使って、選択ノードの<i>位置</i>を移動・回転・スケール・矩形伸縮します — ノードの大きさとスタイルは決して変わりません。回転/スケールで白いピボットをドラッグすると回転中心が移動します（ダブルクリックでリセット）。<span class="kbd">Shift</span> は回転を15°にスナップし、スケール/矩形の縦横比をロックします。<span class="kbd">Alt</span> は矩形を中心から伸縮します。<span class="kbd">Esc</span> はギズモのドラッグをキャンセルします。矢印キーで選択を微調整します（Shift = 大きなステップ、スナップ中はグリッド幅）。キー <span class="kbd">G</span> でギズモの表示/非表示。',
-    'help_move_canvas': '<b>キャンバスの移動：</b>移動モードを選ぶか、<span class="kbd">Space</span> を押すか、どのモードでも <span class="kbd">RMB</span>/<span class="kbd">MMB</span> でドラッグします。タッチスクリーンではピンチでズームとパン。',
+    'help_move_canvas': '<b>キャンバスの移動：</b>移動モードを選ぶか、<span class="kbd">スペース</span> を押すか、どのモードでも <span class="kbd">右ボタン</span>/<span class="kbd">中央ボタン</span> でドラッグします。タッチスクリーンではピンチでズームとパン。',
     'help_center_edge': '<b>辺を中心に：</b>移動モードで辺をクリックすると、ビューが現在のビュー中心から遠い端点を中心にします。',
     'help_adjust_numbers': '<b>数値の調整：</b>⇆ハンドル付きの数値フィールドにホバーして水平にドラッグすると値が変わります（Shift = 微調整）。直接入力すれば正確な値を指定できます。',
     'help_matrix_editing': '<b>行列の編集：</b>セルを1回クリックするとキーボードを起動せずに選択でき、もう一度クリックで編集できます。モバイルで画面上キーボードを出さずに選択できます。',

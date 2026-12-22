@@ -33,6 +33,12 @@ const I18N: I18nService = {
 
   // Текущий язык
   current: 'en',
+  // Последний применённый doc_title и его предыдущая форма. Пока title равен
+  // одной из них, это ещё плейсхолдер по умолчанию — при смене языка он
+  // переводится по هذه отметке, а не по списку известных переводов (который
+  // сломается, как только какой-нибудь язык переведёт «untitled»).
+  lastDocTitle: 'untitled',
+  prevDocTitle: 'untitled',
   // Все поддерживаемые языки в порядке переключения (en → ru → de → ...).
   languages: ['en', 'ru', 'de', 'fr', 'es', 'pt', 'it', 'zh', 'ja', 'ko'],
   // Самоназвания языков — для тоста «Язык: …» и выпадающего списка.
@@ -123,11 +129,14 @@ const I18N: I18nService = {
     // Keep the language selector in sync with the current language.
     const langSelect = document.getElementById('langSelect') as HTMLSelectElement | null;
     if (langSelect && langSelect.value !== this.current) langSelect.value = this.current;
-    // Обновить title документа
+    // Обновить title документа: значение, равное прошлому doc_title, всё ещё
+    // является плейсхолдером по умолчанию — подставляем перевод текущего языка.
     const titleInput = document.getElementById('docTitleInput') as HTMLInputElement | null;
-    if (titleInput && (titleInput.value === 'untitled' || titleInput.value === 'безымянный')) {
+    if (titleInput && titleInput.value === this.lastDocTitle) {
       titleInput.value = this.t('doc_title');
     }
+    this.prevDocTitle = this.lastDocTitle;
+    this.lastDocTitle = this.t('doc_title');
   },
 
   // Переключить язык (по кругу: en → ru → de → fr → es → pt → it → zh → ja → ko)
@@ -137,9 +146,11 @@ const I18N: I18nService = {
     this.setLang(next);
   },
 
-  // Установить язык по коду. false — код не поддерживается или уже выбран.
+  // Установить язык по коду. false — код не поддерживается; true — язык
+  // установлен (повторный вызов для текущего языка — no-op, а не ошибка).
   setLang(lang) {
-    if (!this.languages.includes(lang) || lang === this.current) return false;
+    if (!this.languages.includes(lang)) return false;
+    if (lang === this.current) return true;
     this.current = lang;
     try { localStorage.setItem('graph-editor-lang', lang); } catch {}
     this.applyAll();
@@ -165,7 +176,12 @@ const I18N: I18nService = {
         const value = source[key];
         const entry = dict[key];
         if (entry) entry[lang] = value;
-        else dict[key] = { en: value, ru: value };
+        else {
+          // Ключа нет в i18n-base.ts: без предупреждения опечатка в имени
+          // ключа молча превратилась бы в англо-русский fallback.
+          console.warn(`i18n: key "${key}" from locale "${lang}" is missing from i18n-base.ts`);
+          dict[key] = { en: value, ru: value };
+        }
       }
     };
     attach(this.strings, locale.strings);

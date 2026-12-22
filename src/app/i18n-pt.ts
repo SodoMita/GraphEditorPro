@@ -1,5 +1,4 @@
 // pt UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs pt
 I18N.registerLocale('pt', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('pt', {
     'help_edge': '<b>Aresta:</b> escolha o modo Aresta e arraste de um nó de origem até um nó de destino. Em telas táteis, toque em um nó de origem e depois toque em um nó de destino.',
     'help_move_nodes': '<b>Mover nós:</b> escolha os modos Selecionar ou Nó e arraste os nós.',
     'help_gizmo': '<b>Gizmo de transformação:</b> com nós selecionados no modo Selecionar, use a linha de gizmo (teclas <span class="kbd">1</span>–<span class="kbd">4</span>) para mover, girar, escalar ou esticar em retângulo as <i>posições</i> dos nós selecionados — tamanhos e estilos dos nós nunca mudam. Arraste o ponto de pivô em Girar/Escalar para mover o centro de rotação (o clique duplo redefinir). <span class="kbd">Shift</span> ajusta a rotação a 15° e trava as proporções de escala e retângulo; <span class="kbd">Alt</span> estica o retângulo a partir do seu centro; <span class="kbd">Esc</span> cancela um arrasto de gizmo. As setas ajustam a seleção (Shift = passo maior; passo de grade se o ajuste estiver ativado). A tecla <span class="kbd">G</span> mostra ou oculta o gizmo.',
-    'help_move_canvas': '<b>Mover o canvas:</b> escolha o modo Mover, mantenha <span class="kbd">Space</span> pressionado ou arraste com <span class="kbd">RMB</span>/<span class="kbd">MMB</span> em qualquer modo. Em telas táteis, belixe para zoom e deslocamento.',
+    'help_move_canvas': '<b>Mover o canvas:</b> escolha o modo Mover, mantenha <span class="kbd">Espaço</span> pressionado ou arraste com <span class="kbd">botão direito</span>/<span class="kbd">botão do meio</span> em qualquer modo. Em telas táteis, belixe para zoom e deslocamento.',
     'help_center_edge': '<b>Centrar em uma aresta:</b> no modo Mover, clique em uma aresta — a visualização centra na extremidade mais distante do centro atual da visualização.',
     'help_adjust_numbers': '<b>Ajustar números:</b> passe o cursor sobre qualquer campo numérico com uma alça ⇆ e arraste horizontalmente para mudar o valor (Shift = fino). Digite diretamente para inserir um valor exato.',
     'help_matrix_editing': '<b>Edição de matriz:</b> clique uma vez em uma célula para selecioná-la sem acionar o teclado; clique de novo para editá-la. Assim você pode selecionar no celular sem que o teclado na tela apareça.',

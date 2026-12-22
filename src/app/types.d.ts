@@ -124,6 +124,11 @@ interface I18nService {
   dynamic: Record<string, Translation>;
   nouns: Record<string, Record<string, readonly string[]>>;
   current: string;
+  /** doc_title applied last time and the one before it: while the document
+   *  title equals either, it is still the default placeholder and follows a
+   *  language switch instead of a hardcoded translation list. */
+  lastDocTitle: string;
+  prevDocTitle: string;
   /** Supported language codes in toggle order. */
   languages: string[];
   /** Self-name of each language, for the switch toast and the selector. */
@@ -135,7 +140,7 @@ interface I18nService {
   t(key: string, params?: Record<string, unknown>): string;
   plural(count: unknown, forms: readonly string[]): string;
   applyAll(): void;
-  /** Switch to a supported language code; false when unsupported or already current. */
+  /** Switch to a supported language code; false when unsupported, true when applied or already current. */
   setLang(lang: string): boolean;
   toggle(): void;
   load(): void;

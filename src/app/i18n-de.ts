@@ -1,5 +1,4 @@
 // de UI translations for Graph Editor Pro (all 715 dictionary keys).
-// Regenerate from the TSV with: node /home/user/i18n-work/build-locales.mjs de
 I18N.registerLocale('de', {
   strings: {
     'brand_name': 'Graph Editor Pro',
@@ -415,7 +414,7 @@ I18N.registerLocale('de', {
     'help_edge': '<b>Kante:</b> Kantenmodus wählen, dann von einem Quellknoten zu einem Zielknoten ziehen. Auf Touchscreens einen Quellknoten antippen, dann einen Zielknoten antippen.',
     'help_move_nodes': '<b>Knoten verschieben:</b> Auswählen- oder Knotenmodus wählen und Knoten ziehen.',
     'help_gizmo': '<b>Transformations-Gizmo:</b> mit ausgewählten Knoten im Auswählen-Modus die Gizmoreihe (Tasten <span class="kbd">1</span>–<span class="kbd">4</span>) verwenden, um die <i>Positionen</i> der ausgewählten Knoten zu verschieben, zu drehen, zu skalieren oder rechtseckig zu strecken — Knotengrößen und -stile ändern sich nie. Den Drehpunkt in Drehen/Skalieren ziehen, um die Drehmitte zu verschieben (Doppelklick setzt zurück). <span class="kbd">Shift</span> rastet die Drehung auf 15° ein und sperrt Skalierungs- und Rechteck-Proportionen; <span class="kbd">Alt</span> streckt das Rechteck aus seiner Mitte; <span class="kbd">Esc</span> bricht einen Gizmo-Zug ab. Pfeiltasten verschieben die Auswahl leicht (Shift = größerer Schritt; Rasterschritt, wenn Einrasten aktiv ist). Taste <span class="kbd">G</span> zeigt oder verbirgt das Gizmo.',
-    'help_move_canvas': '<b>Leinwand verschieben:</b> Verschieben-Modus wählen, <span class="kbd">Space</span> gedrückt halten oder mit <span class="kbd">RMB</span>/<span class="kbd">MMB</span> in jedem Modus ziehen. Auf Touchscreens zusammenziehen, um zu zoomen und zu verschieben.',
+    'help_move_canvas': '<b>Leinwand verschieben:</b> Verschieben-Modus wählen, <span class="kbd">Leertaste</span> gedrückt halten oder mit <span class="kbd">rechte Maustaste</span>/<span class="kbd">mittlere Maustaste</span> in jedem Modus ziehen. Auf Touchscreens zusammenziehen, um zu zoomen und zu verschieben.',
     'help_center_edge': '<b>Auf Kante zentrieren:</b> im Verschieben-Modus auf eine Kante klicken — die Ansicht zentriert sich auf den Endpunkt, der weiter vom aktuellen Ansichtszentrum entfernt ist.',
     'help_adjust_numbers': '<b>Zahlen anpassen:</b> über ein beliebiges Zahlenfeld mit ⇆-Griff fahren und horizontal ziehen, um den Wert zu ändern (Shift = fein). Direkt tippen, um einen exakten Wert einzugeben.',
     'help_matrix_editing': '<b>Matrix bearbeiten:</b> einmal auf eine Zelle klicken, um sie auszuwählen, ohne die Tastatur auszulösen; erneut klicken, um zu bearbeiten. So kannst du auf Mobilgeräten auswählen, ohne dass die Bildschirmtastatur erscheint.',

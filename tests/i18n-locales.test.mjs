@@ -260,6 +260,10 @@ test('help paragraphs keep their HTML markup in every new language', async () =>
     assert.ok(node.innerHTML.includes('</b>'), `${lang} help_node closes <b>`);
     const canvas = document.querySelector('[data-i18n-html="help_move_canvas"]');
     assert.ok(canvas.innerHTML.includes('class="kbd"'), `${lang} help_move_canvas keeps kbd chips`);
+    // Audit fix: the mouse/keyboard chips must be localised, not English.
+    for (const token of ['>Space<', '>RMB<', '>MMB<']) {
+      assert.ok(!canvas.innerHTML.includes(token), `${lang} chip ${token} is localised`);
+    }
     const helpPanel = document.querySelector('#panel-help');
     assert.ok(helpPanel, 'help panel exists');
     assert.ok(!helpPanel.innerHTML.includes('<script'), `${lang} help panel has no <script>`);
