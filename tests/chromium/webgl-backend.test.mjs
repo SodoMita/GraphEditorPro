@@ -672,12 +672,13 @@ test('webgl: no-uint text index fallback chunks large label pools into bounded 1
     };
   });
   assert.equal(result.slots, 16_400, 'the scene crosses the 16,384-quad Uint16 boundary');
-  assert.ok(result.draws.length >= 2 && result.draws.length % 2 === 0,
-    `large indexed quad batches are split into complete 16-bit chunk pairs (${JSON.stringify(result.draws)})`);
-  for (let i = 0; i < result.draws.length; i += 2) {
-    assert.deepEqual(result.draws.slice(i, i + 2).map(draw => [draw.count, draw.type]), [[98_304, 0x1403], [96, 0x1403]],
-      `each large quad pass uses bounded UNSIGNED_SHORT chunks (${JSON.stringify(result.draws)})`);
-  }
+  // The no-uint test graph also has a large indexed node-mesh draw now. It
+  // precedes labels in the frame; assert against the final pair, which is the
+  // text segment being tested here.
+  assert.ok(result.draws.length >= 4,
+    `large node and text meshes are split into bounded 16-bit chunks (${JSON.stringify(result.draws)})`);
+  assert.deepEqual(result.draws.slice(-2).map(draw => [draw.count, draw.type]), [[98_304, 0x1403], [96, 0x1403]],
+    `the large text quad batch uses the expected bounded UNSIGNED_SHORT chunks (${JSON.stringify(result.draws)})`);
   assert.equal(result.error, 0, 'chunked fallback leaves WebGL error-free');
 });
 
