@@ -403,7 +403,12 @@
     });
     $('#btnClear').addEventListener('click', async () => { if(!state.nodes.length && !state.edges.length) return; if(await uiConfirm(I18N.t('clear_entire'), {danger: true, confirmLabel: I18N.t('clear')})){ state.nodes=[]; state.edges=[]; state.selected=null; state.selection={nodes: [], edges: []}; state.nextNode=1; state.nextEdge=1; resetEdgeListPagination(); pushHistory('clear'); queueRender(true, true); } });
     $('#btnSample').addEventListener('click', () => { closePanels(); addSample(); });
-    $('#btnLang').addEventListener('click', () => { I18N.toggle(); toast(I18N.t('language_switched')); });
+    $('#btnLang').addEventListener('click', () => { I18N.toggle(); toast(I18N.t('language_switched', {lang: I18N.langNames[I18N.current] || I18N.current})); });
+    $('#langSelect').addEventListener('change', e => {
+      const select = e.target as HTMLSelectElement;
+      if (I18N.setLang(select.value)) toast(I18N.t('language_switched', {lang: I18N.langNames[I18N.current] || I18N.current}));
+      else select.value = I18N.current;
+    });
     $('#btnZoomIn').addEventListener('click', () => { const r=canvasViewportRect(null, true); zoomAt(.82, r.left+r.width/2, r.top+r.height/2); });
     $('#btnZoomOut').addEventListener('click', () => { const r=canvasViewportRect(null, true); zoomAt(1.22, r.left+r.width/2, r.top+r.height/2); });
     $('#btnZoomReset').addEventListener('click', resetZoom); $('#btnFit').addEventListener('click', fitView);
