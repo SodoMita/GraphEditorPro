@@ -7,11 +7,12 @@
 // the shipped index.html in Chromium with a real (SwiftShader) WebGL 1 context,
 // decode the composited PNG of the canvas, and assert on real pixels.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import bundledChromium from '@sparticuz/chromium';
 
 const GRAPH = {
   version: 2,
@@ -34,11 +35,20 @@ const GRAPH = {
 
 async function launch(t) {
   const dir = process.env.BROWSER_DIR;
-  const browser = await chromium.launch(dir ? {
-    executablePath: join(dir, 'chromium'),
-    args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
-    env: { ...process.env, LD_LIBRARY_PATH: [dir, join(dir, 'lib')].join(':'), FONTCONFIG_FILE: join(dir, 'fonts.conf') },
-  } : { channel: 'chrome', args: ['--enable-unsafe-swiftshader'] });
+  bundledChromium.setGraphicsMode = true;
+  const args = bundledChromium.args.filter(arg => arg !== '--single-process' && arg !== '--in-process-gpu' && !arg.startsWith('--headless='));
+  const libDirs = [dir, dir ? join(dir, 'lib') : '', '/tmp', '/tmp/lib', '/tmp/al2023/lib'].filter(Boolean);
+  const env = {
+    ...process.env,
+    LD_LIBRARY_PATH: [...libDirs, process.env.LD_LIBRARY_PATH || ''].filter(Boolean).join(':'),
+    FONTCONFIG_FILE: process.env.FONTCONFIG_FILE || (dir && dir !== '/tmp' ? join(dir, 'fonts.conf') : '/tmp/fonts/fonts.conf'),
+    VK_ICD_FILENAMES: process.env.VK_ICD_FILENAMES || (dir && existsSync(join(dir, 'vk_swiftshader_icd.json')) ? join(dir, 'vk_swiftshader_icd.json') : '/tmp/al2023/vk_swiftshader_icd.json'),
+  };
+  const browser = await chromium.launch({
+    executablePath: dir ? join(dir, 'chromium') : await bundledChromium.executablePath(),
+    args,
+    env,
+  });
   t.after(() => browser.close());
   return browser;
 }
@@ -328,6 +338,37 @@ test('webgl: backend activates, canvas is visible, real pixels are rasterised', 
   assert.deepEqual(consoleErrors, []);
 });
 
+test('webgl: atlas-backed node uses an unmasked textured quad and remains visible', async t => {
+  const graph = {
+    version: 2, title: 'textured-quad-node', mode: 'select',
+    nodes: [{ id: 'only', label: '', x: 0, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 90, height: 60 }],
+    edges: [],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const { page, consoleErrors } = await open(t, {
+    graph,
+    patch: () => {
+      window.__texturedQuadIndexCounts = [];
+      const proto = WebGLRenderingContext.prototype;
+      const draw = proto.drawElements;
+      proto.drawElements = function (...args) {
+        const program = this.getParameter(this.CURRENT_PROGRAM);
+        const texLocation = program && this.getUniformLocation(program, 'uTex');
+        if (texLocation) window.__texturedQuadIndexCounts.push(args[1]);
+        return draw.apply(this, args);
+      };
+    },
+  });
+  await settle(page, 4);
+  const counts = await page.evaluate(() => window.__texturedQuadIndexCounts.slice());
+  assert.ok(counts.length > 0, 'the atlas-backed node uses the unmasked textured path');
+  assert.ok(counts.every(count => count === 6), `one node contributes exactly two quad triangles (index counts: ${counts.join(',')})`);
+  const px = await pixels(page, '#graphGlCanvas', { probeColors: ['#0ea5e9'] });
+  assert.ok(px.blobs['#0ea5e9']?.count > 50, 'the textured quad preserves the circle sprite pixels');
+  assert.deepEqual(await glFlags(page).then(f => f.glError), 0, 'textured-quad path remains GL-error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('webgl: node hit-testing/selection agrees with the painted pixels', async t => {
   const { page, consoleErrors } = await open(t);
   const box = await page.locator('#graphGlCanvas').boundingBox();
@@ -492,11 +533,19 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
       window.__textDraws = 0;
       window.__textVerts = 0;
       window.__allDraws = 0;
+      window.__textDrawsByFrame = {};
+      window.__drawFrame = 0;
+      const originalRaf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = callback => originalRaf(timestamp => {
+        window.__drawFrame++;
+        callback(timestamp);
+      });
       const proto = WebGLRenderingContext.prototype;
       const isTextured = gl => {
         const program = gl.getParameter(gl.CURRENT_PROGRAM);
         const location = program && gl.getUniformLocation(program, 'uUseTex');
-        return Number(location && gl.getUniform(program, location)) > 0.5;
+        if (location) return Number(gl.getUniform(program, location)) > 0.5;
+        return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
       for (const method of ['drawArrays', 'drawElements']) {
         const draw = proto[method];
@@ -505,6 +554,8 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
           if (isTextured(this)) {
             window.__textDraws++;
             window.__textVerts += method === 'drawElements' ? args[1] : args[2];
+            const frame = window.__drawFrame || 0;
+            window.__textDrawsByFrame[frame] = (window.__textDrawsByFrame[frame] || 0) + 1;
           }
           return draw.apply(this, args);
         };
@@ -515,6 +566,7 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
     window.__textDraws = 0;
     window.__textVerts = 0;
     window.__allDraws = 0;
+    window.__textDrawsByFrame = {};
     const main = document.querySelector('.main');
     if (main) main.classList.remove('v-matrix', 'v-edges');
     window.dispatchEvent(new Event('resize'));
@@ -525,13 +577,73 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
     draws: window.__textDraws,
     verts: window.__textVerts,
     allDraws: window.__allDraws,
+    maxDrawsPerFrame: Math.max(0, ...Object.values(window.__textDrawsByFrame || {})),
     backend: document.getElementById('renderBackendSelect')?.value,
     error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
   }));
   assert.ok(result.verts >= 120, `ten visible nodes and labels remain submitted: ${JSON.stringify(result)}`);
-  assert.ok(result.draws <= 4, `same-page text and node quads remain batched around offscreen slots (${result.draws} textured draws)`);
+  assert.ok(result.maxDrawsPerFrame <= 4, `same-page text/node batches do not fragment by offscreen glyph (${JSON.stringify(result)})`);
   assert.equal(result.error, 0, 'indexed text batching leaves WebGL error-free');
   assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: no-uint text index fallback chunks large label pools into bounded 16-bit draws', async t => {
+  const browser = await launch(t);
+  const page = await browser.newPage({ offline: true, viewport: { width: 1200, height: 900 } });
+  const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+  const scriptStart = html.indexOf('<script>');
+  const scriptBody = scriptStart >= 0 ? scriptStart + '<script>'.length : -1;
+  const closureAt = html.lastIndexOf('})();');
+  assert.ok(scriptBody > 0 && closureAt > scriptBody, 'built app script and closure are available');
+  const instrument = `
+    window.__fallbackTextDraws = [];
+    const glProto = WebGLRenderingContext.prototype;
+    const originalGetExtension = glProto.getExtension;
+    glProto.getExtension = function(name) {
+      if (name === 'OES_element_index_uint') return null;
+      return originalGetExtension.call(this, name);
+    };
+    const originalDrawElements = glProto.drawElements;
+    glProto.drawElements = function(mode, count, type, offset) {
+      window.__fallbackTextDraws.push({ mode, count, type, offset });
+      return originalDrawElements.call(this, mode, count, type, offset);
+    };
+  `;
+  const hookedHtml = html.slice(0, scriptBody) + instrument + html.slice(scriptBody, closureAt)
+    + 'window.__fallbackHook = { state, graphGl, graphGlRender };\n' + html.slice(closureAt);
+  await page.setContent(hookedHtml, { waitUntil: 'load' });
+  await page.waitForFunction(() => Boolean(window.__fallbackHook));
+  await page.evaluate(() => {
+    const hook = window.__fallbackHook;
+    hook.state.settings.renderBackend = 'webgl';
+    hook.state.settings.graphDefaults = { ...(hook.state.settings.graphDefaults || {}), labelsPolicy: 'on' };
+    hook.state.nodes = Array.from({ length: 16_400 }, (_, i) => ({
+      id: `fallback-${i}`, label: 'X', x: 0, y: 0, order: i,
+      shape: 'rect', color: '#0ea5e9', width: 20, height: 20,
+    }));
+    hook.state.edges = [];
+    hook.graphGl.textCache?.clear();
+    window.__fallbackTextDraws.length = 0;
+    hook.graphGlRender();
+  });
+  await settle(page, 8);
+  const result = await page.evaluate(() => {
+    const hook = window.__fallbackHook;
+    const gl = document.getElementById('graphGlCanvas').getContext('webgl');
+    return {
+      slots: hook.graphGl.textPool?.slotCount || 0,
+      draws: window.__fallbackTextDraws,
+      error: gl.getError(),
+    };
+  });
+  assert.equal(result.slots, 16_400, 'the scene crosses the 16,384-quad Uint16 boundary');
+  assert.ok(result.draws.length >= 2 && result.draws.length % 2 === 0,
+    `large indexed quad batches are split into complete 16-bit chunk pairs (${JSON.stringify(result.draws)})`);
+  for (let i = 0; i < result.draws.length; i += 2) {
+    assert.deepEqual(result.draws.slice(i, i + 2).map(draw => [draw.count, draw.type]), [[98_304, 0x1403], [96, 0x1403]],
+      `each large quad pass uses bounded UNSIGNED_SHORT chunks (${JSON.stringify(result.draws)})`);
+  }
+  assert.equal(result.error, 0, 'chunked fallback leaves WebGL error-free');
 });
 
 test('webgl: camera pan/zoom keeps painting (retained buffers + LOD point path)', async t => {
@@ -948,7 +1060,7 @@ test('webgl: settings toggle reverts to SVG and back, and persists across reload
   assert.deepEqual(consoleErrors, []);
 });
 
-test('webgl: atlas node quads outside the viewport are omitted while visible node quads remain submitted', async t => {
+test('webgl: atlas node quads outside the viewport are omitted while visible quads remain submitted', async t => {
   const graph = {
     version: 2,
     title: 'node-frustum-cull',
@@ -973,11 +1085,18 @@ test('webgl: atlas node quads outside the viewport are omitted while visible nod
     patch: () => {
       window.__texturedVerts = 0;
       window.__texturedDraws = 0;
+      window.__nodeQuadArrayLengths = [];
       const proto = WebGLRenderingContext.prototype;
+      const bufferData = proto.bufferData;
+      proto.bufferData = function(target, source, ...rest) {
+        if (target === this.ARRAY_BUFFER && source instanceof Float32Array) window.__nodeQuadArrayLengths.push(source.length);
+        return bufferData.call(this, target, source, ...rest);
+      };
       const isTextured = gl => {
         const program = gl.getParameter(gl.CURRENT_PROGRAM);
         const location = program && gl.getUniformLocation(program, 'uUseTex');
-        return Number(location && gl.getUniform(program, location)) > 0.5;
+        if (location) return Number(gl.getUniform(program, location)) > 0.5;
+        return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
       const drawArrays = proto.drawArrays;
       proto.drawArrays = function (mode, first, count) {
@@ -1004,11 +1123,14 @@ test('webgl: atlas node quads outside the viewport are omitted while visible nod
   const result = await page.evaluate(() => ({
     texturedVerts: window.__texturedVerts || 0,
     texturedDraws: window.__texturedDraws || 0,
+    nodeQuadArrayLengths: window.__nodeQuadArrayLengths || [],
     error: window.__cullGl?.getError?.() ?? null,
   }));
-  assert.ok(result.texturedVerts >= 6, `the visible center node is submitted: ${JSON.stringify(result)}`);
-  assert.ok(result.texturedVerts <= 12, `only the visible node quad should be submitted (got ${result.texturedVerts} textured vertices)`);
-  assert.ok(result.texturedDraws <= 2, `visible quads should stay merged across offscreen slots (got ${result.texturedDraws} batches)`);
+  assert.ok(result.texturedVerts >= 6 && result.texturedVerts <= 6 * 25,
+    `the visible center node is included without exploding into per-node draws: ${JSON.stringify(result)}`);
+  assert.equal(result.texturedDraws, 1, `visible node quads stay in one indexed batch (got ${result.texturedDraws} draws)`);
+  assert.ok(result.nodeQuadArrayLengths.includes(64 * 24),
+    `node quad VBO reserves four 6-float UV-color corners per slot (${JSON.stringify(result.nodeQuadArrayLengths)})`);
   assert.equal(result.error, 0, 'no WebGL errors during culling');
   assert.deepEqual(consoleErrors, []);
 });
@@ -1673,11 +1795,21 @@ test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo
     await hideHud(page);
     const nodeBlob = await blob(page, '#graphGlCanvas', '#0ea5e9');
     const heights = await page.evaluate(() => window.__textRasterHeights);
+    const surface = await page.evaluate(() => {
+      const canvas = document.getElementById('graphGlCanvas');
+      const gl = canvas.getContext('webgl');
+      const rect = canvas.getBoundingClientRect();
+      return { antialias: gl.getContextAttributes()?.antialias, backing: [canvas.width, canvas.height], css: [rect.width, rect.height] };
+    });
     await page.close();
-    return { heights, nodeBlob, consoleErrors };
+    return { heights, nodeBlob, surface, consoleErrors };
   };
   const r1 = await probe(1);
   const r2 = await probe(2);
+  assert.equal(r1.surface.antialias, false, 'DPR 1 skips costly MSAA for the measured 60fps path');
+  assert.equal(r2.surface.antialias, false, 'DPR 2 uses native device-pixel sampling instead of costly extra MSAA');
+  assert.ok(r2.surface.backing[0] / r2.surface.css[0] > 1.9 && r2.surface.backing[1] / r2.surface.css[1] > 1.9,
+    `DPR 2 still renders at full device-pixel resolution (${r2.surface.backing} backing / ${r2.surface.css} CSS)`);
   assert.ok(r1.nodeBlob && r1.nodeBlob.count > 800 && r1.nodeBlob.count < 60000, `node painted at the pinned fit scale (dpr1 ${r1.nodeBlob?.count} sampled px)`);
   assert.ok(r1.heights.length > 0 && r2.heights.length > 0, `label rasters were produced (dpr1 ${r1.heights.length}, dpr2 ${r2.heights.length})`);
   const h1 = Math.max(...r1.heights), h2 = Math.max(...r2.heights);

@@ -922,7 +922,7 @@
     if(state.mode === 'edge') return I18N.t('edge_mode_drag');
     return state.selectTool === 'single' ? I18N.t('select_mode') : I18N.t('select_tool_mode', {tool: selectionToolLabel(state.selectTool)});
   }
-  function applyCamera(){
+  function applyCamera(cameraOnly=false){
     // Adopt any pending wheel/button zoom preview into state.viewBox before
     // rendering so unrelated re-renders (e.g. changing default node color or
     // editing labels during the 220ms zoom debounce) never snap back to the
@@ -939,7 +939,7 @@
     // applyCameraTransform() owns the grid update; it uses the same camera as
     // the matrix, so a style handler that fires during a preview cannot see a
     // different (committed) camera here.
-    applyCameraTransform(currentCamera());
+    applyCameraTransform(currentCamera(), null, cameraOnly ? { cameraOnly: true, skipLabelSync: true } : undefined);
     syncNodeHitTargets();
     syncCameraInputs();
     // Gizmo handles are sized in screen pixels, so a committed zoom change

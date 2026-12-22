@@ -1308,7 +1308,9 @@
     const preview = boundedCamera(zoomPreview.preview);
     cancelZoomPreview();
     state.viewBox = {...preview};
-    applyCamera();
+    // The preview already drew this camera. Commit state without rebuilding
+    // retained WebGL meshes, atlases, or text textures.
+    applyCamera(true);
     saveSoon();
   }
   function flushZoomPreview(){ if(zoomPreview) commitZoomPreview(); }
