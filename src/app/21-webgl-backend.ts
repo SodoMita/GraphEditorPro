@@ -94,6 +94,7 @@
 
   // --- Minimal WebGL 2D renderer for graph canvas ---
   type GlProg = { prog: WebGLProgram; aPos: number; aColorUv: number; aUv: number; solidOnly: boolean; uClip: WebGLUniformLocation | null; uUseTex: WebGLUniformLocation | null; uTex: WebGLUniformLocation | null; uPalette: WebGLUniformLocation | null; uPaletteSize: WebGLUniformLocation | null; uPointSize: WebGLUniformLocation | null; };
+  type GlTextBatchProg = { prog: WebGLProgram; aPos: number; aUv: number; aTextureIndex: number; uClip: WebGLUniformLocation | null; uTextures: Array<WebGLUniformLocation | null>; };
 
   function glCreateShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader {
     const sh = gl.createShader(type);
@@ -180,6 +181,43 @@
       uPalette: gl.getUniformLocation(prog, 'uPalette'),
       uPaletteSize: gl.getUniformLocation(prog, 'uPaletteInvHeight'),
       uPointSize: gl.getUniformLocation(prog, 'uPointSize'),
+    };
+  }
+
+  function makeGraphGlTextBatchProgram(gl: WebGLRenderingContext): GlTextBatchProg {
+    const vs = `
+      attribute vec2 aPos;
+      attribute vec2 aUv;
+      attribute float aTextureIndex;
+      uniform vec4 uClip;
+      varying vec2 vUv;
+      varying float vTextureIndex;
+      void main(){
+        vec2 c = vec2(aPos.x * uClip.x + uClip.z, aPos.y * uClip.y + uClip.w);
+        gl_Position = vec4(c, 0.0, 1.0);
+        vUv = aUv;
+        vTextureIndex = aTextureIndex;
+      }`;
+    const fs = `
+      precision mediump float;
+      varying vec2 vUv;
+      varying float vTextureIndex;
+      uniform sampler2D uTex0;
+      uniform sampler2D uTex1;
+      uniform sampler2D uTex2;
+      void main(){
+        if (vTextureIndex < 0.5) gl_FragColor = texture2D(uTex0, vUv);
+        else if (vTextureIndex < 1.5) gl_FragColor = texture2D(uTex1, vUv);
+        else gl_FragColor = texture2D(uTex2, vUv);
+      }`;
+    const prog = glCreateProgram(gl, vs, fs);
+    return {
+      prog,
+      aPos: gl.getAttribLocation(prog, 'aPos'),
+      aUv: gl.getAttribLocation(prog, 'aUv'),
+      aTextureIndex: gl.getAttribLocation(prog, 'aTextureIndex'),
+      uClip: gl.getUniformLocation(prog, 'uClip'),
+      uTextures: ['uTex0', 'uTex1', 'uTex2'].map(name => gl.getUniformLocation(prog, name)),
     };
   }
 
@@ -2127,6 +2165,13 @@
     gl: WebGLRenderingContext | null;
     prog: GlProg | null;
     solidProg: GlProg | null;
+    textBatchProg: GlTextBatchProg | null;
+    textBatchTextureBuffer: WebGLBuffer | null;
+    textBatchTextureData: Float32Array | null;
+    textBatchTextureSignature: string;
+    textBatchTexturesOpaque: boolean;
+    textBatchTextures: WebGLTexture[];
+    textBatchTextureUnits: number[];
     vbo: WebGLBuffer | null; // legacy/shared temp
     textCache: GlTextCache | null;
     textBuilder: GlMeshBuilder;
@@ -2160,7 +2205,9 @@
   const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; } = {
     opacityScanCalls: 0, opacityScanVertices: 0,
     indexScanCalls: 0, indexScanEntries: 0,
-    canvas: null, gl: null, prog: null, solidProg: null, vbo: null, textCache: null,
+    canvas: null, gl: null, prog: null, solidProg: null, textBatchProg: null,
+    textBatchTextureBuffer: null, textBatchTextureData: null, textBatchTextureSignature: '', textBatchTexturesOpaque: false, textBatchTextures: [], textBatchTextureUnits: [],
+    vbo: null, textCache: null,
     textBuilder: new GlMeshBuilder(1024, true), shapeBuilder: new GlMeshBuilder(1024, true),
     ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
     onLost: null, onRestored: null,
@@ -2201,6 +2248,7 @@
       try { if (graphGl.vbo) gl.deleteBuffer(graphGl.vbo); } catch {}
       try { if (graphGl.nodeQuadIndexBuffer) gl.deleteBuffer(graphGl.nodeQuadIndexBuffer); } catch {}
       try { if (graphGl.textIndexBuffer) gl.deleteBuffer(graphGl.textIndexBuffer); } catch {}
+      try { if (graphGl.textBatchTextureBuffer) gl.deleteBuffer(graphGl.textBatchTextureBuffer); } catch {}
       try { if ((graphGl as any).textIndex32Buffer) gl.deleteBuffer((graphGl as any).textIndex32Buffer); } catch {}
       const extra: any = (graphGl as any).textPlateSeg;
       for (const seg of [graphGl.gridSeg, graphGl.edgesSeg, graphGl.edgeSelSeg, graphGl.nodeSolidSeg, graphGl.overlaySeg, graphGl.nodeQuadSeg, graphGl.textSeg, extra].filter(Boolean)) {
@@ -2211,9 +2259,14 @@
       }
       try { if (graphGl.prog) gl.deleteProgram(graphGl.prog.prog); } catch {}
       try { if (graphGl.solidProg) gl.deleteProgram(graphGl.solidProg.prog); } catch {}
+      try { if (graphGl.textBatchProg) gl.deleteProgram(graphGl.textBatchProg.prog); } catch {}
     }
     shapeAtlas = null;
-    graphGl.gl = null; graphGl.prog = null; graphGl.solidProg = null; graphGl.vbo = null; graphGl.textCache = null;
+    graphGl.gl = null; graphGl.prog = null; graphGl.solidProg = null; graphGl.textBatchProg = null;
+    graphGl.textBatchTextureBuffer = null; graphGl.textBatchTextureData = null;
+    graphGl.textBatchTextureSignature = ''; graphGl.textBatchTexturesOpaque = false;
+    graphGl.textBatchTextures = []; graphGl.textBatchTextureUnits = [];
+    graphGl.vbo = null; graphGl.textCache = null;
     resetGlSeg(graphGl.gridSeg); resetGlSeg(graphGl.edgesSeg); resetGlSeg(graphGl.edgeSelSeg); resetGlSeg(graphGl.nodeSolidSeg); resetGlSeg(graphGl.overlaySeg); resetGlSeg(graphGl.textSeg);
     resetGlNodeQuadSeg(graphGl.nodeQuadSeg);
     graphGl.nodeQuadIndexBuffer = null;
@@ -2289,7 +2342,12 @@
     try {
       graphGl.prog = makeGraphGlProgram(gl);
       graphGl.solidProg = makeGraphGlProgram(gl, true);
+      graphGl.textBatchProg = makeGraphGlTextBatchProgram(gl);
+      const maxTextureUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 0;
+      graphGl.textBatchTextureUnits = [0, 1, 2].filter(unit => unit < maxTextureUnits);
       graphGl.vbo = gl.createBuffer();
+      graphGl.textBatchTextureBuffer = gl.createBuffer();
+      if (!graphGl.textBatchTextureBuffer) throw new Error('text batch texture-index buffer allocation');
       graphGl.nodeQuadIndexBuffer = gl.createBuffer();
       if (!graphGl.vbo || !graphGl.nodeQuadIndexBuffer) throw new Error('buffer allocation');
       // A static canonical quad index pattern is shared by node sprites and
@@ -2646,6 +2704,84 @@
       return;
     }
     gl.drawElements(mode >= 0 ? mode : gl.TRIANGLES, vertCount, elementType ?? gl.UNSIGNED_SHORT, elementOffset);
+  }
+
+  function glDrawTextMultiBatch(m: GraphCameraMapping, batches: Array<{ tex: WebGLTexture; startVert: number; vertCount: number }>): boolean {
+    const gl = graphGl.gl, seg = graphGl.textSeg, prog = graphGl.textBatchProg;
+    const vbo = seg.vbo, indexBuffer = graphGl.nodeQuadIndexBuffer, textureIndexBuffer = graphGl.textBatchTextureBuffer;
+    if (!gl || !prog || !vbo || !indexBuffer || !textureIndexBuffer || !seg.vertCount || seg.vertCount % 4 !== 0) return false;
+    const slotCount = seg.vertCount / 4;
+    // The canonical EBO uses four vertices per quad and 16-bit indices.
+    if (slotCount > MAX_INDEXED_QUAD_SLOTS || !batches.length) return false;
+    const textureUnits = graphGl.textBatchTextureUnits;
+    const textures: WebGLTexture[] = [];
+    const ranges: string[] = [];
+    let covered = 0;
+    for (const batch of batches) {
+      if (!batch.tex || batch.startVert !== covered || batch.vertCount <= 0) return false;
+      let textureIndex = textures.indexOf(batch.tex);
+      if (textureIndex < 0) { textureIndex = textures.length; textures.push(batch.tex); }
+      covered += batch.vertCount;
+      ranges.push(`${batch.startVert}:${batch.vertCount}:${textureIndex}`);
+    }
+    // Sparse text slots and very large/cullable batches retain the conservative
+    // per-texture path; the multi-sampler path is for dense, ordinary pages.
+    if (covered !== seg.vertCount || textures.length > 3 || textures.length > textureUnits.length) return false;
+    const poolVersion = Number((graphGl as any).textPool?.version) || 0;
+    const signature = `${poolVersion}|${ranges.join('|')}`;
+    const sameTextures = textures.length === graphGl.textBatchTextures.length
+      && textures.every((tex, i) => tex === graphGl.textBatchTextures[i]);
+    if (signature !== graphGl.textBatchTextureSignature || !sameTextures || graphGl.textBatchTextureData?.length !== seg.vertCount) {
+      const textureIndices = new Float32Array(seg.vertCount);
+      const textData = seg.data;
+      let allOpaque = Boolean(textData);
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i];
+        const textureIndex = textures.indexOf(batch.tex);
+        textureIndices.fill(textureIndex, batch.startVert, batch.startVert + batch.vertCount);
+        // The text cache stores premultiplied color in its atlas. The fast
+        // multi-sampler shader can output that texel directly only when the
+        // per-quad opacity is one; transparent text uses the palette shader.
+        if (allOpaque && textData) {
+          const end = batch.startVert + batch.vertCount;
+          for (let vertex = batch.startVert; vertex < end; vertex += 4) {
+            const off = vertex * GL_VERTEX_FLOATS;
+            const colorIndex = Math.floor(textData[off + 2] * 256) + Math.floor(textData[off + 3] * 256) * 256;
+            if (glPaletteBytes[colorIndex * 4 + 3] !== 255) { allOpaque = false; break; }
+          }
+        }
+      }
+      graphGl.textBatchTextureData = textureIndices;
+      graphGl.textBatchTextureSignature = signature;
+      graphGl.textBatchTexturesOpaque = allOpaque;
+      graphGl.textBatchTextures = textures.slice();
+      if (allOpaque) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, textureIndexBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, textureIndices, gl.STATIC_DRAW);
+      }
+    }
+    if (!graphGl.textBatchTexturesOpaque) return false;
+    gl.useProgram(prog.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const stride = GL_VERTEX_FLOATS * 4;
+    gl.enableVertexAttribArray(prog.aPos);
+    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(prog.aUv);
+    gl.vertexAttribPointer(prog.aUv, 2, gl.FLOAT, false, stride, 4 * 4);
+    gl.bindBuffer(gl.ARRAY_BUFFER, textureIndexBuffer);
+    gl.enableVertexAttribArray(prog.aTextureIndex);
+    gl.vertexAttribPointer(prog.aTextureIndex, 1, gl.FLOAT, false, 4, 0);
+    const u = clipUniformForVertexRange(m);
+    gl.uniform4f(prog.uClip, u.sx, u.sy, u.tx, u.ty);
+    for (let i = 0; i < prog.uTextures.length; i++) {
+      const unit = textureUnits[i] ?? textureUnits[0];
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, textures[i] || textures[0]);
+      gl.uniform1i(prog.uTextures[i], unit);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+    gl.drawElements(gl.TRIANGLES, slotCount * 6, gl.UNSIGNED_SHORT, 0);
+    return true;
   }
 
   function glDrawMeshSeg(gl: WebGLRenderingContext, prog: GlProg, seg: GlBufSeg, m: GraphCameraMapping, mode: number = gl.TRIANGLES, useTex = false, tex: WebGLTexture | null = null, firstIndex = 0, requestedCount?: number, pointSize = 1): void {
@@ -3341,28 +3477,33 @@
         const textData = graphGl.textSeg.data;
         const graphDefaults = state.settings?.graphDefaults || {};
         const wantsLabelCulling = graphDefaults.labelOcclusionCulling !== false;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-        for (const batch of graphGl.lastTextBatches) {
-          let slot = batch.startVert / 4;
-          const endSlot = slot + batch.vertCount / 4;
-          // Per-glyph culling can fragment one texture batch into many tiny
-          // draws when visible/offscreen labels interleave. For ordinary-sized
-          // pages, submit the indexed batch and let viewport clipping discard
-          // fragments; reserve CPU culling for large batches where it pays off.
-          const cullThisBatch = wantsLabelCulling && Boolean(textData)
-            && (endSlot - slot) > 512;
-          while (slot < endSlot) {
-            if (cullThisBatch && textData && !glQuadSlotVisible(textData, slot, m)) { slot++; continue; }
-            const chunkStart = Math.floor(slot / chunkSlots) * chunkSlots;
-            const chunkEnd = Math.min(endSlot, chunkStart + chunkSlots);
-            const runStart = slot;
-            let runEnd = slot + 1;
-            while (runEnd < chunkEnd && (!cullThisBatch || !textData || glQuadSlotVisible(textData, runEnd, m))) runEnd++;
-            currentSegKey = 'text';
-            glDrawPrepared(gl, prog, graphGl.textSeg.vbo, (runEnd - runStart) * 6, m, true, batch.tex,
-              chunkStart * 4, gl.TRIANGLES, 1,
-              (runStart - chunkStart) * 6 * Uint16Array.BYTES_PER_ELEMENT, gl.UNSIGNED_SHORT);
-            slot = runEnd;
+        const canBatchText = !wantsLabelCulling || !textData
+          || !graphGl.lastTextBatches.some(batch => batch.vertCount / 4 > 512);
+        currentSegKey = 'text';
+        if (!(canBatchText && glDrawTextMultiBatch(m, graphGl.lastTextBatches))) {
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+          for (const batch of graphGl.lastTextBatches) {
+            let slot = batch.startVert / 4;
+            const endSlot = slot + batch.vertCount / 4;
+            // Per-glyph culling can fragment one texture batch into many tiny
+            // draws when visible/offscreen labels interleave. For ordinary-sized
+            // pages, submit the indexed batch and let viewport clipping discard
+            // fragments; reserve CPU culling for large batches where it pays off.
+            const cullThisBatch = wantsLabelCulling && Boolean(textData)
+              && (endSlot - slot) > 512;
+            while (slot < endSlot) {
+              if (cullThisBatch && textData && !glQuadSlotVisible(textData, slot, m)) { slot++; continue; }
+              const chunkStart = Math.floor(slot / chunkSlots) * chunkSlots;
+              const chunkEnd = Math.min(endSlot, chunkStart + chunkSlots);
+              const runStart = slot;
+              let runEnd = slot + 1;
+              while (runEnd < chunkEnd && (!cullThisBatch || !textData || glQuadSlotVisible(textData, runEnd, m))) runEnd++;
+              currentSegKey = 'text';
+              glDrawPrepared(gl, prog, graphGl.textSeg.vbo, (runEnd - runStart) * 6, m, true, batch.tex,
+                chunkStart * 4, gl.TRIANGLES, 1,
+                (runStart - chunkStart) * 6 * Uint16Array.BYTES_PER_ELEMENT, gl.UNSIGNED_SHORT);
+              slot = runEnd;
+            }
           }
         }
       }
