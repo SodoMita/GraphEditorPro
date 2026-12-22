@@ -2244,7 +2244,7 @@
   function makeGlSeg(): GlBufSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', opaqueCacheDirty:true, opaqueCacheKnown:false, opaqueCacheValue:false, indexMaxDirty:true, indexMaxKnown:false, indexMaxCache:0 }; }
   function makeGlNodeQuadSeg(): GlNodeQuadSeg { return { vbo:null, data:null, gpuBytes:0, vertCount:0, key:'', nodeSlot:new Map(), slots:0, itemCount:0 }; }
 
-  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; nodeMixBatches: Array<{tex:WebGLTexture|null; startVert:number; vertCount:number}>; nodeMixNodeMeta: Array<{id:string; startVert:number; vertCount:number; tex:WebGLTexture|null}>; nodeMixDirty:boolean; nodeMixDirtyIds:Set<string>; } = {
+  const graphGl: GraphGlRenderer & { lastSceneKey:string; lastCameraKey:string; lastZoomKey:string; lastQuadTexBySlot: Array<WebGLTexture|null>; lastQuadVisibleBySlot: Uint8Array|null; lastNodeCount:number; lastQuadSlotCount:number; lastTextBatches: Array<{tex:WebGLTexture; startVert:number; vertCount:number; opaque?:boolean}>; nodeMixBatches: Array<{tex:WebGLTexture|null; startIndex:number; indexCount:number}>; nodeMixNodeMeta: Array<{id:string; startVert:number; vertexCount:number; startIndex:number; indexCount:number; tex:WebGLTexture|null}>; nodeMixDirty:boolean; nodeMixDirtyIds:Set<string>; } = {
     opacityScanCalls: 0, opacityScanVertices: 0,
     indexScanCalls: 0, indexScanEntries: 0,
     canvas: null, gl: null, prog: null, solidProg: null, textBatchProg: null,
@@ -2858,7 +2858,7 @@
       let data16 = seg.indexData16;
       let fullUpload = !seg.elementBuffer;
       if (!data16 || data16.length < totalCount) {
-        let cap = Math.max(256, data16?.length || 0);
+        let cap = Math.max(1024, data16?.length || 0);
         while (cap < totalCount) cap *= 2;
         data16 = new Uint16Array(cap);
         seg.indexData16 = data16;
@@ -3485,7 +3485,7 @@
       if (nodeMixVisible && nodeMixSeg.vbo && nodeMixSeg.vertCount > 0) {
         for (const batch of graphGl.nodeMixBatches) {
           currentSegKey = 'node-mixed';
-          glDrawPrepared(gl, prog, nodeMixSeg.vbo, batch.vertCount, m, Boolean(batch.tex), batch.tex, batch.startVert, gl.TRIANGLES);
+          glDrawMeshSeg(gl, prog, nodeMixSeg, m, gl.TRIANGLES, Boolean(batch.tex), batch.tex, batch.startIndex, batch.indexCount);
         }
       }
       // Text and node sprites share the same immutable canonical quad EBO.
@@ -5051,30 +5051,35 @@
         const whitePage = shapeAtlas && !shapeAtlas.disabled ? shapeAtlas.pages[0] : null;
         const whiteUv: [number, number] = whitePage ? [1.5 / shapeAtlas!.pageSize, 1.5 / shapeAtlas!.pageSize] : [0, 0];
         const whiteTex = whitePage?.tex || null;
-        const triQuad = [0, 1, 2, 0, 2, 3];
+        const quadIndices = [0, 1, 2, 0, 2, 3];
         const describe = (id: string) => {
           const slot = slotById.get(id);
           const tex = slot == null ? null : (quadVisible?.[slot] ? quadTex[slot] : null);
-          if (tex && quadData) return { id, slot: slot!, tex, meshEntry: null as any, vertCount: 6 };
+          if (tex && quadData) return { id, slot: slot!, tex, meshEntry: null as any, vertexCount: 4, indexCount: 6 };
           const entry: any = meshEntries.get(id);
-          const vertCount = entry?.indexOff != null ? (entry.indexLen || 0) : 0;
-          if (vertCount > 0 && meshData && meshIndices) return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: entry, vertCount };
-          return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: null as any, vertCount: 0 };
+          const indexCount = entry?.indexOff != null ? (entry.indexLen || 0) : 0;
+          const vertexCount = entry?.len ? Math.floor(entry.len / GL_VERTEX_FLOATS) : 0;
+          if (indexCount > 0 && vertexCount > 0 && meshData && meshIndices) {
+            return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: entry, vertexCount, indexCount };
+          }
+          return { id, slot: slot ?? -1, tex: whiteTex, meshEntry: null as any, vertexCount: 0, indexCount: 0 };
         };
         const indexById = new Map<string, number>();
         for (let i = 0; i < ids.length; i++) indexById.set(ids[i], i);
         const dirtyIds = graphGl.nodeMixDirtyIds;
         let incremental = orderSame && dirtyIds.size > 0;
         let startNode = orderSame ? ids.length : firstMismatch;
-        const updates: Array<{ id: string; slot: number; tex: WebGLTexture | null; meshEntry: any; vertCount: number; startVert: number }> = [];
+        const updates: Array<{ id: string; slot: number; tex: WebGLTexture | null; meshEntry: any; vertexCount: number; indexCount: number; startVert: number; startIndex: number }> = [];
         if (incremental) {
           for (const id of dirtyIds) {
             const idx = indexById.get(id);
             const prev = oldMeta[idx ?? -1];
             if (idx == null || !prev) { incremental = false; startNode = Math.min(startNode, idx ?? 0); continue; }
             const item = describe(id);
-            if (item.vertCount !== prev.vertCount) { incremental = false; startNode = Math.min(startNode, idx); }
-            updates.push({ ...item, startVert: prev.startVert });
+            if (item.vertexCount !== prev.vertexCount || item.indexCount !== prev.indexCount) {
+              incremental = false; startNode = Math.min(startNode, idx);
+            }
+            updates.push({ ...item, startVert: prev.startVert, startIndex: prev.startIndex });
           }
         }
         if (!incremental) {
@@ -5087,32 +5092,39 @@
             }
           }
           updates.length = 0;
-          for (let i = startNode; i < ids.length; i++) updates.push({ ...describe(ids[i]), startVert: 0 });
+          for (let i = startNode; i < ids.length; i++) updates.push({ ...describe(ids[i]), startVert: 0, startIndex: 0 });
         }
 
-        let nextMeta: Array<{id:string; startVert:number; vertCount:number; tex:WebGLTexture|null}>;
-        let uploadStartVert: number;
-        let totalVerts: number;
+        let nextMeta: Array<{id:string; startVert:number; vertexCount:number; startIndex:number; indexCount:number; tex:WebGLTexture|null}>;
+        let uploadStartVert: number, uploadStartIndex: number;
+        let totalVertices: number, totalIndices: number;
         if (incremental) {
           nextMeta = oldMeta.slice();
-          totalVerts = graphGl.nodeMixSeg.vertCount;
-          uploadStartVert = updates.length ? Math.min(...updates.map(item => item.startVert)) : totalVerts;
+          totalVertices = graphGl.nodeMixSeg.vertCount;
+          totalIndices = graphGl.nodeMixSeg.indexCount;
+          uploadStartVert = updates.length ? Math.min(...updates.map(item => item.startVert)) : totalVertices;
+          uploadStartIndex = updates.length ? Math.min(...updates.map(item => item.startIndex)) : totalIndices;
           for (const item of updates) {
             const idx = indexById.get(item.id)!;
-            nextMeta[idx] = { id: item.id, startVert: item.startVert, vertCount: item.vertCount, tex: item.tex };
+            nextMeta[idx] = { id: item.id, startVert: item.startVert, vertexCount: item.vertexCount, startIndex: item.startIndex, indexCount: item.indexCount, tex: item.tex };
           }
         } else {
           nextMeta = oldMeta.slice(0, startNode);
-          uploadStartVert = nextMeta.length ? nextMeta[nextMeta.length - 1].startVert + nextMeta[nextMeta.length - 1].vertCount : 0;
-          totalVerts = uploadStartVert;
+          const last = nextMeta[nextMeta.length - 1];
+          uploadStartVert = last ? last.startVert + last.vertexCount : 0;
+          uploadStartIndex = last ? last.startIndex + last.indexCount : 0;
+          totalVertices = uploadStartVert;
+          totalIndices = uploadStartIndex;
           for (const item of updates) {
-            item.startVert = totalVerts;
-            nextMeta.push({ id: item.id, startVert: totalVerts, vertCount: item.vertCount, tex: item.tex });
-            totalVerts += item.vertCount;
+            item.startVert = totalVertices;
+            item.startIndex = totalIndices;
+            nextMeta.push({ id: item.id, startVert: totalVertices, vertexCount: item.vertexCount, startIndex: totalIndices, indexCount: item.indexCount, tex: item.tex });
+            totalVertices += item.vertexCount;
+            totalIndices += item.indexCount;
           }
         }
         const seg = graphGl.nodeMixSeg;
-        const needFloats = totalVerts * GL_VERTEX_FLOATS;
+        const needFloats = totalVertices * GL_VERTEX_FLOATS;
         let data = seg.data;
         if (!data || data.length < needFloats) {
           let cap = Math.max(1024, data?.length || 0);
@@ -5122,39 +5134,69 @@
           seg.data = data;
           seg.gpuBytes = 0;
         }
+        let indexData = seg.indexData;
+        if (!indexData || indexData.length < totalIndices) {
+          let cap = Math.max(1024, indexData?.length || 0);
+          while (cap < totalIndices) cap *= 2;
+          const next = new Uint32Array(cap);
+          if (indexData && uploadStartIndex > 0) next.set(indexData.subarray(0, Math.min(indexData.length, uploadStartIndex)));
+          indexData = next;
+          seg.indexData = indexData;
+        }
         for (const item of updates) {
           let off = item.startVert * GL_VERTEX_FLOATS;
           if (item.meshEntry) {
             const e = item.meshEntry;
-            for (let i = 0; i < item.vertCount; i++) {
-              const srcVertex = meshIndices![e.indexOff + i] * GL_VERTEX_FLOATS;
-              data.set(meshData!.subarray(srcVertex, srcVertex + GL_VERTEX_FLOATS), off);
-              if (item.tex) { data[off + 4] = whiteUv[0]; data[off + 5] = whiteUv[1]; }
-              off += GL_VERTEX_FLOATS;
+            const sourceStart = e.off;
+            const sourceEnd = sourceStart + e.len;
+            data.set(meshData!.subarray(sourceStart, sourceEnd), off);
+            if (item.tex) {
+              for (let vertex = 0; vertex < item.vertexCount; vertex++) {
+                const uv = off + vertex * GL_VERTEX_FLOATS + 4;
+                data[uv] = whiteUv[0]; data[uv + 1] = whiteUv[1];
+              }
             }
-          } else if (item.vertCount > 0 && quadData) {
+            const sourceBase = Math.floor(e.off / GL_VERTEX_FLOATS);
+            for (let i = 0; i < item.indexCount; i++) {
+              indexData[item.startIndex + i] = item.startVert + meshIndices![e.indexOff + i] - sourceBase;
+            }
+          } else if (item.vertexCount > 0 && quadData) {
             const quadOff = item.slot * GL_QUAD_FLOATS;
-            for (const vertex of triQuad) {
+            for (let vertex = 0; vertex < 4; vertex++) {
               const src = quadOff + vertex * GL_VERTEX_FLOATS;
               data.set(quadData.subarray(src, src + GL_VERTEX_FLOATS), off);
               off += GL_VERTEX_FLOATS;
             }
+            for (let i = 0; i < quadIndices.length; i++) indexData[item.startIndex + i] = item.startVert + quadIndices[i];
           }
         }
-        const batches: Array<{ tex: WebGLTexture | null; startVert: number; vertCount: number }> = [];
+        const batches: Array<{ tex: WebGLTexture | null; startIndex: number; indexCount: number }> = [];
         for (const item of nextMeta) {
-          if (!item.vertCount) continue;
+          if (!item.indexCount) continue;
           const last = batches[batches.length - 1];
-          if (last && last.tex === item.tex && last.startVert + last.vertCount === item.startVert) last.vertCount += item.vertCount;
-          else batches.push({ tex: item.tex, startVert: item.startVert, vertCount: item.vertCount });
+          if (last && last.tex === item.tex && last.startIndex + last.indexCount === item.startIndex) last.indexCount += item.indexCount;
+          else batches.push({ tex: item.tex, startIndex: item.startIndex, indexCount: item.indexCount });
         }
-        seg.vertCount = totalVerts;
-        seg.key = `node-mix:${nodeCount}:${totalVerts}`;
+        seg.vertCount = totalVertices;
+        seg.indexCount = totalIndices;
+        seg.indexDirty = totalIndices > 0;
+        const dirtyIndexRanges: number[] = [];
+        if (incremental) {
+          for (const item of updates) {
+            if (item.indexCount > 0) dirtyIndexRanges.push(item.startIndex, item.startIndex + item.indexCount);
+          }
+        } else if (totalIndices > uploadStartIndex) {
+          dirtyIndexRanges.push(uploadStartIndex, totalIndices);
+        }
+        seg.indexDirtyRanges = dirtyIndexRanges;
+        seg.indexMaxDirty = true;
+        seg.indexMaxKnown = false;
+        seg.key = `node-mix:${nodeCount}:${totalVertices}:${totalIndices}`;
         graphGl.nodeMixNodeMeta = nextMeta;
         graphGl.nodeMixBatches = batches;
         const anchorStart = uploadStartVert * GL_VERTEX_FLOATS;
         if (needFloats > anchorStart) expandGlSegBounds('node-mixed', data.subarray(anchorStart, needFloats), needFloats - anchorStart);
-        if (totalVerts > 0) {
+        if (totalVertices > 0) {
           const vbo = glEnsureVbo(seg, gl);
           gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
           if (seg.gpuBytes < needFloats * Float32Array.BYTES_PER_ELEMENT) {
@@ -5163,7 +5205,7 @@
           } else if (incremental) {
             for (const item of updates) {
               const start = item.startVert * GL_VERTEX_FLOATS;
-              const end = start + item.vertCount * GL_VERTEX_FLOATS;
+              const end = start + item.vertexCount * GL_VERTEX_FLOATS;
               gl.bufferSubData(gl.ARRAY_BUFFER, start * Float32Array.BYTES_PER_ELEMENT, data.subarray(start, end));
             }
           } else if (needFloats > anchorStart) {

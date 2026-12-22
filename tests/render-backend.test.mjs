@@ -11,7 +11,7 @@ function makeFakeGl(canvas) {
   let boundTex = null;
   let boundFbo = null;
   let useTex = 0;
-  const calls = { drawArrays: 0, drawElements: 0, drawElementCounts: [], drawElementModes: [], drawCallLog: [], clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null, bufferDataLog: [] };
+  const calls = { drawArrays: 0, drawElements: 0, drawElementCounts: [], drawElementModes: [], drawCallLog: [], clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, vertexBufferData: 0, elementBufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null, bufferDataLog: [] };
   const gl = {
     canvas,
     _lost: false,
@@ -21,6 +21,7 @@ function makeFakeGl(canvas) {
     COMPILE_STATUS: 0x8B81,
     LINK_STATUS: 0x8B82,
     ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
     STATIC_DRAW: 0x88E4,
     DYNAMIC_DRAW: 0x88E8,
     STREAM_DRAW: 0x88E0,
@@ -80,6 +81,8 @@ function makeFakeGl(canvas) {
     bindBuffer() {},
     bufferData(target, data) {
       calls.bufferData++;
+      if (target === gl.ARRAY_BUFFER) calls.vertexBufferData++;
+      if (target === gl.ELEMENT_ARRAY_BUFFER) calls.elementBufferData++;
       if (data && typeof data.byteLength === 'number') calls.bufferDataLog.push({ target, bytes: data.byteLength });
     },
     bufferSubData(_t, offset, data) {
@@ -172,16 +175,21 @@ function makeFakeGl(canvas) {
   return gl;
 }
 
-function createEditorDom(savedGraph = null, storedValues = {}, beforeBoot = () => {}) {
+function createEditorDom(savedGraph = null, storedValues = {}, beforeBoot = () => {}, scriptHook = '') {
   const errors = [];
   const values = { ...storedValues };
   if (savedGraph) values['graph-editor-pro-v2'] = JSON.stringify(savedGraph);
   const preload = Object.entries(values)
     .map(([key, value]) => `localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)});`)
     .join('');
-  const documentHtml = preload
+  let documentHtml = preload
     ? html.replace('<script>', `<script>${preload}</script><script>`)
     : html;
+  if (scriptHook) {
+    const hookAt = documentHtml.lastIndexOf('})();');
+    assert.ok(hookAt > 0, 'app closure is available for renderer test instrumentation');
+    documentHtml = documentHtml.slice(0, hookAt) + scriptHook + '\n' + documentHtml.slice(hookAt);
+  }
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', error => errors.push(error));
   const dom = new JSDOM(documentHtml, {
@@ -512,7 +520,7 @@ test('WebGL polygon meshes and ellipse sprites share a batched node draw', async
   const ellipseDraws = await shapeDraws([ellipse]);
   const mixedDraws = await shapeDraws([rectangle, ellipse]);
   assert.ok(rectDraws, 'polygon geometry is submitted in a triangle draw');
-  assert.equal(rectDraws.indexed, false, 'polygon is expanded as mesh triangles, not a textured sprite quad');
+  assert.equal(rectDraws.indexed, true, 'polygon outline and fill retain shared vertices in the element buffer');
   assert.ok(rectDraws.count > 6, `rectangle fill/stroke contribute mesh triangles (${rectDraws.count} vertices)`);
   assert.ok(ellipseDraws, 'ellipse remains an atlas sprite');
   assert.ok(mixedDraws, 'same-page ellipse sprite and polygon mesh are drawn together');
@@ -526,22 +534,32 @@ test('WebGL polygon outlines use sharp miter joins without round-corner fans', a
     nodes: [{ id: 'diamond', label: '', x: 0, y: 0, order: 0, shape: 'diamond', color: '#0ea5e9', width: 60, height: 60 }],
     edges: [], settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
   };
-  async function nodeTriangleCount(strokeStyle, strokeColor) {
+  async function meshCounts(strokeStyle, strokeColor) {
     const fixture = structuredClone(graph);
     fixture.nodes[0].strokeStyle = strokeStyle;
     fixture.nodes[0].strokeColor = strokeColor;
     fixture.nodes[0].strokeSize = 3;
-    const { dom } = createEditorDom(fixture, {}, window => { installWebGLMock(window); });
+    const { dom } = createEditorDom(
+      fixture,
+      {},
+      window => { installWebGLMock(window); },
+      'window.__rendererDebug = { graphGl };',
+    );
     await settle(dom.window);
     const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+    const seg = dom.window.__rendererDebug.graphGl.nodeMixSeg;
     const draw = gl.__calls.drawCallLog.filter(item => item.textured && item.mode === gl.TRIANGLES).at(-1);
+    const result = { vertices: seg.vertCount, indices: seg.indexCount, draw };
     dom.window.close();
-    return draw?.count ?? 0;
+    return result;
   }
-  const withoutOutline = await nodeTriangleCount('none', null);
-  const withOutline = await nodeTriangleCount('solid', '#ffffff');
-  assert.equal(withOutline - withoutOutline, 4 * 6,
-    'each diamond edge contributes one mesh quad; polygon corners add no rounded join fans');
+  const withoutOutline = await meshCounts('none', null);
+  const withOutline = await meshCounts('solid', '#ffffff');
+  assert.equal(withOutline.vertices - withoutOutline.vertices, 8,
+    'the four-corner outline shares one inner and one outer vertex per corner');
+  assert.equal(withOutline.indices - withoutOutline.indices, 4 * 6,
+    'each diamond edge uses two indexed triangles');
+  assert.equal(withOutline.draw?.indexed, true, 'the mixed sprite/mesh batch is submitted with an element buffer');
 });
 
 test('WebGL shape-atlas sprites keep four-corner quads while rectangles use polygon meshes', async () => {
@@ -1156,7 +1174,7 @@ test('WebGL adding a node renders once and updates only affected buffer ranges',
     return {
       a11y,
       clear: after.clear - before.clear,
-      bufferData: after.bufferData - before.bufferData,
+      bufferData: after.vertexBufferData - before.vertexBufferData,
       bufferSubData: after.bufferSubData - before.bufferSubData,
       subDataBytes: after.subDataBytes - before.subDataBytes,
       createTexture: after.createTexture - before.createTexture,
@@ -1166,7 +1184,7 @@ test('WebGL adding a node renders once and updates only affected buffer ranges',
   const circle = await measureAdd('circle');
   assert.match(circle.a11y, /82 nodes/, `expected 82 nodes after 2 clicks, got: ${circle.a11y}`);
   assert.equal(circle.clear, 1, `expected single coalesced GL frame on circle add, got ${circle.clear}`);
-  assert.equal(circle.bufferData, 0, `expected no VBO reallocation on circle add, got ${circle.bufferData}`);
+  assert.equal(circle.bufferData, 0, `expected no vertex-buffer reallocation on circle add, got ${circle.bufferData}`);
   assert.ok(circle.bufferSubData >= 1 && circle.bufferSubData <= 2, `expected 1-2 subData uploads on circle add, got ${circle.bufferSubData}`);
   assert.ok(circle.subDataBytes <= 1024, `expected bounded VBO + visible-index uploads on circle add, got ${circle.subDataBytes} bytes`);
   assert.equal(circle.createTexture, 0, `expected no new textures on circle add, got ${circle.createTexture}`);
@@ -1607,7 +1625,7 @@ test('WebGL combined replacing clicks (edge <-> node) and addNode with selected 
   const wrap = document.getElementById('canvasWrap');
   const gl = document.getElementById('graphGlCanvas').__fakeGl;
   const snap = () => ({ ...gl.__calls });
-  const diff = (a, b) => ({ bufferData: b.bufferData - a.bufferData, subDataBytes: b.subDataBytes - a.subDataBytes });
+  const diff = (a, b) => ({ bufferData: b.vertexBufferData - a.vertexBufferData, subDataBytes: b.subDataBytes - a.subDataBytes });
   const a11y = () => document.getElementById('graphA11yLayer')?.textContent || '';
   const clickWorld = async (wx, wy) => {
     const vb = JSON.parse(dom.window.localStorage.getItem('graph-editor-pro-v2')).viewBox;
