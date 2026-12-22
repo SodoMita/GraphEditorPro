@@ -922,7 +922,7 @@
     if(state.mode === 'edge') return I18N.t('edge_mode_drag');
     return state.selectTool === 'single' ? I18N.t('select_mode') : I18N.t('select_tool_mode', {tool: selectionToolLabel(state.selectTool)});
   }
-  function applyCamera(){
+  function applyCamera(cameraOnly=false){
     // Adopt any pending wheel/button zoom preview into state.viewBox before
     // rendering so unrelated re-renders (e.g. changing default node color or
     // editing labels during the 220ms zoom debounce) never snap back to the
@@ -939,7 +939,7 @@
     // applyCameraTransform() owns the grid update; it uses the same camera as
     // the matrix, so a style handler that fires during a preview cannot see a
     // different (committed) camera here.
-    applyCameraTransform(currentCamera());
+    applyCameraTransform(currentCamera(), null, cameraOnly ? { cameraOnly: true, skipLabelSync: true } : undefined);
     syncNodeHitTargets();
     syncCameraInputs();
     // Gizmo handles are sized in screen pixels, so a committed zoom change
@@ -1074,7 +1074,7 @@
     updateGridBackground(cam, projViewport);
     if(!opts || !opts.skipLabelSync) syncEdgeLabelVisibility();
     if(typeof isWebglBackendActive === 'function' && isWebglBackendActive() && !renderCanvasActive){
-      try { graphGlRender(camera); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
+      try { graphGlRender(camera, Boolean(opts && opts.cameraOnly)); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
     }
     return (viewport.width && viewport.height) ? viewport : null;
   }
@@ -1084,7 +1084,7 @@
     // a *delta* from the last committed camera here (as PR #33 did) replaced
     // the absolute matrix with a relative one, which flashed the graph in the
     // wrong place for the whole preview.
-    applyCameraTransform(preview, rect, { skipLabelSync: true });
+    applyCameraTransform(preview, rect, { skipLabelSync: true, cameraOnly: true });
   }
   function hexToRgba(hex, alpha){
     const h = String(hex || '#94a3b8').replace('#','');
@@ -1138,7 +1138,16 @@
   }
   let webglGridGeom: any = null;
   function getWebglGridGeom(){ return webglGridGeom; }
+  function clearWebglGridCss(){
+    if(!gridLayer) return;
+    setStyleIfChanged(gridLayer.style, 'backgroundImage', 'none');
+    setStyleIfChanged(gridLayer.style, 'backgroundSize', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundPosition', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundRepeat', '');
+    setStyleIfChanged(gridLayer.style, 'transform', '');
+  }
   function updateGridBackground(vb=renderCamera(), cachedRect=null){
+
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
     syncRenderOriginRepaint();
@@ -1147,13 +1156,15 @@
     updateCameraViewportAspect(rect);
     const bgColor = state.settings.canvasBgColor || '#020617';
     setStyleIfChanged(gridLayer.style, 'backgroundColor', bgColor);
+    const webglCssActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    if(!webglCssActive) clearWebglGridCss();
     const settings = state.settings;
     const gx = settings.gridSizeX || settings.gridSize || 40;
     const gy = settings.gridSizeY || settings.gridSize || 40;
     const cam = boundedCamera(vb);
     // Match SVG preserveAspectRatio="xMidYMid meet" exactly.
     const pitch = Math.min(rect.width / cam.w, rect.height / cam.h);
-    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; return; }
+    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return; }
     // Visible world rectangle (including letterboxing) is needed by the
     // decimation budget below.
     const offX = (rect.width - cam.w * pitch) / 2;
@@ -1170,7 +1181,7 @@
     // a ~178px-wide central strip. Also bound the step by the segment budget
     // (visible range + apron + bucket padding), so the cap never crops the
     // viewport even when the 8px readability rule alone is not enough.
-    const GRID_BUCKET = 256;
+    const GRID_BUCKET = 16;
     const segmentBudget = Math.max(1, MAX_GRID_LINES - 2 * GRID_BUCKET);
     const decimationFactor = (base, span) => {
       const product = base * pitch;
@@ -1187,7 +1198,10 @@
     const majorColor = hexToRgba(settings.gridMajorColor, settings.gridMajorAlpha ?? 0.16);
     const phaseX = worldGridPhase(renderOriginX, majorX);
     const phaseY = worldGridPhase(renderOriginY, majorY);
-    const tileSig = [stepX, stepY, majorX, majorY, phaseX, phaseY, minorColor, majorColor, renderScale].join('|');
+    // Colors do not change grid geometry. Keeping them out of this signature
+    // lets style-only edits reuse the existing line bounds instead of
+    // rebuilding a different tile during an active camera preview.
+    const tileSig = [stepX, stepY, majorX, majorY, phaseX, phaseY, renderScale].join('|');
     // Report the decimated steps in WORLD units, where the grid is defined.
     for(const el of [gridLayer, gridLines]){
       if(!el) continue;
@@ -1203,14 +1217,27 @@
        visX0 < -L || visX1 > L || visY0 < -L || visY1 > L ||
        Math.max(Math.abs(visX0), Math.abs(visX1)) / stepX > GRID_INDEX_LIMIT ||
        Math.max(Math.abs(visY0), Math.abs(visY1)) / stepY > GRID_INDEX_LIMIT){
-      clearGridPaths(); gridBounds = null; webglGridGeom = null; return;
+      clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return;
     }
     // Keep the existing paths while the camera stays inside their apron.
-    const marginX = spanX * 0.75, marginY = spanY * 0.75;
+    const marginX = spanX * 0.25, marginY = spanY * 0.25;
     if(gridBounds && gridBounds.tileSig === tileSig &&
        gridBounds.x0 <= visX0 - marginX && gridBounds.x1 >= visX1 + marginX &&
-       gridBounds.y0 <= visY0 - marginY && gridBounds.y1 >= visY1 + marginY) return;
-    // Draw the visible render-space range plus several viewports of apron,
+       gridBounds.y0 <= visY0 - marginY && gridBounds.y1 >= visY1 + marginY){
+      // Reuse line coordinates on color-only updates, but bump the WebGL key so
+      // the retained grid segment uploads its new per-vertex color on render.
+      const webglActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+      if(webglGridGeom && (webglGridGeom.minorColor !== minorColor || webglGridGeom.majorColor !== majorColor)){
+        webglGridGeom = { ...webglGridGeom, minorColor, majorColor,
+          __key: [tileSig, minorColor, majorColor, webglGridGeom.x0, webglGridGeom.x1, webglGridGeom.y0, webglGridGeom.y1].join('|') };
+      }
+      if(!webglActive) {
+        setAttr(gridMinorLines, 'stroke', minorColor);
+        setAttr(gridMajorLines, 'stroke', majorColor);
+      }
+      return;
+    }
+    // Draw the visible render-space range plus a bounded viewport apron,
     // quantised to a coarse cell bucket. Indices are LOCAL to a world-grid
     // origin G = renderOrigin - phase, so even a 1e20 camera never increments
     // an absolute index past 2^53. The phase keeps every line at an integer
@@ -1219,7 +1246,7 @@
     // Cap the apron so a full safe-square Fit cannot push path coordinates past
     // Skia's ~2^25 SVG limit. Bucket quantisation still keeps grid bounds stable
     // while a preview stays inside the apron.
-    const apronX = Math.min(spanX * 3, L / 4), apronY = Math.min(spanY * 3, L / 4);
+    const apronX = Math.min(spanX * 0.25, L / 4), apronY = Math.min(spanY * 0.25, L / 4);
     const drawX0 = Math.max(-L, visX0 - apronX), drawX1 = Math.min(L, visX1 + apronX);
     const drawY0 = Math.max(-L, visY0 - apronY), drawY1 = Math.min(L, visY1 + apronY);
     const bucket = GRID_BUCKET;
@@ -1267,9 +1294,10 @@
       if(k % majorEveryY === 0){ if(!webglActive) majorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMajor.push(y); }
       else { if(!webglActive) minorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMinor.push(y); }
     }
-    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, __key: tileSig + '|' + drawnX0 + '|' + drawnX1 + '|' + drawnY0 + '|' + drawnY1 };
+    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, stepX, stepY, majorEveryX, majorEveryY, __key: [tileSig, minorColor, majorColor, drawnX0, drawnX1, drawnY0, drawnY1].join('|') };
     if (webglActive) {
-      // Grid is drawn by the WebGL renderer in webgl mode.
+      // In WebGL mode the retained GL grid segment owns grid rendering. Keep
+      // SVG paths empty so the transparent interaction layer cannot duplicate it.
       setAttr(gridMinorLines, 'd', '');
       setAttr(gridMajorLines, 'd', '');
       // No extra schedule here: applyCameraTransform() renders directly (or

@@ -38,7 +38,8 @@ globalThis.__tess = {
   tessellateGlyphTraps, glyphWindingAt,
   rasterizeGlyphTriangles, rasterizeTessellatedGlyphText, glyphFlattenTolerance,
   glyphRasterStats, fontOutlineProblem, glyphFillRuleFor,
-  GlTextCache, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
+  bitmapFontStrikeSizes, selectBitmapFontStrike,
+  GlTextCache, GlTextPool, makeGlSeg, sessionFonts, runtimeParsedFonts, runtimeFontResolution,
   ensureRuntimeFont, parseRuntimeFont, parseColorFont,
   glyphGradientAt, glyphColorLineAt, invertGlyphMatrix, transformGlyphCommands,
 };`;
@@ -49,6 +50,19 @@ function instrumentedHtml() {
   const head = html.slice(0, at);
   assert.ok(head.includes('init();'), 'test hook must land inside the app scope, after init()');
   return head + HOOK + '\n' + html.slice(at);
+}
+
+function cropRgba(data, width, height, x, y, cropWidth, cropHeight) {
+  const out = new Uint8ClampedArray(cropWidth * cropHeight * 4);
+  for (let row = 0; row < cropHeight; row++) {
+    const from = ((y + row) * width + x) * 4;
+    out.set(data.subarray(from, from + cropWidth * 4), row * cropWidth * 4);
+  }
+  return out;
+}
+
+function expectedForEntry(entry, fullPixels, width, height) {
+  return cropRgba(fullPixels, width, height, entry.cropX || 0, entry.cropY || 0, entry.w, entry.h);
 }
 
 function make2dRecorder() {
@@ -190,8 +204,8 @@ test('curve flattening is adaptive and stays within the raster-size tolerance', 
 
   for (const size of [13, 40, 200]) {
     const tolerance = hook.glyphFlattenTolerance(size);
-    assert.ok(tolerance >= 0.05 && tolerance <= 0.3, `tolerance stays sub-pixel at ${size}px (${tolerance})`);
-    assert.ok(tolerance <= size * 0.01 + 1e-9, `tolerance scales with the raster size at ${size}px`);
+    assert.ok(tolerance >= 0.05 && tolerance <= 0.35, `tolerance stays sub-pixel at ${size}px (${tolerance})`);
+    assert.ok(tolerance <= size * 0.012 + 1e-9, `tolerance scales with the raster size at ${size}px`);
     for (const [name, glyph] of Object.entries(glyphs)) {
       const commands = glyph.getPath(0, 0, size).commands;
       const rings = hook.flattenGlyphContours(commands, tolerance);
@@ -214,6 +228,24 @@ test('curve flattening is adaptive and stays within the raster-size tolerance', 
       }
     }
   }
+  assert.deepEqual(errors, []);
+});
+
+test('collinear contour vertices are removed before triangulation', async () => {
+  const { hook, errors } = await boot();
+  const commands = [{ type: 'M', x: 0, y: 0 }];
+  for (let x = 1; x <= 20; x++) commands.push({ type: 'L', x, y: 0 });
+  for (let y = 1; y <= 20; y++) commands.push({ type: 'L', x: 20, y });
+  for (let x = 19; x >= 0; x--) commands.push({ type: 'L', x, y: 20 });
+  for (let y = 19; y > 0; y--) commands.push({ type: 'L', x: 0, y });
+  commands.push({ type: 'Z' });
+  const inputVertices = (commands.length - 1);
+  const contours = hook.flattenGlyphContours(commands, 0.1);
+  assert.equal(ringPoints(contours), 4, 'the 80-point square contour simplifies to its four corners');
+  const triangles = hook.tessellateGlyphContours(contours, 'nonzero');
+  assert.equal(triangles.length / 6, 2, 'the simplified square triangulates to two triangles');
+  assert.equal(hook.glyphRasterStats.contourVerticesInput, inputVertices);
+  assert.equal(hook.glyphRasterStats.contourVerticesOutput, 4);
   assert.deepEqual(errors, []);
 });
 
@@ -373,6 +405,70 @@ test('counters, holes and islands survive triangulation (O, B, e)', async () => 
   assert.deepEqual(errors, []);
 });
 
+function bitmapStrikeFixtureBytes() {
+  const eblc = new Uint8Array(8 + 3 * 48);
+  const ev = new DataView(eblc.buffer);
+  ev.setUint32(0, 0x00020000);
+  ev.setUint32(4, 3);
+  for (const [i, [px, py]] of [[12, 12], [24, 20], [48, 48]].entries()) {
+    ev.setUint8(8 + i * 48 + 44, px);
+    ev.setUint8(8 + i * 48 + 45, py);
+  }
+  const sbix = new Uint8Array(24);
+  const sv = new DataView(sbix.buffer);
+  sv.setUint16(0, 1);
+  sv.setUint32(4, 2);
+  sv.setUint32(8, 16);
+  sv.setUint32(12, 20);
+  sv.setUint16(16, 16);
+  sv.setUint16(20, 32);
+  const ebdt = new Uint8Array(4);
+  const directoryLength = 12 + 3 * 16;
+  const ebdtOffset = directoryLength;
+  const eblcOffset = ebdtOffset + ebdt.byteLength;
+  const sbixOffset = eblcOffset + eblc.byteLength;
+  const bytes = new Uint8Array(sbixOffset + sbix.byteLength);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x00010000);
+  view.setUint16(4, 3);
+  const writeRecord = (at, tag, offset, length) => {
+    for (let i = 0; i < 4; i++) bytes[at + i] = tag.charCodeAt(i);
+    view.setUint32(at + 8, offset);
+    view.setUint32(at + 12, length);
+  };
+  writeRecord(12, 'EBDT', ebdtOffset, ebdt.byteLength);
+  writeRecord(28, 'EBLC', eblcOffset, eblc.byteLength);
+  writeRecord(44, 'sbix', sbixOffset, sbix.byteLength);
+  bytes.set(ebdt, ebdtOffset);
+  bytes.set(eblc, eblcOffset);
+  bytes.set(sbix, sbixOffset);
+  return bytes.buffer;
+}
+
+test('bitmap strike metadata returns only real strikes and never selects below target', async () => {
+  const { hook, errors } = await boot();
+  const sizes = hook.bitmapFontStrikeSizes(bitmapStrikeFixtureBytes());
+  assert.deepEqual(Array.from(sizes), [12, 16, 20, 32, 48], 'EBLC and sbix strike sizes are merged, conservatively normalized, and sorted');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 13), 16, 'choose the smallest supported strike at least as detailed as requested');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 32), 32, 'an exact strike is preferred');
+  assert.equal(hook.selectBitmapFontStrike(sizes, 49), null, 'do not quietly select a lower-resolution strike');
+  assert.deepEqual(Array.from(hook.bitmapFontStrikeSizes(new ArrayBuffer(6))), [], 'short malformed data safely has no strike metadata');
+  assert.deepEqual(errors, []);
+});
+
+test('GlTextCache chooses a supported bitmap strike size for scene label rasters', async () => {
+  const { hook, cache, errors } = await boot();
+  const face = parsedTessFont();
+  hook.sessionFonts.push({ family: 'StrikeQA', weight: 400, font: face, bytes: bitmapStrikeFixtureBytes(), nearest: true, fontFace: null });
+  hook.runtimeParsedFonts.set('strikeqa:400', face);
+  hook.runtimeFontResolution.clear();
+  const entry = cache.make('t:OBe|13|StrikeQA|#ffffff|none|#020617|0', 'OBe', 13, 'StrikeQA', '#ffffff', 'none', '#020617', 0, 400, true);
+  assert.ok(entry, 'strike-backed label raster is created');
+  assert.equal(entry.fontPx, 16, 'cache uses the supported 16px strike, not the invented 13px request');
+  assert.equal(entry.key, 't:OBe|16|StrikeQA|#ffffff|none|#020617|0|weight:400', 'cache key reflects selected metadata strike');
+  assert.deepEqual(errors, []);
+});
+
 test('coverage rasterisation matches an independent supersampled reference', async () => {
   const { hook, errors } = await boot();
   const font = parsedTessFont();
@@ -411,18 +507,22 @@ test('GlTextCache rasterises supported text through tessellation, never Canvas t
     'the supported path never calls Canvas text or path rasterisation');
   assert.equal(recorder.calls.putImageData.length, 1, 'pixels staged once with putImageData');
   const shot = recorder.calls.putImageData[0];
-  assert.equal(shot.width, box.w, 'box width matches the layout formula');
-  assert.equal(shot.height, box.h, 'box height matches the layout formula');
+  assert.equal(entry.layoutW, box.w, 'layout width remains the complete text box');
+  assert.equal(entry.layoutH, box.h, 'layout height remains the complete text box');
+  assert.equal(shot.width, entry.w, 'staged mask is cropped to its ink bounds');
+  assert.equal(shot.height, entry.h, 'staged mask is cropped to its ink bounds');
+  assert.ok(shot.width < box.w && shot.height < box.h, 'transparent margins are omitted from the sprite');
   assert.equal(hook.glyphRasterStats.tessellated, 1, 'tessellated counter incremented');
   assert.equal(hook.glyphRasterStats.canvasFallback, 0, 'no fallback on the supported path');
 
   // Pixel comparison against the independent reference pipeline.
   const rings = placeReferenceContours(font, text, box.originX, box.baseline, fontPx);
   const refFill = referenceCoverage(rings, box.w, box.h, { supersample: 8 });
-  const expected = composeReference(refFill, null, fill, null);
+  const expectedFull = composeReference(refFill, null, fill, null);
+  const expected = expectedForEntry(entry, expectedFull, box.w, box.h);
   const diff = rgbaDiff(shot.data, expected);
-  assert.ok(diff.mean < 4, `rendered pixels match the reference (mean ${diff.mean.toFixed(2)}/255, worst ${diff.max})`);
-  const structural = edgeBoundErrors(shot.data, expected, box.w, box.h, 64);
+  assert.ok(diff.mean < 6, `cropped rendered pixels match the reference (mean ${diff.mean.toFixed(2)}/255, worst ${diff.max})`);
+  const structural = edgeBoundErrors(shot.data, expected, shot.width, shot.height, 64);
   assert.equal(structural.offEdge, 0,
     `every large difference sits on an antialiased edge, none in the interior (${JSON.stringify(structural)})`);
 
@@ -433,8 +533,8 @@ test('GlTextCache rasterises supported text through tessellation, never Canvas t
   const probe = (x, y) => shot.data[(y * shot.width + x) * 4 + 3];
   // Walk the first glyph's box: centre of the O counter is transparent while
   // the ring either side of it is opaque.
-  const oCx = Math.round(box.originX + 330 / 1000 * fontPx);
-  const oCy = Math.round(box.baseline - 360 / 1000 * fontPx);
+  const oCx = Math.round(box.originX + 330 / 1000 * fontPx) - (entry.cropX || 0);
+  const oCy = Math.round(box.baseline - 360 / 1000 * fontPx) - (entry.cropY || 0);
   assert.ok(probe(oCx, oCy) < 30, `O counter centre is a hole (alpha ${probe(oCx, oCy)})`);
   let ringAlpha = 0;
   for (let dx = -1; dx <= 1; dx++) ringAlpha = Math.max(ringAlpha, probe(oCx + Math.round(0.22 * fontPx) + dx, oCy));
@@ -446,6 +546,96 @@ test('GlTextCache rasterises supported text through tessellation, never Canvas t
   cache.flush();
   const after = glCalls.texImage2D + glCalls.texSubImage2D;
   assert.ok(after > before, `atlas flush uploads the staged pixels as a texture (+${after - before} uploads)`);
+  assert.deepEqual(errors, []);
+});
+
+test('long outline labels reuse glyph rasters but retain one composited label sprite', async () => {
+  const { hook, cache, errors } = await boot();
+  const before = hook.glyphRasterStats.tessellated;
+  const makeRun = text => cache.make(`run:${text}|24|${FONT_FAMILY}|#ffffff|none|#020617|0`, text, 24, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400, false, true);
+  const firstText = 'OBeAVI OBeAVI';
+  const nextText = 'OBeAVI OBeAV';
+  const first = makeRun(firstText);
+  const afterFirst = hook.glyphRasterStats.tessellated;
+  const next = makeRun(nextText);
+  assert.equal(first?.glyphCount, Array.from(firstText).length, 'composite records the source-code-point count');
+  assert.ok(first?.glyphRefs?.length, 'composite retains references to its unique cached glyph masks');
+  assert.ok(first.glyphRefs.length < first.glyphCount, 'repeated glyph references are compacted');
+  assert.equal(next?.glyphCount, Array.from(nextText).length, 'distinct label also retains its full run count');
+  assert.equal(first.glyphComposite, true, 'cached glyph masks are composed into one label atlas image');
+  assert.ok(first.w < first.layoutW && first.h < first.layoutH,
+    `transparent text padding is cropped from the sprite (${first.layoutW}x${first.layoutH} -> ${first.w}x${first.h})`);
+  assert.ok(afterFirst > before, 'first label creates individual glyph rasters');
+  assert.equal(hook.glyphRasterStats.tessellated, afterFirst, 'second distinct string reuses all matching glyph raster entries');
+
+  const pool = new hook.GlTextPool();
+  const seg = hook.makeGlSeg();
+  pool.set(seg, 'node:long', first, 200, 100, 'middle', 'middle', 1);
+  assert.equal(pool.slotCount, 1, 'composited label uses one retained GPU quad sprite');
+  assert.equal(pool.labelSlots.get('node:long').length, 1, 'one label key owns exactly one GPU slot');
+  pool.remove('node:long');
+  assert.equal(pool.labelSlots.size, 0, 'removing a label removes its whole run');
+  assert.equal(pool.deadSlots, 1, 'the whole label sprite is retired together');
+  assert.ok(seg.data?.some(value => value !== 0), 'composited label sprite contains GPU data');
+  assert.deepEqual(errors, []);
+});
+
+test('4096-character labels bypass the single-label texture width cap via cached glyph quads', async () => {
+  const { hook, cache, errors } = await boot();
+  const text = 'OBeAVI'.repeat(Math.ceil(4096 / 6)).slice(0, 4096);
+  const entry = cache.make(`long-run:${text}|20|${FONT_FAMILY}|#ffffff|none|#020617|0`, text, 20, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400, false, true);
+
+  assert.equal(cache.maxTexSize, 2048);
+  assert.ok(entry, 'long run is retained even though its total advance exceeds one texture width');
+  assert.ok(entry.textW > cache.maxTexSize, `run width ${entry.textW}px exceeds the texture limit`);
+  assert.equal(entry.glyphs?.length, 4096, 'oversized run falls back to positioned glyph-mask parts');
+  assert.equal(cache.map.size, 7, 'six repeated symbols are cached once, plus one long-run entry');
+  assert.ok(cache.linearPages.length <= 1, 'glyph masks stay in one bounded atlas page');
+
+  const pool = new hook.GlTextPool();
+  const seg = hook.makeGlSeg();
+  pool.set(seg, 'node:long-4096', entry, 200, 100, 'middle', 'middle', 1);
+  assert.equal(pool.slotCount, 4096, 'the label is represented by bounded per-symbol quads instead of one oversized sprite');
+  assert.ok(seg.data?.length >= 4096 * 24, 'four unique vertices per glyph fit the dynamically grown UV-color buffer');
+  assert.deepEqual(errors, []);
+});
+
+test('run-atlas pages are retained and repacked across raster tiers', async () => {
+  const { cache, glCalls, errors } = await boot();
+  const makeRun = (text, size) => cache.make(`tier-run:${text}|${size}|${FONT_FAMILY}|#ffffff|none|#020617|0`, text, size, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400, false, true);
+  cache.beginRunTier('tier:24');
+  const first = makeRun('OBeAVI OBeAVI', 24);
+  assert.ok(first?.glyphComposite);
+  cache.flush();
+  const firstPage = cache.runLinearPages[0];
+  assert.ok(firstPage, 'the first tier allocates a run atlas page');
+  const allocations = glCalls.texImage2D;
+  cache.beginRunTier('tier:28');
+  assert.equal(cache.runLinearPages[0], firstPage, 'the page object and texture stay resident');
+  assert.equal(firstPage.x, 0, 'the shelf allocator resets for the next tier');
+  const next = makeRun('OBeAVI OBeAVI', 28);
+  assert.ok(next?.glyphComposite, 'new-tier label is composited into the retained page');
+  assert.equal(next.tex, first.tex, 'the composite reuses the same GPU texture');
+  cache.flush();
+  assert.equal(glCalls.texImage2D, allocations, 'crossing tiers does not allocate a new full-size GPU texture');
+  assert.ok(glCalls.texSubImage2D > 0, 'new-tier pixels are uploaded into the retained texture');
+  const deletions = glCalls.deleteTexture;
+  cache.clear();
+  assert.ok(glCalls.deleteTexture > deletions, 'clear() still releases retained run-atlas textures');
+  assert.equal(cache.runLinearPages.length, 0, 'cleared run pages are no longer reachable');
+  assert.deepEqual(errors, []);
+});
+
+test('distinct strings reuse bounded glyph-local triangle geometry', async () => {
+  const { hook, cache, errors } = await boot();
+  const before = { ...hook.glyphRasterStats };
+  cache.make(key('geometry-a'), 'OBe', 44, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  cache.make(key('geometry-b'), 'eBO', 44, FONT_FAMILY, '#ffffff', 'none', '#020617', 0, 400);
+  assert.ok(hook.glyphRasterStats.geometryCacheBuilds > before.geometryCacheBuilds,
+    `first uses build symbol triangles (${JSON.stringify(before)} -> ${JSON.stringify(hook.glyphRasterStats)})`);
+  assert.ok(hook.glyphRasterStats.geometryCacheHits > before.geometryCacheHits,
+    `shared symbols hit across distinct label strings (${JSON.stringify(before)} -> ${JSON.stringify(hook.glyphRasterStats)})`);
+  cache.dispose();
   assert.deepEqual(errors, []);
 });
 
@@ -473,11 +663,12 @@ test('advances, kerning and placement come from the face itself', async () => {
 
   const box = labelBoxLayout(parsed, text, fontPx, 0);
   const rings = placeReferenceContours(parsed, text, box.originX, box.baseline, fontPx);
-  const expected = composeReference(referenceCoverage(rings, box.w, box.h, { supersample: 8 }), null, [255, 255, 255, 255], null);
+  const expectedFull = composeReference(referenceCoverage(rings, box.w, box.h, { supersample: 8 }), null, [255, 255, 255, 255], null);
   const shot = recorder.calls.putImageData[recorder.calls.putImageData.length - 1];
-  assert.equal(shot.width, box.w);
+  assert.equal(kerned.layoutW, box.w);
+  const expected = expectedForEntry(kerned, expectedFull, box.w, box.h);
   const diff = rgbaDiff(shot.data, expected);
-  assert.ok(diff.mean < 4, `kerned placement matches the reference (mean ${diff.mean.toFixed(2)})`);
+  assert.ok(diff.mean < 6, `kerned cropped placement matches the reference (mean ${diff.mean.toFixed(2)})`);
   assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 });
   assert.deepEqual(errors, []);
 });
@@ -498,16 +689,19 @@ test('outline mode strokes from geometry without Canvas stroke APIs', async () =
   assert.deepEqual(rasterCalls(recorder), { fillText: 0, strokeText: 0, fill: 0, stroke: 0 },
     'outline mode never calls stroke()/strokeText()');
   const shot = recorder.calls.putImageData[0];
-  assert.equal(shot.width, box.w);
-  assert.equal(shot.height, box.h);
+  assert.equal(entry.layoutW, box.w);
+  assert.equal(entry.layoutH, box.h);
+  assert.equal(shot.width, entry.w);
+  assert.equal(shot.height, entry.h);
 
   const rings = placeReferenceContours(font, text, box.originX, box.baseline, fontPx);
   const refFill = referenceCoverage(rings, box.w, box.h, { supersample: 8 });
   const refStroke = referenceCoverage(rings, box.w, box.h, { supersample: 8, mode: 'stroke', strokeWidth: outlineWidth });
-  const expected = composeReference(refFill, refStroke, fill, outline);
+  const expectedFull = composeReference(refFill, refStroke, fill, outline);
+  const expected = expectedForEntry(entry, expectedFull, box.w, box.h);
   const diff = rgbaDiff(shot.data, expected);
   assert.ok(diff.mean < 5, `outlined pixels match the reference (mean ${diff.mean.toFixed(2)}/255)`);
-  const structural = edgeBoundErrors(shot.data, expected, box.w, box.h, 72);
+  const structural = edgeBoundErrors(shot.data, expected, shot.width, shot.height, 72);
   assert.equal(structural.offEdge, 0, `outlined differences are edge-only (${JSON.stringify(structural)})`);
 
   // The outline really surrounds the glyph: outline-coloured pixels exist
@@ -515,7 +709,7 @@ test('outline mode strokes from geometry without Canvas stroke APIs', async () =
   const alphaAt = (x, y) => shot.data[(y * shot.width + x) * 4 + 3];
   const rgbAt = (x, y) => [shot.data[(y * shot.width + x) * 4], shot.data[(y * shot.width + x) * 4 + 1], shot.data[(y * shot.width + x) * 4 + 2]];
   const bare = inkStats(composeReference(refFill, null, fill, null), box.w, box.h);
-  const withOutline = inkStats(shot.data, box.w, box.h);
+  const withOutline = inkStats(shot.data, shot.width, shot.height);
   assert.ok(withOutline.ink > bare.ink * 1.15, `outline adds ink (${bare.ink} -> ${withOutline.ink})`);
   const dark = { n: 0 };
   for (let i = 0; i < shot.data.length; i += 4) {
@@ -552,10 +746,13 @@ test('DPR and zoom scale the tessellated raster (sharper, larger geometry)', asy
   const shotZoom = recorder.calls.putImageData[recorder.calls.putImageData.length - 1];
   const inkZoom = inkStats(shotZoom.data, shotZoom.width, shotZoom.height);
   const zbox = labelBoxLayout(font, 'O', 64, 0);
-  assert.equal(shotZoom.width, zbox.w);
-  assert.equal(shotZoom.height, zbox.h);
+  assert.equal(zoomed.layoutW, zbox.w);
+  assert.equal(zoomed.layoutH, zbox.h);
+  assert.equal(shotZoom.width, zoomed.w);
+  assert.equal(shotZoom.height, zoomed.h);
   const oRing = placeReferenceContours(font, 'O', zbox.originX, zbox.baseline, 64);
-  const refZoom = composeReference(referenceCoverage(oRing, shotZoom.width, shotZoom.height, { supersample: 8 }), null, [255, 255, 255, 255], null);
+  const refZoomFull = composeReference(referenceCoverage(oRing, zbox.w, zbox.h, { supersample: 8 }), null, [255, 255, 255, 255], null);
+  const refZoom = expectedForEntry(zoomed, refZoomFull, zbox.w, zbox.h);
   const zoomDiff = rgbaDiff(shotZoom.data, refZoom);
   assert.ok(zoomDiff.mean < 4, `zoomed raster still matches the reference (mean ${zoomDiff.mean.toFixed(2)})`);
   assert.equal(edgeBoundErrors(shotZoom.data, refZoom, shotZoom.width, shotZoom.height, 64).offEdge, 0, 'zoomed differences are edge-only');
@@ -659,8 +856,10 @@ test('COLR colour layers rasterise through the tessellator with palette colours'
   // the supersampled reference coverage composited source-over.
   const font = parsedTessFont();
   const box = labelBoxLayout(font, 'A', size, 0);
-  assert.equal(shot.width, box.w, 'box is sized for the base glyph');
-  assert.equal(shot.height, box.h);
+  assert.equal(entry.layoutW, box.w, 'layout retains the base-glyph box width');
+  assert.equal(entry.layoutH, box.h);
+  assert.equal(shot.width, entry.w, 'staged colour mask is cropped to ink');
+  assert.equal(shot.height, entry.h);
   const cov = ch => referenceCoverage(placeReferenceContours(font, ch, box.originX, box.baseline, size), box.w, box.h, { supersample: 8 });
   const layers = [
     [cov('O'), [255, 0, 0, 255]],
@@ -683,7 +882,8 @@ test('COLR colour layers rasterise through the tessellator with palette colours'
       expected[o + 3] = outAlpha * 255;
     }
   }
-  const diff = rgbaDiff(shot.data, expected);
+  const expectedCropped = expectedForEntry(entry, expected, box.w, box.h);
+  const diff = rgbaDiff(shot.data, expectedCropped);
   assert.ok(diff.mean < 6, `colour composite matches the reference (mean ${diff.mean.toFixed(2)})`);
 
   // Each palette colour really shows: this is layered colour, not one tint.

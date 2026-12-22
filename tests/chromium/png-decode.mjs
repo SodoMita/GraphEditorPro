@@ -52,4 +52,3 @@ export function decodePng(buf) {
   }
   return { width, height, channels, data: out };
 }
-

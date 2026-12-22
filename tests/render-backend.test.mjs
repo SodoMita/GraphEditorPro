@@ -11,7 +11,7 @@ function makeFakeGl(canvas) {
   let boundTex = null;
   let boundFbo = null;
   let useTex = 0;
-  const calls = { drawArrays: 0, clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], subDataLog: null };
+  const calls = { drawArrays: 0, drawElements: 0, drawElementCounts: [], drawElementModes: [], clear: 0, texImage2D: 0, viewport: 0, bufferData: 0, bufferSubData: 0, subDataBytes: 0, createTexture: 0, deleteTexture: 0, bindDeletedTexture: 0, drawVerts: 0, screenDrawCalls: 0, screenDrawVerts: 0, screenTexDraws: 0, screenSolidDraws: 0, fboDrawCalls: 0, fboSizes: [], framebufferCreates: 0, framebufferBinds: 0, subDataLog: null, bufferDataLog: [] };
   const gl = {
     canvas,
     _lost: false,
@@ -27,6 +27,7 @@ function makeFakeGl(canvas) {
     FLOAT: 0x1406,
     UNSIGNED_SHORT: 0x1403,
     TRIANGLES: 0x0004,
+    POINTS: 0x0000,
     LINES: 0x0001,
     LINE_STRIP: 0x0003,
     LINE_LOOP: 0x0002,
@@ -77,7 +78,10 @@ function makeFakeGl(canvas) {
     getUniformLocation(_p, name) { return { _uniform: name }; },
     createBuffer() { return { _buf: true }; },
     bindBuffer() {},
-    bufferData() { calls.bufferData++; },
+    bufferData(target, data) {
+      calls.bufferData++;
+      if (data && typeof data.byteLength === 'number') calls.bufferDataLog.push({ target, bytes: data.byteLength });
+    },
     bufferSubData(_t, offset, data) {
       const bytes = data?.byteLength || 0;
       calls.bufferSubData++;
@@ -113,7 +117,21 @@ function makeFakeGl(canvas) {
         else calls.screenSolidDraws++;
       }
     },
-    drawElements(_mode, count) { calls.drawArrays++; calls.drawVerts += (count || 0); },
+    drawElements(mode, count) {
+      const n = count || 0;
+      calls.drawElements++;
+      calls.drawElementCounts.push(n);
+      calls.drawElementModes.push(mode);
+      calls.drawArrays++;
+      calls.drawVerts += n;
+      if (boundFbo) calls.fboDrawCalls++;
+      else {
+        calls.screenDrawCalls++;
+        calls.screenDrawVerts += n;
+        if (useTex) calls.screenTexDraws++;
+        else calls.screenSolidDraws++;
+      }
+    },
     createTexture() { calls.createTexture++; return { _tex: true }; },
     bindTexture(_t, tex) { boundTex = tex || null; if (tex && deletedTextures.has(tex)) calls.bindDeletedTexture++; },
     texParameteri() {},
@@ -126,8 +144,8 @@ function makeFakeGl(canvas) {
     },
     deleteTexture(tex) { calls.deleteTexture++; if (tex) deletedTextures.add(tex); },
     activeTexture() {},
-    createFramebuffer() { return { _fb: true }; },
-    bindFramebuffer(_t, fb) { boundFbo = fb || null; },
+    createFramebuffer() { calls.framebufferCreates++; return { _fb: true }; },
+    bindFramebuffer(_t, fb) { calls.framebufferBinds++; boundFbo = fb || null; },
     framebufferTexture2D(_t, _att, _tt, tex) {
       const d = tex && texDims.get(tex);
       if (d) calls.fboSizes.push(d);
@@ -471,6 +489,53 @@ test('WebGL backend activates with mock WebGL: no SVG node/edge DOM, GL draws gr
   assert.ok(edgeHost.querySelector('canvas.edge-list-canvas'), 'edge list canvas present');
   assert.equal(edgeHost.querySelectorAll('table').length, 0, 'no edge list DOM table in canvas mode');
   assert.equal(edgeHost.querySelectorAll('input.edge-id').length, 0, 'no per-row input elements in canvas mode');
+});
+
+test('WebGL shape-atlas quads store four corners and expand through six indices', async () => {
+  const graph = {
+    version: 2, title: 'indexed-shape-quad', mode: 'select',
+    nodes: ['circle', 'ellipse', 'square', 'rect', 'diamond', 'triangleUp', 'triangleDown', 'hexagon'].map((shape, order) => ({
+      id: shape, label: '', x: (order - 2.5) * 90, y: 0, order, shape, color: '#0ea5e9', width: 60, height: 60,
+    })),
+    edges: [], settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const { dom } = createEditorDom(graph, {}, window => { installWebGLMock(window); });
+  await settle(dom.window);
+  const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+  const arrayBufferUploads = gl.__calls.bufferDataLog.filter(call => call.target === gl.ARRAY_BUFFER).map(call => call.bytes);
+  assert.ok(arrayBufferUploads.includes(64 * 24 * Float32Array.BYTES_PER_ELEMENT),
+    `all eight shape forms use compact four-corner slots (64 × 4 corners × 6 UV-based floats): ${JSON.stringify(arrayBufferUploads)}`);
+  assert.ok(!arrayBufferUploads.includes(64 * 48 * Float32Array.BYTES_PER_ELEMENT),
+    `shape quad VBO omits the former duplicated-triangle layout (${JSON.stringify(arrayBufferUploads)})`);
+  assert.ok(gl.__calls.drawElements > 0, 'shape atlas geometry is submitted through indexed draws');
+  assert.ok(gl.__calls.drawElementCounts.reduce((sum, count) => sum + count, 0) >= 8 * 6,
+    `all eight supported and legacy shape forms submit indexed triangles (${JSON.stringify(gl.__calls.drawElementCounts)})`);
+  dom.window.close();
+});
+
+
+test('WebGL procedural ellipse outlines and tessellated edges use indexed meshes', async () => {
+  const graph = {
+    version: 2, title: 'indexed-fallback-meshes', mode: 'select',
+    nodes: [
+      { id: 'a', label: '', x: -15, y: 0, order: 0, shape: 'ellipse', color: '#0ea5e9', strokeColor: '#ffffff', strokeSize: 3, width: 32, height: 24 },
+      { id: 'b', label: '', x: 15, y: 0, order: 1, shape: 'circle', color: '#f43f5e', strokeColor: '#ffffff', strokeSize: 3, width: 32, height: 32 },
+    ],
+    edges: [
+      { id: 'e1', from: 'a', to: 'b', label: '', direction: 'directed', strokeSize: 2 },
+      { id: 'e2', from: 'a', to: 'b', label: '', direction: 'directed', strokeSize: 2 },
+    ],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'off' }, camera: { x: -50, y: -35, w: 100, h: 70 } },
+  };
+  const { dom } = createEditorDom(graph, {}, window => { installWebGLMock(window); });
+  await settle(dom.window);
+  const gl = dom.window.document.getElementById('graphGlCanvas').__fakeGl;
+  const indexedCounts = gl.__calls.drawElementCounts.filter(count => count > 6);
+  assert.ok(indexedCounts.length >= 2,
+    `procedural ellipse fill/outline and tessellated edge paths submit indexed meshes: ${JSON.stringify(gl.__calls.drawElementCounts)}`);
+  assert.ok(gl.__calls.drawElementCounts.every(count => count % 3 === 0),
+    `indexed shape/edge counts are triangle index counts: ${JSON.stringify(gl.__calls.drawElementCounts)}`);
+  dom.window.close();
 });
 
 
@@ -942,7 +1007,7 @@ test('edge list canvas supports keyboard navigation', async () => {
 });
 
 
-test('WebGL zoomed-out LOD skips strokeStyle:none edge line (no triangle overlay pass)', async () => {
+test('WebGL zoomed-out point/line LOD skips strokeStyle:none and switches back on zoom-in', async () => {
   const mkGraph = (edge) => ({
     version: 2,
     title: 'demo',
@@ -963,30 +1028,38 @@ test('WebGL zoomed-out LOD skips strokeStyle:none edge line (no triangle overlay
     const rect = wrap.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
-    // Zoom out past the LOD threshold (m.scale * 25 < 3).
+    const gl = document.getElementById('graphGlCanvas').__fakeGl;
+    // Cross into point/line LOD, then back to normal mesh rendering.
     for (let i = 0; i < 60; i++) {
       wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: 200, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
     }
     await settle(dom.window);
 
-    const a11y = document.getElementById('graphA11yLayer')?.textContent || '';
-    const gl = document.getElementById('graphGlCanvas').__fakeGl;
-    const drawVerts = gl.__calls.drawVerts;
-    const drawArrays = gl.__calls.drawArrays;
+    const lodA11y = document.getElementById('graphA11yLayer')?.textContent || '';
+    const lodDrawVerts = gl.__calls.drawVerts;
+    const lodDrawElementModes = gl.__calls.drawElementModes.slice();
+    for (let i = 0; i < 60; i++) {
+      wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -200, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+    }
+    await settle(dom.window);
+    const restoredA11y = document.getElementById('graphA11yLayer')?.textContent || '';
+    const restoredDrawElementModes = gl.__calls.drawElementModes.slice(lodDrawElementModes.length);
     dom.window.close();
-    return { a11y, drawVerts, drawArrays };
+    return { lodA11y, lodDrawVerts, lodDrawElementModes, restoredA11y, restoredDrawElementModes };
   }
 
   const solid = await renderZoomedOut({ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', strokeStyle: 'solid', color: '#94a3b8' });
   const none = await renderZoomedOut({ id: 'e1', from: 'n1', to: 'n2', direction: 'directed', strokeStyle: 'none', color: '#94a3b8' });
   const noEdge = await renderZoomedOut(null);
-
-  assert.ok(/zoomed out/i.test(solid.a11y), `expected LOD mode for solid edge, got: ${solid.a11y}`);
-  assert.ok(/zoomed out/i.test(none.a11y), `expected LOD mode for none edge, got: ${none.a11y}`);
+  assert.match(solid.lodA11y, /zoomed out/i, `expected point/line LOD for solid edge, got: ${solid.lodA11y}`);
+  assert.match(none.lodA11y, /zoomed out/i, `expected point/line LOD for none edge, got: ${none.lodA11y}`);
+  assert.ok(solid.lodDrawElementModes.includes(0), 'zoomed-out nodes submit indexed GL_POINTS');
+  assert.ok(solid.lodDrawElementModes.includes(1), 'zoomed-out edges submit indexed GL_LINES');
+  assert.ok(!/zoomed out/i.test(solid.restoredA11y), `zooming back restores normal mesh mode: ${solid.restoredA11y}`);
+  assert.ok(solid.restoredDrawElementModes.includes(4), 'zooming back submits indexed triangle meshes');
   // strokeStyle:none should not draw a line in LOD.
-  assert.ok(none.drawVerts < solid.drawVerts, `expected strokeStyle:none to draw fewer verts than solid in LOD (none=${none.drawVerts}, solid=${solid.drawVerts})`);
-  // No line/arrowhead geometry for hidden edge in point mode (allow small timing variance).
-  assert.ok(Math.abs(none.drawVerts - noEdge.drawVerts) <= Math.max(60, solid.drawVerts * 0.01), `expected strokeStyle:none edge to add no edge geometry in LOD (none=${none.drawVerts}, noEdge=${noEdge.drawVerts}, solid=${solid.drawVerts})`);
+  assert.ok(none.lodDrawVerts < solid.lodDrawVerts, `expected strokeStyle:none to draw fewer verts than solid in LOD (none=${none.lodDrawVerts}, solid=${solid.lodDrawVerts})`);
+  assert.ok(Math.abs(none.lodDrawVerts - noEdge.lodDrawVerts) <= Math.max(60, solid.lodDrawVerts * 0.01), `expected strokeStyle:none edge to add no edge geometry in LOD (none=${none.lodDrawVerts}, noEdge=${noEdge.lodDrawVerts}, solid=${solid.lodDrawVerts})`);
 });
 
 test('WebGL adding a node renders once and updates only affected buffer ranges', async () => {
@@ -1047,7 +1120,7 @@ test('WebGL adding a node renders once and updates only affected buffer ranges',
   assert.equal(circle.clear, 1, `expected single coalesced GL frame on circle add, got ${circle.clear}`);
   assert.equal(circle.bufferData, 0, `expected no VBO reallocation on circle add, got ${circle.bufferData}`);
   assert.ok(circle.bufferSubData >= 1 && circle.bufferSubData <= 2, `expected 1-2 subData uploads on circle add, got ${circle.bufferSubData}`);
-  assert.ok(circle.subDataBytes <= 512, `expected tiny subData upload on circle add, got ${circle.subDataBytes} bytes`);
+  assert.ok(circle.subDataBytes <= 1024, `expected bounded VBO + visible-index uploads on circle add, got ${circle.subDataBytes} bytes`);
   assert.equal(circle.createTexture, 0, `expected no new textures on circle add, got ${circle.createTexture}`);
 
   const square = await measureAdd('square');
@@ -1693,16 +1766,17 @@ test('GlTextCache standalone eviction bumps generation during incremental B4 edi
   await setSelectedLabel(longLabel(801));
   assert.equal(gl.__calls.deleteTexture - delBefore, 200, '801st standalone texture evicted 200 stale standalone textures');
   assert.equal(gl.__calls.bindDeletedTexture, boundDelBefore, 'never bound a deleted standalone texture');
-  // B4 detects the generation bump and runs rebuildAllTextIntoPool -> loadGrouped (2 text quads = 384 bytes at offset 0),
-  // rather than textPool.flush uploading only the single dirty slot (192 bytes at offset 192).
+  // B4 detects the generation bump and runs rebuildAllTextIntoPool -> loadGrouped
+  // (2 compact four-corner textured quads = 192 bytes at offset 0), rather than
+  // flush uploading only the single dirty slot (96 bytes at offset 96).
   assert.ok(
-    gl.__calls.subDataLog.some(op => op.offset === 0 && op.bytes === 2 * 48 * 4),
-    `expected loadGrouped full 2-slot text upload (384 B at offset 0), got ${JSON.stringify(gl.__calls.subDataLog)}`
+    gl.__calls.subDataLog.some(op => op.offset === 0 && op.bytes === 2 * 24 * 4),
+    `expected loadGrouped full 2-slot text upload (192 B at offset 0), got ${JSON.stringify(gl.__calls.subDataLog)}`
   );
   dom.window.close();
 });
 
-test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels off), stays camera-only within the bucket, and rerasters on first frame after DPR increase', async () => {
+test('WebGL camera zoom reuses mesh and textures across raster buckets; only DPR changes reraster', async () => {
   const graphOff = {
     version: 2,
     title: 'labels-off-zoom',
@@ -1719,26 +1793,24 @@ test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels 
   await settle(domOff.window, 2);
   const glOff = domOff.window.document.getElementById('graphGlCanvas').__fakeGl;
   const beforeOff = { ...glOff.__calls };
-  // Zoom in sharply with labels off: crosses psBucket so the shape atlas must
-  // re-rasterize (never stay stuck at low-res), while keeping edges untouched.
+  // Zoom in across several former shape-raster buckets: camera transforms may
+  // redraw, but must not recreate textures, vertex buffers, or index buffers.
   domOff.window.document.getElementById('btnZoomIn').click();
   domOff.window.document.getElementById('btnZoomIn').click();
   domOff.window.document.getElementById('btnZoomIn').click();
   await settle(domOff.window, 3);
-  assert.ok(glOff.__calls.texImage2D > beforeOff.texImage2D, 'zoom-in across psBucket with labels off re-rasterizes shape atlas');
-  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'shape-only reraster does not reallocate VBOs');
-  // Shape-only reraster updates at most grid + node quads (no edge VBO rebuild).
-  assert.ok(glOff.__calls.bufferSubData - beforeOff.bufferSubData <= 2, `shape-only reraster skips edges (delta=${glOff.__calls.bufferSubData - beforeOff.bufferSubData})`);
+  assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom does not recreate shape/text textures');
+  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom does not reallocate mesh/index buffers');
+  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData + 1, 'zoom uploads only the retained WebGL grid segment');
 
-  // Zooming out and back in within the already-rasterized psBucket stays strictly camera-only.
+  // Reverse direction across multiple buckets as well; only the camera uniform changes.
   domOff.window.document.getElementById('btnZoomOut').click();
-  await settle(domOff.window, 2);
-  const beforeInBucket = { ...glOff.__calls };
-  domOff.window.document.getElementById('btnZoomIn').click();
-  await settle(domOff.window, 2);
-  assert.equal(glOff.__calls.texImage2D, beforeInBucket.texImage2D, 'zoom-in within already-rasterized psBucket uploads no textures');
-  assert.equal(glOff.__calls.bufferData, beforeInBucket.bufferData, 'zoom-in within already-rasterized psBucket does not reallocate VBOs');
-  assert.ok(glOff.__calls.bufferSubData - beforeInBucket.bufferSubData <= 1, `zoom-in within psBucket stays camera-only (delta=${glOff.__calls.bufferSubData - beforeInBucket.bufferSubData})`);
+  domOff.window.document.getElementById('btnZoomOut').click();
+  domOff.window.document.getElementById('btnZoomOut').click();
+  await settle(domOff.window, 3);
+  assert.equal(glOff.__calls.texImage2D, beforeOff.texImage2D, 'zoom-out does not recreate textures');
+  assert.equal(glOff.__calls.bufferData, beforeOff.bufferData, 'zoom-out does not reallocate buffers');
+  assert.equal(glOff.__calls.bufferSubData, beforeOff.bufferSubData + 2, 'zoom-out updates only the retained WebGL grid segment on each camera bucket');
 
   // DPR 1->2 with labels off (even paired with a slight zoom-out so only DPR lifts pixelScale) re-rasterizes shapes.
   Object.defineProperty(domOff.window, 'devicePixelRatio', { configurable: true, value: 2 });
@@ -1771,7 +1843,7 @@ test('WebGL zoom-in rerasters shapes when crossing a psBucket (even with labels 
   domOn.window.close();
 });
 
-test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, avoids blanking when MAX_TEXTURE_SIZE clamps FBO, and uses vector fallback on deep zoom', async () => {
+test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan without a scene FBO', async () => {
   const graph = {
     version: 2,
     title: 'resolution-and-fbo',
@@ -1805,8 +1877,8 @@ test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, a
     dom.window.close();
   }
 
-  // 2. Odd viewport (1001x661, DPR 1): FBO padding stays even so pure-pan blits stay texel-aligned.
-  //    And when MAX_TEXTURE_SIZE < viewport, pure pan falls back to direct draw (never blank).
+  // 2. Odd viewport (1001x661, DPR 1): pure pan stays on the direct retained path,
+  //    independent of MAX_TEXTURE_SIZE because there is no intermediate scene texture.
   {
     const { dom } = createEditorDom(graph, {}, (window) => {
       installWebGLMock(window);
@@ -1827,31 +1899,41 @@ test('WebGL preserves DPR up to 4 (rounded), keeps pure-pan FBO texel-aligned, a
       dispatchPointer(dom.window, wrap, 'pointerup', { button: 1, pointerId: 1, pointerType: 'mouse', clientX: 500 + dx, clientY: 330 });
       await settle(dom.window, 2);
     };
-    await panOnce(40);
-    assert.ok(gl.__calls.fboSizes.length > 0, 'pure pan allocates scene FBO on odd viewport');
-    const lastFbo = gl.__calls.fboSizes[gl.__calls.fboSizes.length - 1];
-    assert.equal((lastFbo.w - 1001) % 2, 0, `FBO width delta is even (fboW=${lastFbo.w}, vpW=1001)`);
-    assert.equal((lastFbo.h - 661) % 2, 0, `FBO height delta is even (fboH=${lastFbo.h}, vpH=661)`);
-
-    // Shrink MAX_TEXTURE_SIZE below viewport and force a fresh FBO allocation by panning past margin.
-    gl._maxTextureSize = 512;
-    gl.__calls.fboSizes.length = 0;
     const beforePan = { ...gl.__calls };
-    await panOnce(900);
-    assert.equal(gl.__calls.fboSizes.length, 0, 'undersized MAX_TEXTURE_SIZE does not allocate scene FBO');
-    assert.equal(gl.__calls.fboDrawCalls, beforePan.fboDrawCalls, 'undersized MAX_TEXTURE_SIZE does not render into FBO');
-    assert.ok(gl.__calls.screenTexDraws > beforePan.screenTexDraws, 'pure pan falls back to direct draw of the textured node quad');
+    await panOnce(40);
+    assert.equal(gl.__calls.framebufferCreates, 0, 'pan does not allocate an intermediate framebuffer');
+    assert.equal(gl.__calls.framebufferBinds, 0, 'pan never switches away from the visible canvas');
+    assert.equal(gl.__calls.fboSizes.length, 0, 'pan does not allocate an intermediate scene texture');
+    assert.equal(gl.__calls.fboDrawCalls, beforePan.fboDrawCalls, 'all scene draws target the visible canvas');
+    assert.ok(gl.__calls.screenTexDraws > beforePan.screenTexDraws, 'pan redraws the retained textured node directly');
 
-    // 3. Deep zoom (pixelScale > 8 via max zoom at DPR 2) switches circle node to crisp GPU vector geometry (no 6-vert atlas quad).
+    // Scene rendering no longer depends on the texture-size limit.
+    gl._maxTextureSize = 512;
+    const beforeFarPan = { ...gl.__calls };
+    await panOnce(900);
+    assert.equal(gl.__calls.framebufferCreates, 0, 'large pan still allocates no framebuffer');
+    assert.equal(gl.__calls.framebufferBinds, 0, 'large pan stays bound to the visible canvas');
+    assert.equal(gl.__calls.fboSizes.length, 0, 'large pan still avoids an intermediate scene texture');
+    assert.equal(gl.__calls.fboDrawCalls, beforeFarPan.fboDrawCalls, 'large pan draws directly to the visible canvas');
+    assert.equal(gl.__calls.screenDrawCalls, beforeFarPan.screenDrawCalls + 1, 'large pan culls the now-offscreen node and submits only the retained WebGL grid');
+
+    // 3. Once DPR-dependent assets are prepared, deep zoom and pan reuse the
+    // same retained atlas quads and index buffers; only camera uniforms change.
     Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 2 });
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    await settle(dom.window, 2);
+    const beforeDeepZoom = { ...gl.__calls };
     for (let i = 0; i < 14; i++) dom.window.document.getElementById('btnZoomIn').click();
     dom.window.dispatchEvent(new dom.window.Event('blur'));
     await settle(dom.window, 2);
-    const beforeDeep = { ...gl.__calls };
+    assert.equal(gl.__calls.texImage2D, beforeDeepZoom.texImage2D, 'deep zoom does not recreate atlas textures');
+    assert.equal(gl.__calls.bufferData, beforeDeepZoom.bufferData, 'deep zoom does not recreate mesh/index buffers');
+    assert.equal(gl.__calls.bufferSubData, beforeDeepZoom.bufferSubData + 1, 'deep zoom uploads only the retained WebGL grid segment');
+    const beforeDeepPan = { ...gl.__calls };
     await panOnce(10);
-    assert.equal(gl.__calls.screenTexDraws, beforeDeep.screenTexDraws, 'deep zoom (>8x) bypasses shape atlas quads');
-    assert.ok(gl.__calls.screenDrawVerts - beforeDeep.screenDrawVerts >= 48 * 3, `deep zoom renders tessellated vector circle (verts=${gl.__calls.screenDrawVerts - beforeDeep.screenDrawVerts})`);
+    assert.ok(gl.__calls.clear > beforeDeepPan.clear, 'deep-zoom pan redraws the visible canvas');
+    assert.equal(gl.__calls.texImage2D, beforeDeepPan.texImage2D, 'deep-zoom pan keeps textures unchanged');
+    assert.equal(gl.__calls.bufferSubData, beforeDeepPan.bufferSubData, 'deep-zoom pan reuses the grid segment within its retained bounds');
     dom.window.close();
   }
 });
-

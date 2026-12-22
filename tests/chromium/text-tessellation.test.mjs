@@ -49,8 +49,8 @@ const GRAPH = {
 
 const HOOK = `
 globalThis.__tess = {
-  glyphRasterStats, GlTextCache, sessionFonts, runtimeParsedFonts,
-  fontOutlineProblem, ensureRuntimeFont, parseRuntimeFont,
+  glyphRasterStats, GlTextCache, graphGl, sessionFonts, runtimeParsedFonts,
+  fontOutlineProblem, ensureRuntimeFont, parseRuntimeFont, graphGlRender, currentCamera, state,
 };`;
 
 /**
@@ -234,7 +234,7 @@ async function tracedMake(page, { key, text, fontPx, family, outlineMode = 'none
     window.__traceOn = false;
     window.__captureShots = false;
     return {
-      entry: entry ? { w: entry.w, h: entry.h, textW: entry.textW, fontPx: entry.fontPx } : null,
+      entry: entry ? { w: entry.w, h: entry.h, textW: entry.textW, fontPx: entry.fontPx, layoutW: entry.layoutW, layoutH: entry.layoutH, cropX: entry.cropX || 0, cropY: entry.cropY || 0 } : null,
       hit: Boolean(entry2),
       afterClearEntry: entry3 ? { w: entry3.w, h: entry3.h } : null,
       before, afterMake, afterHit, afterClear,
@@ -251,6 +251,15 @@ const delta = (a, b) => {
   for (const k of Object.keys(a)) d[k] = b[k] - a[k];
   return d;
 };
+
+function cropRgba(data, width, x, y, cropWidth, cropHeight) {
+  const out = new Uint8ClampedArray(cropWidth * cropHeight * 4);
+  for (let row = 0; row < cropHeight; row++) {
+    const from = ((y + row) * width + x) * 4;
+    out.set(data.subarray(from, from + cropWidth * 4), row * cropWidth * 4);
+  }
+  return out;
+}
 
 function referenceFor(text, fontPx, outlineWidth = 0) {
   const font = parsedTessFont();
@@ -289,24 +298,27 @@ test('tessellated labels stage reference-matching pixels with no Canvas text/pat
   // The staged pixels must match an independent reference rasterisation.
   const { box, expected } = referenceFor(text, fontPx);
   const shot = run.shots[0];
-  assert.equal(shot.w, box.w, 'staged width matches the mirrored box layout');
-  assert.equal(shot.h, box.h, 'staged height matches the mirrored box layout');
+  assert.equal(run.entry.layoutW, box.w, 'layout width retains the mirrored full box');
+  assert.equal(run.entry.layoutH, box.h, 'layout height retains the mirrored full box');
+  assert.equal(shot.w, run.entry.w, 'staged width uses the cropped sprite bounds');
+  assert.equal(shot.h, run.entry.h, 'staged height uses the cropped sprite bounds');
   const actual = Uint8ClampedArray.from(shot.data);
-  const diff = rgbaDiff(actual, expected);
+  const expectedCropped = cropRgba(expected, box.w, run.entry.cropX, run.entry.cropY, shot.w, shot.h);
+  const diff = rgbaDiff(actual, expectedCropped);
   assert.ok(diff.mean < 4, `staged pixels match the reference (mean ${diff.mean.toFixed(2)}/255, worst ${diff.max})`);
-  const structural = edgeBoundErrors(actual, expected, box.w, box.h, 64);
+  const structural = edgeBoundErrors(actual, expectedCropped, shot.w, shot.h, 64);
   assert.equal(structural.offEdge, 0, `every large difference sits on an antialiased edge (${JSON.stringify(structural)})`);
 
   // Counters are holes in the real staged raster: the O counter centre is
   // transparent while the ring around it is solid.
-  const at = (x, y) => actual[(y * box.w + x) * 4 + 3];
-  const oCx = Math.round(box.originX + 330 / 1000 * fontPx);
-  const oCy = Math.round(box.baseline - 360 / 1000 * fontPx);
+  const at = (x, y) => actual[(y * shot.w + x) * 4 + 3];
+  const oCx = Math.round(box.originX + 330 / 1000 * fontPx) - run.entry.cropX;
+  const oCy = Math.round(box.baseline - 360 / 1000 * fontPx) - run.entry.cropY;
   assert.ok(at(oCx, oCy) < 30, `O counter centre is a hole (alpha ${at(oCx, oCy)})`);
   let ring = 0;
   for (let dx = -1; dx <= 1; dx++) ring = Math.max(ring, at(oCx + Math.round(0.22 * fontPx) + dx, oCy));
   assert.ok(ring > 200, `O ring is solid (alpha ${ring})`);
-  assert.ok(inkStats(actual, box.w, box.h).ink > 300, 'the staged raster carries real ink');
+  assert.ok(inkStats(actual, shot.w, shot.h).ink > 300, 'the staged raster carries real ink');
 
   // Atlas lifecycle on the real GL context: a hit does no work, flush and
   // clear leave the context error-free, and a re-raster happens after clear.
@@ -320,6 +332,58 @@ test('tessellated labels stage reference-matching pixels with no Canvas text/pat
   assert.ok(run.afterClearEntry, 'the entry survives a clear + re-raster');
   assert.equal(run.errAfterClear, 0, `re-raster leaves no GL error (${run.errAfterClear})`);
   assert.equal((await glFlags(page)).glError, 0, 'the app GL context stays error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('outline-backed label rasters reuse a supersampled tier for nearby zoom sizes', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 8);
+  const result = await page.evaluate(() => {
+    const { graphGl, glyphRasterStats } = window.__tess;
+    const cache = graphGl.textCache;
+    const before = glyphRasterStats.tessellated;
+    const make = px => cache.make(`t:OBe|${px}|TessQA|#ffffff|none|#020617|0`, 'OBe', px, 'TessQA', '#ffffff', 'none', '#020617', 0, 400, true);
+    const first = make(40);
+    const afterFirst = glyphRasterStats.tessellated;
+    const next = make(42);
+    return {
+      same: first === next,
+      fontPx: first?.fontPx,
+      before,
+      afterFirst,
+      afterNext: glyphRasterStats.tessellated,
+      hasFirst: Boolean(first),
+    };
+  });
+  assert.ok(result.hasFirst, 'the parsed outline face creates a label raster');
+  assert.equal(result.same, true, 'nearby requested sizes resolve to the same raster tier and cache entry');
+  assert.ok(result.fontPx >= 42 && result.fontPx <= 51, `tier is supersampled but bounded (${result.fontPx}px for 40–42px requests)`);
+  assert.ok(result.afterFirst > result.before, 'first use rasterizes tessellated glyphs');
+  assert.equal(result.afterNext, result.afterFirst, 'the nearby zoom size reuses pixels without rerasterizing the full label');
+  assert.equal((await glFlags(page)).glError, 0, 'tier reuse leaves WebGL error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('different long labels reuse cached per-glyph triangle geometry', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 10);
+  const result = await page.evaluate(({ family }) => {
+    const gl = document.getElementById('graphGlCanvas').getContext('webgl');
+    const cache = new window.__tess.GlTextCache(gl);
+    const before = { ...window.__tess.glyphRasterStats };
+    // Deliberately use different strings at the same raster size. The common
+    // symbols should hit the geometry cache even though each whole label is a
+    // distinct texture entry.
+    cache.make('geometry-label-a', 'OBe', 44, family, '#fff', 'none', '#000', 0);
+    cache.make('geometry-label-b', 'eBO', 44, family, '#fff', 'none', '#000', 0);
+    const after = { ...window.__tess.glyphRasterStats };
+    cache.dispose();
+    return { before, after };
+  }, { family: FONT_FAMILY });
+  assert.ok(result.after.geometryCacheBuilds > result.before.geometryCacheBuilds, 'first labels build symbol triangles');
+  assert.ok(result.after.geometryCacheHits > result.before.geometryCacheHits, 'the second distinct string reuses shared symbol triangles');
   assert.deepEqual(consoleErrors, []);
 });
 
@@ -360,6 +424,99 @@ test('the live WebGL renderer draws fixture-font labels through tessellation', a
   assert.deepEqual(consoleErrors, []);
 });
 
+test('live WebGL composes shared glyph masks into one quad sprite per long label', async t => {
+  const graph = JSON.parse(JSON.stringify(GRAPH));
+  graph.nodes[0].label = 'OBeAVI OBeAVI';
+  const { page, consoleErrors } = await open(t, { graph });
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 10);
+  const info = await page.evaluate(({ label }) => {
+    const cache = window.__tess.graphGl.textCache;
+    const parent = Array.from(cache.map.values()).find(entry => entry.glyphComposite && entry.key.includes(label));
+    const glyphEntries = Array.from(cache.map.keys()).filter(key => key.startsWith('glyph:'));
+    return {
+      parts: parent?.glyphCount || 0,
+      uniqueGlyphMasks: parent?.glyphRefs?.length || 0,
+      composite: Boolean(parent?.glyphComposite),
+      glyphTextures: glyphEntries.length,
+      tessellated: window.__tess.glyphRasterStats.tessellated,
+      glError: cache.gl.getError(),
+    };
+  }, { label: graph.nodes[0].label });
+  await hideHud(page);
+  const ink = await colorInk(page, '#graphGlCanvas', '#ffffff');
+  assert.equal(info.parts, Array.from(graph.nodes[0].label).length, 'live scene keeps individually cached glyph masks');
+  assert.ok(info.uniqueGlyphMasks > 0 && info.uniqueGlyphMasks < info.parts, 'composite retains only unique glyph-mask references');
+  assert.equal(info.composite, true, 'the glyph masks are assembled into a single atlas tile for drawing');
+  assert.ok(info.glyphTextures > 0 && info.glyphTextures < info.parts, `repeated symbols share atlas entries (${info.glyphTextures} textures for ${info.parts} symbols)`);
+  assert.ok(info.tessellated > 0, 'live WebGL labels pass through glyph tessellation');
+  assert.ok(ink > 50, 'the composed glyph-mask tile paints visible label pixels');
+  assert.equal(info.glError, 0, 'glyph composition leaves the real WebGL context error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('zoom-preview frames defer text and shape rerasterization until camera commit', async t => {
+  const { page, consoleErrors } = await open(t);
+  await uploadFont(page, FONT_FAMILY, OTF());
+  await settle(page, 8);
+  const result = await page.evaluate(() => {
+    const h = window.__tess;
+    const g = h.graphGl;
+    const base = h.currentCamera();
+    const factor = 2;
+    const camera = {
+      ...base,
+      x: base.x + (base.w - base.w / factor) / 2,
+      y: base.y + (base.h - base.h / factor) / 2,
+      w: base.w / factor,
+      h: base.h / factor,
+    };
+    const textBefore = g.lastTextZoomBucket;
+    const shapeBefore = g.lastNodePsBucket;
+    h.graphGlRender(camera, true);
+    const textPreview = g.lastTextZoomBucket;
+    const shapePreview = g.lastNodePsBucket;
+    const previewError = g.gl?.getError?.() ?? null;
+    h.graphGlRender(camera, false);
+    return {
+      textBefore, textPreview, textCommitted: g.lastTextZoomBucket,
+      shapeBefore, shapePreview, shapeCommitted: g.lastNodePsBucket,
+      previewError, commitError: g.gl?.getError?.() ?? null,
+    };
+  });
+  assert.equal(result.textPreview, result.textBefore, 'zoom preview keeps the current text raster tier');
+  assert.equal(result.shapePreview, result.shapeBefore, 'zoom preview keeps the current shape raster tier');
+  assert.ok(result.textCommitted > result.textBefore, 'commit rerasterizes text at the final zoom tier');
+  assert.ok(result.shapeCommitted > result.shapeBefore, 'commit rerasterizes shapes at the final zoom tier');
+  assert.equal(result.previewError, 0, 'preview draw is error-free');
+  assert.equal(result.commitError, 0, 'committed reraster draw is error-free');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('retained camera-only frames reuse the verified scene geometry hash', async t => {
+  const { page, consoleErrors } = await open(t);
+  const result = await page.evaluate(() => {
+    const g = window.__tess.graphGl;
+    const cam = window.__tess.currentCamera();
+    g.cameraOnlyGeomHashSkips = 0;
+    window.__tess.graphGlRender({ ...cam, x: cam.x + 1 }, true);
+    window.__tess.graphGlRender({ ...cam, x: cam.x + 2 }, true);
+    return {
+      skips: g.cameraOnlyGeomHashSkips || 0,
+      visited: g.lastGeomHashNodesVisited || 0,
+      hashValid: g.fpHashValid,
+      nodeRef: g.fpNodesRef === window.__tess.state.nodes,
+      edgeRef: g.fpEdgesRef === window.__tess.state.edges,
+      glError: g.gl?.getError?.() ?? null,
+    };
+  });
+  assert.ok(result.hashValid && result.nodeRef && result.edgeRef, 'the full rendered scene has a verified, unchanged snapshot');
+  assert.equal(result.skips, 2, 'each camera-only preview reuses its scene hash');
+  assert.equal(result.visited, 0, 'camera previews scan no node geometry');
+  assert.equal(result.glError, 0);
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('the staged raster scales with the requested pixel size and device pixel ratio', async t => {
   const { browser, page, consoleErrors } = await open(t);
 
@@ -382,11 +539,15 @@ test('the staged raster scales with the requested pixel size and device pixel ra
   const inkLarge = inkStats(Uint8ClampedArray.from(large.shots[0].data), large.shots[0].w, large.shots[0].h).ink;
   assert.ok(inkLarge > inkSmall * 2.5, `ink grows with the raster size (${inkSmall} -> ${inkLarge})`);
   const { box, expected } = referenceFor('OI', 32);
-  const actual = Uint8ClampedArray.from(large.shots[0].data);
-  assert.equal(large.shots[0].w, box.w);
-  const diff = rgbaDiff(actual, expected);
-  assert.ok(diff.mean < 4, `32px raster matches the reference (mean ${diff.mean.toFixed(2)})`);
-  assert.equal(edgeBoundErrors(actual, expected, box.w, box.h, 64).offEdge, 0, 'differences stay edge-only');
+  const shot = large.shots[0];
+  const actual = Uint8ClampedArray.from(shot.data);
+  assert.equal(large.entry.layoutW, box.w);
+  assert.equal(large.entry.layoutH, box.h);
+  assert.equal(shot.w, large.entry.w);
+  const expectedCropped = cropRgba(expected, box.w, large.entry.cropX, large.entry.cropY, shot.w, shot.h);
+  const diff = rgbaDiff(actual, expectedCropped);
+  assert.ok(diff.mean < 4, `32px cropped raster matches the reference (mean ${diff.mean.toFixed(2)})`);
+  assert.equal(edgeBoundErrors(actual, expectedCropped, shot.w, shot.h, 64).offEdge, 0, 'differences stay edge-only');
 
   // Device pixel ratio: at 2x the same labels stage a ~2x wider raster.
   const { page: page2, consoleErrors: errors2 } = await openPage(browser, { deviceScaleFactor: 2 });
