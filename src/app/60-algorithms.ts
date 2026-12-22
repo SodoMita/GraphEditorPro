@@ -43,7 +43,7 @@
     const deg = new Map(state.nodes.map(n=>[n.id,{in:0,out:0,total:0}]));
     for(const e of state.edges){ const a=deg.get(e.from), b=deg.get(e.to); if(!a||!b) continue; a.out++; b.in++; a.total++; b.total++; if(edgeIsUndirected(e) || edgeDirection(e)==='mutual'){ a.in++; b.out++; } }
     const maxDeg = [...deg.entries()].sort((a,b)=>b[1].total-a[1].total)[0];
-    return I18N.t('graph_statistics') + '\n' + I18N.t('nodes_label') + ' ' + state.nodes.length + '\n' + I18N.t('edges_label') + ' ' + state.edges.length + ' (' + directed + ' ' + (I18N.current==='ru'?'направленных':'directed') + ', ' + mutual + ' ' + I18N.t('mutual') + ', ' + undirected + ' ' + (I18N.current==='ru'?'ненаправленных':'undirected') + ')\n' + I18N.t('density') + ' ' + density() + '\n' + I18N.t('highest_degree') + ' ' + (maxDeg ? labelOf(maxDeg[0]) + ' (' + maxDeg[1].total + ')' : I18N.t('na'));
+    return I18N.t('graph_statistics') + '\n' + I18N.t('nodes_label') + ' ' + state.nodes.length + '\n' + I18N.t('edges_label') + ' ' + state.edges.length + ' (' + I18N.t('stats_edge_kinds', {d: directed, m: mutual, u: undirected}) + ')\n' + I18N.t('density') + ' ' + density() + '\n' + I18N.t('highest_degree') + ' ' + (maxDeg ? labelOf(maxDeg[0]) + ' (' + maxDeg[1].total + ')' : I18N.t('na'));
   }
   function density(){ const n=state.nodes.length; if(n<2) return '0'; return (state.edges.length / (n*(n-1))).toFixed(3); }
   function labelOf(id){ return nodeById(id)?.label || id; }

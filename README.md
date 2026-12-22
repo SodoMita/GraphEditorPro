@@ -134,7 +134,8 @@ The TypeScript files are deliberately ordered in `tsconfig.json`. They form one 
 
 | File | Responsibility |
 | --- | --- |
-| `src/app/00-i18n.ts` | English/Russian translations and language switching |
+| `src/app/00-i18n.ts` | Language service: switching, persistence, plural rules, and locale registration |
+| `src/app/i18n-base.ts` + `src/app/i18n-<lang>.ts` | English/Russian base dictionary (715 keys) and the eight additional locales (de, fr, es, pt, it, zh, ja, ko), merged at startup by `I18N.registerLocale` |
 | `src/app/10-core.ts` | Types, state, validation, history, shared utilities, and the in-app dialog system |
 | `src/app/20-rendering.ts` | SVG, matrix, edge-list, and selection rendering |
 | `src/app/30-graph-editing.ts` | Graph mutations, selection, sorting, and matrix editing |

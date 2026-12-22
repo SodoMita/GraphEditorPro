@@ -3,12 +3,23 @@ declare const GepOpenTypeModule: {
   earcut(data: ArrayLike<number>, holes?: ArrayLike<number> | null, dim?: number): number[];
   inflate(input: Uint8Array, output: Uint8Array): void;
 };
-type Translation = Readonly<{
+type Translation = {
   en: string;
   ru: string;
-  /** Russian plural forms for a numeric `{n}`: [one, few, many]. */
-  ruPlural?: readonly [string, string, string];
-}>;
+  /** Any other supported locale (de, fr, es, pt, it, zh, ja, ko). */
+  [lang: string]: string | undefined;
+};
+
+/** A bundle of translations for one additional locale, registered at load time. */
+type LocaleBundle = {
+  strings: Record<string, string>;
+  dynamic: Record<string, string>;
+  nouns: Record<string, readonly string[]>;
+  /** Index selector for a counted noun: (n) => form index. Defaults to en-style. */
+  pluralRule?: (n: number) => number;
+  /** Separator between a count and its counted noun; CJK locales use "". */
+  nounSep?: string;
+};
 type AnyRecord = Record<string, any>;
 
 type GraphMode = 'select' | 'move' | 'node' | 'edge';
@@ -111,11 +122,28 @@ interface GraphState {
 interface I18nService {
   strings: Record<string, Translation>;
   dynamic: Record<string, Translation>;
-  nouns: Record<'en' | 'ru', Record<string, readonly string[]>>;
-  current: 'en' | 'ru';
+  nouns: Record<string, Record<string, readonly string[]>>;
+  current: string;
+  /** doc_title applied last time and the one before it: while the document
+   *  title equals either, it is still the default placeholder and follows a
+   *  language switch instead of a hardcoded translation list. */
+  lastDocTitle: string;
+  prevDocTitle: string;
+  /** Supported language codes in toggle order. */
+  languages: string[];
+  /** Self-name of each language, for the switch toast and the selector. */
+  langNames: Record<string, string>;
+  /** Which noun form a count selects, per language. */
+  pluralRules: Record<string, (n: number) => number>;
+  /** Count-to-noun separator per language (CJK locales use ""). */
+  nounSep: Record<string, string>;
   t(key: string, params?: Record<string, unknown>): string;
   plural(count: unknown, forms: readonly string[]): string;
   applyAll(): void;
+  /** Switch to a supported language code; false when unsupported, true when applied or already current. */
+  setLang(lang: string): boolean;
   toggle(): void;
   load(): void;
+  /** Merge a locale bundle (strings, dynamic, nouns, plural rule) at startup. */
+  registerLocale(lang: string, locale: LocaleBundle): void;
 }
