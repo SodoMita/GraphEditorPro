@@ -213,6 +213,7 @@ I18N.registerLocale('fr', {
     'label_outline_mode_outline': 'Contour',
     'label_outline_mode_plate': 'Plaque d\'arrière-plan',
     'label_outline_mode_none': 'Aucun',
+    'label_occlusion_culling': 'Écarter les glyphes hors écran',
     'label_outline_color': 'Couleur du contour',
     'label_outline_width': 'Épaisseur du contour',
     'labels_auto': 'Auto (masquer quand il y en a beaucoup)',

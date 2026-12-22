@@ -213,6 +213,7 @@ I18N.registerLocale('ja', {
     'label_outline_mode_outline': '縁取り',
     'label_outline_mode_plate': '背景プレート',
     'label_outline_mode_none': 'なし',
+    'label_occlusion_culling': '画面外のテキストグリフをカリング',
     'label_outline_color': '縁取りの色',
     'label_outline_width': '縁取りの太さ',
     'labels_auto': '自動（ノードが多いとき非表示）',

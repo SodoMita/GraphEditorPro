@@ -1052,6 +1052,7 @@
     $('#defLabelOutlineColor').addEventListener('input', e => { gd().labelOutlineColor = e.target.value; queueRender(false); saveLiveDocumentEdit(); });
     $('#defLabelOutlineColor').addEventListener('change', () => pushHistory('label outline color'));
     $('#defLabelOutlineWidth').addEventListener('change', e => { gd().labelOutlineWidth = clamp(finite(e.target.value,4),0,10); e.target.value = gd().labelOutlineWidth; pushHistory('label outline width'); queueRender(false); saveSoon(); });
+    $('#defLabelOcclusionCulling').addEventListener('change', e => { gd().labelOcclusionCulling = Boolean(e.target.checked); pushHistory('label occlusion culling'); queueRender(false); saveSoon(); });
     $('#defEdgeWeightMode').addEventListener('change', e => { gd().edgeWeightMode = e.target.value; pushHistory('edge weight mode'); updateEdgeWeightModeVisibility(); queueRender(false); saveSoon(); });
     $('#defEdgeWeightMin').addEventListener('change', e => { gd().edgeWeightMin = finite(e.target.value, 1); pushHistory('edge weight min'); queueRender(false); saveSoon(); });
     $('#defEdgeWeightMax').addEventListener('change', e => { gd().edgeWeightMax = finite(e.target.value, 10); pushHistory('edge weight max'); queueRender(false); saveSoon(); });
@@ -1064,10 +1065,10 @@
     $('#defEdgeWeightColorHigh').addEventListener('change', () => pushHistory('edge weight color high'));
     $('#canvasBgColor').addEventListener('input', e => { state.settings.canvasBgColor = e.target.value; updateGridBackground(); saveLiveDocumentEdit(); });
     $('#canvasBgColor').addEventListener('change', () => pushHistory('canvas bg color'));
-    $('#gridMinorColor').addEventListener('input', e => { state.settings.gridMinorColor = e.target.value; updateGridBackground(); saveLiveDocumentEdit(); });
+    $('#gridMinorColor').addEventListener('input', e => { state.settings.gridMinorColor = e.target.value; updateGridBackground(); saveLiveDocumentEdit(); queueRender(); });
     $('#gridMinorColor').addEventListener('change', () => pushHistory('grid minor color'));
     $('#gridMinorAlpha').addEventListener('change', e => { state.settings.gridMinorAlpha = clamp(finite(e.target.value,0.105),0,1); e.target.value=state.settings.gridMinorAlpha; pushHistory('grid minor alpha'); updateGridBackground(); saveSoon(); });
-    $('#gridMajorColor').addEventListener('input', e => { state.settings.gridMajorColor = e.target.value; updateGridBackground(); saveLiveDocumentEdit(); });
+    $('#gridMajorColor').addEventListener('input', e => { state.settings.gridMajorColor = e.target.value; updateGridBackground(); saveLiveDocumentEdit(); queueRender(); });
     $('#gridMajorColor').addEventListener('change', () => pushHistory('grid major color'));
     $('#gridMajorAlpha').addEventListener('change', e => { state.settings.gridMajorAlpha = clamp(finite(e.target.value,0.16),0,1); e.target.value=state.settings.gridMajorAlpha; pushHistory('grid major alpha'); updateGridBackground(); saveSoon(); });
     $('#defNodeType').addEventListener('change', e => { nd().type = e.target.value.slice(0,40); invalidateTypeLists(); pushHistory('default node type'); queueRender(false); saveSoon(); syncEditTypeLists(); renderSelectionPanel(); });

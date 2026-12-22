@@ -213,6 +213,7 @@ I18N.registerLocale('ko', {
     'label_outline_mode_outline': '외곽선',
     'label_outline_mode_plate': '배경 판',
     'label_outline_mode_none': '없음',
+    'label_occlusion_culling': '화면 밖 텍스트 글리프 컬링',
     'label_outline_color': '외곽선 색',
     'label_outline_width': '외곽선 두께',
     'labels_auto': '자동 (노드가 많을 때 숨김)',

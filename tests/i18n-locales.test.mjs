@@ -275,7 +275,7 @@ test('help paragraphs keep their HTML markup in every new language', async () =>
 test('every generated locale file covers exactly the base key set', async () => {
   const base = await readFile('src/app/i18n-base.ts', 'utf8');
   const baseKeys = new Set([...base.matchAll(/^  '([^']+)':/gm)].map(match => match[1]));
-  assert.equal(baseKeys.size, 715, 'base dictionary has 715 unique keys');
+  assert.equal(baseKeys.size, 716, 'base dictionary has 716 unique keys');
 
   for (const lang of NEW_LANGS) {
     const source = await readFile(`src/app/i18n-${lang}.ts`, 'utf8');
@@ -283,8 +283,8 @@ test('every generated locale file covers exactly the base key set', async () => 
     assert.ok(source.includes('nouns: {'), `${lang} embeds its noun table`);
 
     const keys = [...source.matchAll(/^    '([^']+)':/gm)].map(match => match[1]);
-    assert.equal(keys.length, 715, `${lang} has 715 entries`);
-    assert.equal(new Set(keys).size, 715, `${lang} entries are unique`);
+    assert.equal(keys.length, 716, `${lang} has 716 entries`);
+    assert.equal(new Set(keys).size, 716, `${lang} entries are unique`);
     assert.deepEqual(new Set(keys), baseKeys, `${lang} keys match the base set`);
 
     for (const line of source.split('\n')) {

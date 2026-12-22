@@ -254,11 +254,12 @@ test('grid decimates instead of clamping at low zoom, staying world-locked', asy
   // drift diagonally relative to the nodes).
   assert.equal(at12000.minor / 40, 3, '12000 zoom decimates to every 3rd grid cell');
   assert.equal(at20000.minor / 40, 4, '20000 zoom decimates to every 4th grid cell');
-  // Both paths paint both axes; no CSS gradient layer can crop or drift.
+  // In SVG mode, both world-space paths paint both axes. The backdrop's CSS
+  // gradient is reserved for WebGL and explicitly disabled here.
   for (const [name, count] of Object.entries(at1000.paths)) {
     assert.ok(count > 0, `the grid paints ${name} lines`);
   }
-  assert.equal(gridLayer.style.backgroundImage, '', 'the grid is not a CSS gradient');
+  assert.equal(gridLayer.style.backgroundImage, 'none', 'SVG mode disables the WebGL CSS gradient');
   assert.deepEqual(errors.map(error => error.message), []);
   dom.window.close();
 });

@@ -213,6 +213,7 @@ I18N.registerLocale('de', {
     'label_outline_mode_outline': 'Kontur',
     'label_outline_mode_plate': 'Hintergrundplatte',
     'label_outline_mode_none': 'Keine',
+    'label_occlusion_culling': 'Textglyphen außerhalb des Bildschirms verwerfen',
     'label_outline_color': 'Konturfarbe',
     'label_outline_width': 'Konturbreite',
     'labels_auto': 'Auto (ausblenden bei vielen Knoten)',

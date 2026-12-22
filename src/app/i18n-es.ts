@@ -213,6 +213,7 @@ I18N.registerLocale('es', {
     'label_outline_mode_outline': 'Contorno',
     'label_outline_mode_plate': 'Placa de fondo',
     'label_outline_mode_none': 'Ninguno',
+    'label_occlusion_culling': 'Descartar glifos fuera de pantalla',
     'label_outline_color': 'Color del contorno',
     'label_outline_width': 'Grosor del contorno',
     'labels_auto': 'Automático (ocultar cuando hay muchos nodos)',

@@ -213,6 +213,7 @@ I18N.registerLocale('it', {
     'label_outline_mode_outline': 'Contorno',
     'label_outline_mode_plate': 'Piastra di sfondo',
     'label_outline_mode_none': 'Nessuno',
+    'label_occlusion_culling': 'Scarta glifi fuori schermo',
     'label_outline_color': 'Colore del contorno',
     'label_outline_width': 'Spessore del contorno',
     'labels_auto': 'Auto (nascondi quando ce ne sono molte)',

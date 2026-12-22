@@ -215,6 +215,7 @@ const I18N_BASE_STRINGS = {
   'label_outline_mode_outline': { en: 'Outline', ru: 'Контур' },
   'label_outline_mode_plate': { en: 'Background plate', ru: 'Подложка' },
   'label_outline_mode_none': { en: 'None', ru: 'Без контура' },
+  'label_occlusion_culling': { en: 'Cull offscreen text glyphs', ru: 'Не отображать символы за границами экрана' },
   'label_outline_color': { en: 'Outline color', ru: 'Цвет контура' },
   'label_outline_width': { en: 'Outline width', ru: 'Толщина контура' },
   'labels_auto': { en: 'Auto (hide when many nodes)', ru: 'Авто (скрывать, если узлов много)' },

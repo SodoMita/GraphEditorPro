@@ -213,6 +213,7 @@ I18N.registerLocale('zh', {
     'label_outline_mode_outline': '描边',
     'label_outline_mode_plate': '背景板',
     'label_outline_mode_none': '无',
+    'label_occlusion_culling': '剔除屏幕外的文字字形',
     'label_outline_color': '描边颜色',
     'label_outline_width': '描边宽度',
     'labels_auto': '自动（节点多时隐藏）',

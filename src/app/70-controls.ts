@@ -455,6 +455,8 @@
     set('defLabelOutline', gd.labelOutline || 'outline');
     set('defLabelOutlineColor', gd.labelOutlineColor || '#020617');
     set('defLabelOutlineWidth', gd.labelOutlineWidth ?? 4);
+    const labelCull = $('#defLabelOcclusionCulling') as HTMLInputElement | null;
+    if (labelCull) labelCull.checked = gd.labelOcclusionCulling !== false;
     set('defEdgeWeightMode', gd.edgeWeightMode || 'number');
     set('defEdgeWeightMin', gd.edgeWeightMin ?? 1);
     set('defEdgeWeightMax', gd.edgeWeightMax ?? 10);
