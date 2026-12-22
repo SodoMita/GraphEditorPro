@@ -322,6 +322,8 @@ test('webgl: backend activates, canvas is visible, real pixels are rasterised', 
   assert.equal(b.select, 'webgl');
   assert.match(b.wrapClass, /webgl-active/);
   assert.equal(b.canvasDisplay, 'block', 'GL canvas must be visible in webgl mode');
+  const contextAttributes = await page.evaluate(() => document.getElementById('graphGlCanvas').getContext('webgl')?.getContextAttributes());
+  assert.equal(contextAttributes?.alpha, false, 'the visible WebGL canvas uses an opaque drawing buffer');
   assert.equal(b.svgNodes, 0, 'no per-node SVG DOM in webgl mode');
   assert.match(b.a11y, /Graph \(WebGL\): 3 nodes, 3 edges/);
 
@@ -335,6 +337,20 @@ test('webgl: backend activates, canvas is visible, real pixels are rasterised', 
   assert.ok(px.blobs['#0ea5e9']?.count > 50, 'circle node fill (Alpha, #0ea5e9) is on screen');
   assert.ok(px.blobs['#22c55e']?.count > 50, 'square node fill (Beta, #22c55e) is on screen');
   assert.ok(px.blobs['#f59e0b']?.count > 50, 'diamond node fill (Gamma, #f59e0b) is on screen');
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('webgl: opaque canvas preserves the selected background beneath the GL grid', async t => {
+  const graph = {
+    version: 2, title: 'opaque-canvas-background', mode: 'select', nodes: [], edges: [],
+    settings: { renderBackend: 'webgl', canvasBgColor: '#123456', graphDefaults: { labelsPolicy: 'off' } },
+  };
+  const { page, consoleErrors } = await open(t, { graph });
+  const attrs = await page.evaluate(() => document.getElementById('graphGlCanvas').getContext('webgl')?.getContextAttributes());
+  assert.equal(attrs?.alpha, false, 'opaque output avoids a full-canvas alpha composite');
+  const bgCount = await regionCount(page, '#graphGlCanvas', { x0: 0, y0: 0, x1: 1200, y1: 800 }, '#123456');
+  assert.ok(bgCount > 100, `blank canvas pixels retain the selected background color (${bgCount} sampled pixels)`);
+  assert.equal((await glFlags(page)).glError, 0);
   assert.deepEqual(consoleErrors, []);
 });
 

@@ -2266,7 +2266,10 @@
     // multisample surface at every DPR. At DPR 1 this is a deliberate quality /
     // throughput tradeoff: SwiftShader measurements showed MSAA nearly doubled
     // retained camera GPU time for the 100-node, 180-edge 640x480 workload.
-    const contextOptions = { alpha: true, antialias: false, premultipliedAlpha: true };
+    // The grid layer already defines the canvas background. An opaque drawing
+    // buffer avoids blending the entire full-size WebGL surface over that DOM
+    // layer on every presentation.
+    const contextOptions = { alpha: false, antialias: false, premultipliedAlpha: false };
     const gl = (canvas.getContext('webgl', contextOptions)
       || canvas.getContext('experimental-webgl', contextOptions)) as WebGLRenderingContext | null;
     if (!gl) return false;
@@ -2801,9 +2804,9 @@
     gl.viewport(0, 0, graphGl.canvas!.width, graphGl.canvas!.height);
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied alpha canvas
-    const c = bg || [0,0,0,0];
-    gl.clearColor(c[0], c[1], c[2], c[3]);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied-alpha geometry over the opaque canvas
+    const c = bg || parseCssColorToRgba(state.settings?.canvasBgColor || '#020617', '#020617');
+    gl.clearColor(c[0], c[1], c[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
 
@@ -4413,9 +4416,8 @@
         }
         return;
       }
-      // The canvas is transparent (alpha:true, premultiplied). Filling it with
-      // an opaque canvasBgColor here would paint over the themed DOM background.
-      // Keep the scene transparent; grid geometry is drawn in the GL grid segment.
+      // Clear the opaque drawing buffer to the selected canvas background; the
+      // retained WebGL grid and graph geometry are then drawn over that color.
       graphGlClear();
       gAny.screenDirty = false;
       if (repaintOnly) {

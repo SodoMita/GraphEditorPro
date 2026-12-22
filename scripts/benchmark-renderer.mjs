@@ -2,7 +2,8 @@
 // Run after `npm run build` with BROWSER_DIR pointing at a Chromium runtime, e.g.
 // BROWSER_DIR=/tmp/browser-runtime node scripts/benchmark-renderer.mjs
 // Optional A/B controls: BENCH_FONT_FILE, BENCH_FONT_FAMILY,
-// BENCH_FONT_STYLE=smooth|pixel, BENCH_LABEL_BACKGROUND=none|plate.
+// BENCH_FONT_STYLE=smooth|pixel, BENCH_LABEL_BACKGROUND=none|plate,
+// BENCH_TRANSPARENT=1 to compare the former transparent canvas against opaque output.
 import { pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -152,15 +153,29 @@ try {
   page.on('crash', () => console.error('benchmark page crashed'));
   page.on('pageerror', error => console.error(`benchmark page error: ${error.message}`));
   const forceNoAntialias = process.env.BENCH_ANTIALIAS === '0';
-  await page.addInitScript(forceNoAntialias => {
+  const forceTransparentCanvas = process.env.BENCH_TRANSPARENT === '1';
+  await page.addInitScript(({ forceNoAntialias, forceTransparentCanvas }) => {
     const stats = { draws: 0, indexedDraws: 0, indexedVertices: 0, texImageCalls: 0, texSubImageCalls: 0, uploadedTexturePixels: 0, bufferDataCalls: 0, bufferSubDataCalls: 0, uploadedBytes: 0 };
     window.__rendererBenchStats = stats;
     const p = WebGLRenderingContext.prototype;
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (...args) {
-      if (forceNoAntialias && (args[0] === 'webgl' || args[0] === 'experimental-webgl') && args[1]) args[1] = { ...args[1], antialias: false };
+      if ((args[0] === 'webgl' || args[0] === 'experimental-webgl') && args[1]) {
+        args[1] = {
+          ...args[1],
+          ...(forceNoAntialias ? { antialias: false } : {}),
+          ...(forceTransparentCanvas ? { alpha: true, premultipliedAlpha: true } : {}),
+        };
+      }
       const ctx = getContext.apply(this, args);
-      if (ctx && (args[0] === 'webgl' || args[0] === 'experimental-webgl')) window.__rendererBenchGl = ctx;
+      if (ctx && (args[0] === 'webgl' || args[0] === 'experimental-webgl')) {
+        window.__rendererBenchGl = ctx;
+        if (forceTransparentCanvas && this.id === 'graphGlCanvas' && !ctx.__benchTransparentClear) {
+          const clearColor = ctx.clearColor;
+          ctx.clearColor = function () { return clearColor.call(this, 0, 0, 0, 0); };
+          ctx.__benchTransparentClear = true;
+        }
+      }
       return ctx;
     };
     for (const name of ['drawArrays', 'drawElements', 'texImage2D', 'texSubImage2D', 'bufferData', 'bufferSubData']) {
@@ -189,7 +204,7 @@ try {
       };
     }
     window.__rendererBenchReset = () => { for (const k of Object.keys(stats)) stats[k] = 0; };
-  }, forceNoAntialias);
+  }, { forceNoAntialias, forceTransparentCanvas });
   const url = pathToFileURL(benchmarkHtml).href;
   await page.goto(url);
   await page.evaluate(g => localStorage.setItem('graph-editor-pro-v2', JSON.stringify(g)), graph);
@@ -229,7 +244,7 @@ try {
     const gl = h.graphGl.gl;
     const debug = gl?.getExtension?.('WEBGL_debug_renderer_info');
     const timer = gl?.getExtension?.('EXT_disjoint_timer_query');
-    return { fontFamily: family, labelBackground: h.state.settings.graphDefaults?.labelOutline, nodes: h.state.nodes.length, edges: h.state.edges.length, labels: h.state.nodes.filter(n => n.label).length, uniqueLabels: new Set(h.state.nodes.map(n => n.label).filter(Boolean)).size, labelLengthMin: Math.min(...h.state.nodes.map(n => n.label?.length || 0)), labelLengthMax: Math.max(...h.state.nodes.map(n => n.label?.length || 0)), sampleFont: h.state.nodes.find(n => n.label)?.labelFont, registeredFaces: h.sessionFonts.length, resolved: Boolean(rec), parsed: Boolean(rec && h.parseRuntimeFont(rec)), tessellated: h.glyphRasterStats.tessellated, fallbackReason: h.glyphRasterStats.fallbackReason, renderer: debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : 'unavailable', antialias: gl?.getContextAttributes?.()?.antialias ?? null, gpuTimer: Boolean(timer), grid: { vMinor: h.webglGridGeom?.vMinor?.length || 0, hMinor: h.webglGridGeom?.hMinor?.length || 0, vMajor: h.webglGridGeom?.vMajor?.length || 0, hMajor: h.webglGridGeom?.hMajor?.length || 0 } };
+    return { fontFamily: family, labelBackground: h.state.settings.graphDefaults?.labelOutline, nodes: h.state.nodes.length, edges: h.state.edges.length, labels: h.state.nodes.filter(n => n.label).length, uniqueLabels: new Set(h.state.nodes.map(n => n.label).filter(Boolean)).size, labelLengthMin: Math.min(...h.state.nodes.map(n => n.label?.length || 0)), labelLengthMax: Math.max(...h.state.nodes.map(n => n.label?.length || 0)), sampleFont: h.state.nodes.find(n => n.label)?.labelFont, registeredFaces: h.sessionFonts.length, resolved: Boolean(rec), parsed: Boolean(rec && h.parseRuntimeFont(rec)), tessellated: h.glyphRasterStats.tessellated, fallbackReason: h.glyphRasterStats.fallbackReason, renderer: debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : 'unavailable', antialias: gl?.getContextAttributes?.()?.antialias ?? null, alpha: gl?.getContextAttributes?.()?.alpha ?? null, gpuTimer: Boolean(timer), grid: { vMinor: h.webglGridGeom?.vMinor?.length || 0, hMinor: h.webglGridGeom?.hMinor?.length || 0, vMajor: h.webglGridGeom?.vMajor?.length || 0, hMajor: h.webglGridGeom?.hMajor?.length || 0 } };
   }, benchmarkFontFamily);
   fontState.dpr = benchDpr;
   console.log(`scene: ${JSON.stringify(fontState)}`);
