@@ -560,6 +560,31 @@ test('WebGL polygon outlines use sharp miter joins without round-corner fans', a
   assert.equal(withOutline.indices - withoutOutline.indices, 4 * 6,
     'each diamond edge uses two indexed triangles');
   assert.equal(withOutline.draw?.indexed, true, 'the mixed sprite/mesh batch is submitted with an element buffer');
+
+  const { dom } = createEditorDom(
+    graph,
+    {},
+    window => { installWebGLMock(window); },
+    'window.__rendererDebug = { GlMeshBuilder };',
+  );
+  const Builder = dom.window.__rendererDebug.GlMeshBuilder;
+  const builder = new Builder(128, true);
+  builder.pushPolygonStroke([
+    { x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 1e-8 },
+    { x: 20, y: 20 }, { x: 0, y: 20 },
+  ], 3, [1, 1, 1, 1]);
+  const indices = builder.indices;
+  const vertexCount = builder.vertexCount;
+  assert.equal(vertexCount, 8, 'near-duplicate corners are welded, retaining only inner/outer vertices per corner');
+  assert.equal(indices.length, 24, 'the welded four-edge ring uses two indexed triangles per edge');
+  assert.ok(indices.every(index => index >= 0 && index < vertexCount), 'outline indices all point into the compact vertex ring');
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i] * 6, b = indices[i + 1] * 6, c = indices[i + 2] * 6;
+    const area = (builder.buf[b] - builder.buf[a]) * (builder.buf[c + 1] - builder.buf[a + 1])
+      - (builder.buf[b + 1] - builder.buf[a + 1]) * (builder.buf[c] - builder.buf[a]);
+    assert.ok(Math.abs(area) > 1e-8, `outline triangle ${i / 3} is non-degenerate`);
+  }
+  dom.window.close();
 });
 
 test('WebGL shape-atlas sprites keep four-corner quads while rectangles use polygon meshes', async () => {

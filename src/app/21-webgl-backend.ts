@@ -503,15 +503,36 @@
       // simple fan (works for convex shapes we use: diamond/triangle/hexagon)
       for (let i=1;i<points.length-1;i++) this.pushTri(points[0].x,points[0].y,points[i].x,points[i].y,points[i+1].x,points[i+1].y,c);
     }
-    pushPolygonStroke(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number]) {
+    pushPolygonStroke(input: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number]) {
+      if (input.length < 3 || thickness <= 0) return;
+      // Drop near-duplicate corners before offsetting. Tiny edges make the two
+      // adjacent miter intersections numerically unstable and can leave visible
+      // pinholes after conversion to the Float32 vertex buffer.
+      const bounds = input.reduce((b, p) => ({
+        minX: Math.min(b.minX, p.x), minY: Math.min(b.minY, p.y),
+        maxX: Math.max(b.maxX, p.x), maxY: Math.max(b.maxY, p.y),
+      }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
+      const extent = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY, thickness, 1);
+      const epsilon = Math.max(1e-7, extent * 1e-6);
+      const epsilon2 = epsilon * epsilon;
+      const points: Array<{x:number;y:number}> = [];
+      for (const p of input) {
+        const last = points[points.length - 1];
+        if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 > epsilon2) points.push(p);
+      }
+      if (points.length > 2) {
+        const first = points[0], last = points[points.length - 1];
+        if ((first.x - last.x) ** 2 + (first.y - last.y) ** 2 <= epsilon2) points.pop();
+      }
       const n = points.length;
-      if (n < 3 || thickness <= 0) return;
+      if (n < 3) return;
       const half = thickness / 2;
       const sides: [Array<{x:number;y:number}>, Array<{x:number;y:number}>] = [[], []];
       for (let i = 0; i < n; i++) {
         const prev = points[(i + n - 1) % n], p = points[i], next = points[(i + 1) % n];
-        const pLen = Math.hypot(p.x - prev.x, p.y - prev.y) || 1;
-        const nLen = Math.hypot(next.x - p.x, next.y - p.y) || 1;
+        const pLen = Math.hypot(p.x - prev.x, p.y - prev.y);
+        const nLen = Math.hypot(next.x - p.x, next.y - p.y);
+        if (pLen <= epsilon || nLen <= epsilon) return;
         const d0 = { x: (p.x - prev.x) / pLen, y: (p.y - prev.y) / pLen };
         const d1 = { x: (next.x - p.x) / nLen, y: (next.y - p.y) / nLen };
         const n0 = { x: -d0.y, y: d0.x }, n1 = { x: -d1.y, y: d1.x };
@@ -532,17 +553,50 @@
           sides[side].push({ x: p.x + mx, y: p.y + my });
         }
       }
-      // Adjacent edge strips meet at their miter intersections, keeping every
-      // polygon vertex crisp without the round-join circles used by polylines.
+      // Build one shared pair of outline vertices per surviving corner. The
+      // small spatial hash welds positions that differ only by Float32 noise,
+      // so adjacent edge strips cannot rasterize as separate, cracked seams.
+      const spatial = new Map<string, Array<{x:number;y:number;index:number}>>();
+      const vertexIndex = (p: {x:number;y:number}): number => {
+        const x = Math.fround(p.x), y = Math.fround(p.y);
+        const gx = Math.floor(x / epsilon), gy = Math.floor(y / epsilon);
+        for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
+          const bucket = spatial.get(`${gx + ox},${gy + oy}`);
+          if (!bucket) continue;
+          for (const v of bucket) {
+            if ((v.x - x) ** 2 + (v.y - y) ** 2 <= epsilon2) return v.index;
+          }
+        }
+        const index = this.pushIndexedVert(x, y, c);
+        const key = `${gx},${gy}`;
+        const bucket = spatial.get(key) || [];
+        bucket.push({ x, y, index });
+        spatial.set(key, bucket);
+        return index;
+      };
+      const sideIndices: [number[], number[]] = [[], []];
+      if (this.indexed) {
+        for (let side = 0; side < 2; side++) {
+          for (const p of sides[side]) sideIndices[side].push(vertexIndex(p));
+        }
+      }
+      // Adjacent edge strips meet at the same indexed miter endpoints. This
+      // yields a connected ring (two triangles per edge), with no round joins.
       for (let i = 0; i < n; i++) {
         const j = (i + 1) % n;
-        this.pushQuad(
-          sides[0][i].x, sides[0][i].y,
-          sides[1][i].x, sides[1][i].y,
-          sides[1][j].x, sides[1][j].y,
-          sides[0][j].x, sides[0][j].y,
-          c,
-        );
+        if (this.indexed) {
+          const outerI = sideIndices[0][i], innerI = sideIndices[1][i];
+          const outerJ = sideIndices[0][j], innerJ = sideIndices[1][j];
+          this.indices.push(outerI, innerI, innerJ, outerI, innerJ, outerJ);
+        } else {
+          this.pushQuad(
+            sides[0][i].x, sides[0][i].y,
+            sides[1][i].x, sides[1][i].y,
+            sides[1][j].x, sides[1][j].y,
+            sides[0][j].x, sides[0][j].y,
+            c,
+          );
+        }
       }
     }
     pushDashedPolyline(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number], pattern: number[]) {
