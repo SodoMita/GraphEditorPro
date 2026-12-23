@@ -508,11 +508,14 @@
       // Drop near-duplicate corners before offsetting. Tiny edges make the two
       // adjacent miter intersections numerically unstable and can leave visible
       // pinholes after conversion to the Float32 vertex buffer.
-      const bounds = input.reduce((b, p) => ({
-        minX: Math.min(b.minX, p.x), minY: Math.min(b.minY, p.y),
-        maxX: Math.max(b.maxX, p.x), maxY: Math.max(b.maxY, p.y),
-      }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
-      const extent = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY, thickness, 1);
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of input) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const extent = Math.max(maxX - minX, maxY - minY, thickness, 1);
       const epsilon = Math.max(1e-7, extent * 1e-6);
       const epsilon2 = epsilon * epsilon;
       const points: Array<{x:number;y:number}> = [];
@@ -527,76 +530,56 @@
       const n = points.length;
       if (n < 3) return;
       const half = thickness / 2;
-      const sides: [Array<{x:number;y:number}>, Array<{x:number;y:number}>] = [[], []];
+      // Miter, append the corner's two vertices, and emit the incoming edge as
+      // soon as both endpoint pairs are known. Each corner is visited once and
+      // owns exactly one shared inner/outer pair, so no spatial map, per-edge
+      // duplicate vertices, or second geometry pass is needed.
+      let firstOuter = -1, firstInner = -1, prevOuter = -1, prevInner = -1;
+      let firstOuterX = 0, firstOuterY = 0, firstInnerX = 0, firstInnerY = 0;
+      let prevOuterX = 0, prevOuterY = 0, prevInnerX = 0, prevInnerY = 0;
       for (let i = 0; i < n; i++) {
         const prev = points[(i + n - 1) % n], p = points[i], next = points[(i + 1) % n];
         const pLen = Math.hypot(p.x - prev.x, p.y - prev.y);
         const nLen = Math.hypot(next.x - p.x, next.y - p.y);
         if (pLen <= epsilon || nLen <= epsilon) return;
-        const d0 = { x: (p.x - prev.x) / pLen, y: (p.y - prev.y) / pLen };
-        const d1 = { x: (next.x - p.x) / nLen, y: (next.y - p.y) / nLen };
-        const n0 = { x: -d0.y, y: d0.x }, n1 = { x: -d1.y, y: d1.x };
-        const denom = d0.x * d1.y - d0.y * d1.x;
-        for (let side = 0; side < 2; side++) {
-          const offset = side === 0 ? -half : half;
-          let mx: number, my: number;
-          if (Math.abs(denom) < 1e-8) {
-            // Collinear edges share a straight offset; no join wedge is needed.
-            mx = n0.x * offset;
-            my = n0.y * offset;
-          } else {
-            const ox = (n1.x - n0.x) * offset, oy = (n1.y - n0.y) * offset;
-            const t = (ox * d1.y - oy * d1.x) / denom;
-            mx = n0.x * offset + d0.x * t;
-            my = n0.y * offset + d0.y * t;
-          }
-          sides[side].push({ x: p.x + mx, y: p.y + my });
-        }
-      }
-      // Build one shared pair of outline vertices per surviving corner. The
-      // small spatial hash welds positions that differ only by Float32 noise,
-      // so adjacent edge strips cannot rasterize as separate, cracked seams.
-      const spatial = new Map<string, Array<{x:number;y:number;index:number}>>();
-      const vertexIndex = (p: {x:number;y:number}): number => {
-        const x = Math.fround(p.x), y = Math.fround(p.y);
-        const gx = Math.floor(x / epsilon), gy = Math.floor(y / epsilon);
-        for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
-          const bucket = spatial.get(`${gx + ox},${gy + oy}`);
-          if (!bucket) continue;
-          for (const v of bucket) {
-            if ((v.x - x) ** 2 + (v.y - y) ** 2 <= epsilon2) return v.index;
-          }
-        }
-        const index = this.pushIndexedVert(x, y, c);
-        const key = `${gx},${gy}`;
-        const bucket = spatial.get(key) || [];
-        bucket.push({ x, y, index });
-        spatial.set(key, bucket);
-        return index;
-      };
-      const sideIndices: [number[], number[]] = [[], []];
-      if (this.indexed) {
-        for (let side = 0; side < 2; side++) {
-          for (const p of sides[side]) sideIndices[side].push(vertexIndex(p));
-        }
-      }
-      // Adjacent edge strips meet at the same indexed miter endpoints. This
-      // yields a connected ring (two triangles per edge), with no round joins.
-      for (let i = 0; i < n; i++) {
-        const j = (i + 1) % n;
-        if (this.indexed) {
-          const outerI = sideIndices[0][i], innerI = sideIndices[1][i];
-          const outerJ = sideIndices[0][j], innerJ = sideIndices[1][j];
-          this.indices.push(outerI, innerI, innerJ, outerI, innerJ, outerJ);
+        const d0x = (p.x - prev.x) / pLen, d0y = (p.y - prev.y) / pLen;
+        const d1x = (next.x - p.x) / nLen, d1y = (next.y - p.y) / nLen;
+        const n0x = -d0y, n0y = d0x, n1x = -d1y, n1y = d1x;
+        const denom = d0x * d1y - d0y * d1x;
+        let mx: number, my: number;
+        if (Math.abs(denom) < 1e-8) {
+          mx = n0x * half; my = n0y * half;
         } else {
-          this.pushQuad(
-            sides[0][i].x, sides[0][i].y,
-            sides[1][i].x, sides[1][i].y,
-            sides[1][j].x, sides[1][j].y,
-            sides[0][j].x, sides[0][j].y,
-            c,
-          );
+          const ox = (n1x - n0x) * half, oy = (n1y - n0y) * half;
+          const t = (ox * d1y - oy * d1x) / denom;
+          mx = n0x * half + d0x * t;
+          my = n0y * half + d0y * t;
         }
+        const outerX = p.x - mx, outerY = p.y - my;
+        const innerX = p.x + mx, innerY = p.y + my;
+        const outer = this.indexed ? this.pushIndexedVert(outerX, outerY, c) : -1;
+        const inner = this.indexed ? this.pushIndexedVert(innerX, innerY, c) : -1;
+        if (i === 0) {
+          firstOuter = prevOuter = outer; firstInner = prevInner = inner;
+          firstOuterX = prevOuterX = outerX; firstOuterY = prevOuterY = outerY;
+          firstInnerX = prevInnerX = innerX; firstInnerY = prevInnerY = innerY;
+          continue;
+        }
+        if (this.indexed) {
+          this.indices.push(prevOuter, prevInner, inner, prevOuter, inner, outer);
+        } else {
+          this.pushQuad(prevOuterX, prevOuterY, prevInnerX, prevInnerY, innerX, innerY, outerX, outerY, c);
+        }
+        prevOuter = outer; prevInner = inner;
+        prevOuterX = outerX; prevOuterY = outerY;
+        prevInnerX = innerX; prevInnerY = innerY;
+      }
+      // Close the final edge back to the first corner, reusing its exact pair.
+      if (this.indexed) {
+        this.indices.push(prevOuter, prevInner, firstInner, prevOuter, firstInner, firstOuter);
+      } else {
+        this.pushQuad(prevOuterX, prevOuterY, prevInnerX, prevInnerY,
+          firstInnerX, firstInnerY, firstOuterX, firstOuterY, c);
       }
     }
     pushDashedPolyline(points: Array<{x:number;y:number}>, thickness:number, c:[number,number,number,number], pattern: number[]) {
