@@ -415,6 +415,8 @@
   }
 
   // === Style tab: populate + sync default controls ===
+  let lastDefShapeHtml = '';
+  let lastFontListHtml = '';
   function populateStyleSelects(){
     const shapeSel = $('#defNodeShape');
     // Labels must be resolved through I18N — a hardcoded English map kept this
@@ -422,14 +424,15 @@
     // because syncStyleControls() runs from the i18n-change handler.
     if(shapeSel){
       const wanted = NODE_SHAPES.map(s => `<option value="${s}">${I18N.t('shape_' + s)}</option>`).join('');
-      if(shapeSel.innerHTML !== wanted) shapeSel.innerHTML = wanted;
-      if(shapeSel.value !== state.settings.nodeDefaults?.shape) shapeSel.value = state.settings.nodeDefaults?.shape ?? '';
+      if(wanted !== lastDefShapeHtml){ shapeSel.innerHTML = wanted; lastDefShapeHtml = wanted; }
+      const sv = state.settings.nodeDefaults?.shape ?? '';
+      if(shapeSel.value !== sv) shapeSel.value = sv;
     }
     const fontList = $('#fontList');
     if(fontList){
       const families = allAvailableFontFamilies();
       const wanted = families.map(f => `<option value="${esc(f)}">`).join('');
-      if(fontList.innerHTML !== wanted) fontList.innerHTML = wanted;
+      if(wanted !== lastFontListHtml){ fontList.innerHTML = wanted; lastFontListHtml = wanted; }
     }
   }
   function updateEdgeWeightModeVisibility(){
@@ -447,11 +450,13 @@
   function syncStyleControls(){
     populateStyleSelects();
     const nd = state.settings.nodeDefaults, ed = state.settings.edgeDefaults, gd = state.settings.graphDefaults;
-    const set = (id, val) => { const el = $('#'+id); if(el) el.value = val ?? ''; };
+    const set = (id, val) => { const el = $('#'+id); if(!el) return; const s = String(val ?? ''); if(el.value !== s) el.value = s; };
     set('defLabelsPolicy', gd.labelsPolicy);
     set('defLabelOutline', gd.labelOutline || 'outline');
     set('defLabelOutlineColor', gd.labelOutlineColor || '#020617');
     set('defLabelOutlineWidth', gd.labelOutlineWidth ?? 4);
+    const labelCull = $('#defLabelOcclusionCulling') as HTMLInputElement | null;
+    if (labelCull) labelCull.checked = gd.labelOcclusionCulling !== false;
     set('defEdgeWeightMode', gd.edgeWeightMode || 'number');
     set('defEdgeWeightMin', gd.edgeWeightMin ?? 1);
     set('defEdgeWeightMax', gd.edgeWeightMax ?? 10);

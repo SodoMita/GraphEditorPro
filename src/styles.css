@@ -144,8 +144,8 @@
       overflow:hidden;
     }
     .canvas-wrap{grid-area:canvas; position:relative; overflow:hidden; min-height:0; border-radius:0; border-width:0; touch-action:none}
-    /* Static backdrop, never transformed: it always fills the canvas, so a
-       gesture can never expose an unpainted corner. */
+    /* Static canvas background; the WebGL backend draws grid lines into its
+       retained grid segment rather than repainting CSS gradients on camera motion. */
     .grid-layer{
       position:absolute; inset:0; pointer-events:none;
       background-color:#020617;

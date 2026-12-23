@@ -335,19 +335,30 @@
   let passVisuals = null;
   function beginRenderPass(){ passVisuals = newVisualCache(); }
   function endRenderPass(){ passVisuals = null; }
-  function visualFor(item, cache, compute, key){
-    const c = cache || passVisuals;
-    if(!c) return compute();
-    let v = c[key].get(item.id);
-    if(v === undefined){ v = compute(); c[key].set(item.id, v); }
+  function nodeVisualC(n, vc=null){
+    const c = vc || passVisuals;
+    if(!c) return nodeVisual(n);
+    let v = c.node.get(n.id);
+    if(v === undefined){ v = nodeVisual(n); c.node.set(n.id, v); }
     return v;
   }
-  function nodeVisualC(n, vc=null){ return visualFor(n, vc, () => nodeVisual(n), 'node'); }
-  function edgeVisualC(e, vc=null){ return visualFor(e, vc, () => edgeVisual(e), 'edge'); }
+  function edgeVisualC(e, vc=null){
+    const c = vc || passVisuals;
+    if(!c) return edgeVisual(e);
+    let v = c.edge.get(e.id);
+    if(v === undefined){ v = edgeVisual(e); c.edge.set(e.id, v); }
+    return v;
+  }
   // Distinct cache key from edgeVisualC: both merge styles for an edge, but
   // the results differ (weight-based overrides), so sharing a key would let
   // one return the other's cached object within a single pass.
-  function edgeRenderStyleC(e, vc=null){ return visualFor(e, vc, () => edgeRenderStyle(e), 'edgeStyle'); }
+  function edgeRenderStyleC(e, vc=null){
+    const c = vc || passVisuals;
+    if(!c) return edgeRenderStyle(e);
+    let v = c.edgeStyle.get(e.id);
+    if(v === undefined){ v = edgeRenderStyle(e); c.edgeStyle.set(e.id, v); }
+    return v;
+  }
   // === Node selection ring ===
   // The selection outline is a slightly larger copy of the node shape, placed
   // BEHIND the shape so the node's own fill colour stays visible. It exists
@@ -616,51 +627,56 @@
   function nodeTypeOptionsHtml(){ existingNodeTypes(); return nodeTypesCache.html; }
   function edgeTypeOptionsHtml(){ existingEdgeTypes(); return edgeTypesCache.html; }
 
+  let lastSyncControlsI18n = '';
   function syncControls(){
-    $('#docTitleInput').value = state.title;
+    lastSyncControlsI18n = I18N.current;
+    const setVal = (sel: string, val: any) => { const el = $(sel); if(!el) return; const s = String(val ?? ''); if(el.value !== s) el.value = s; };
+    const setChk = (sel: string, val: any) => { const el = $(sel); if(!el) return; const b = Boolean(val); if(el.checked !== b) el.checked = b; };
+    setVal('#docTitleInput', state.title);
     // Edit-tab node placement
-    $('#nodeShape').value = state.settings.nodeShape;
-    $('#nodeColor').value = state.settings.nodeColor;
-    $('#nodeWidth').value = state.settings.nodeWidth;
-    $('#nodeHeight').value = state.settings.nodeHeight;
-    $('#nodeStrokeColor').value = state.settings.nodeStrokeColor;
-    $('#nodeStrokeSize').value = state.settings.nodeStrokeSize;
-    $('#nodeStrokeStyle').value = state.settings.nodeStrokeStyle;
-    $('#nodeType').value = state.settings.nodeType;
-    $('#nodeLabelColor').value = state.settings.nodeLabelColor;
-    $('#nodeLabelFont').value = state.settings.nodeLabelFont;
-    $('#nodeLabelSize').value = state.settings.nodeLabelSize;
-    $('#nodeLabelPos').value = state.settings.nodeLabelPosition;
+    setVal('#nodeShape', state.settings.nodeShape);
+    setVal('#nodeColor', state.settings.nodeColor);
+    setVal('#nodeWidth', state.settings.nodeWidth);
+    setVal('#nodeHeight', state.settings.nodeHeight);
+    setVal('#nodeStrokeColor', state.settings.nodeStrokeColor);
+    setVal('#nodeStrokeSize', state.settings.nodeStrokeSize);
+    setVal('#nodeStrokeStyle', state.settings.nodeStrokeStyle);
+    setVal('#nodeType', state.settings.nodeType);
+    setVal('#nodeLabelColor', state.settings.nodeLabelColor);
+    setVal('#nodeLabelFont', state.settings.nodeLabelFont);
+    setVal('#nodeLabelSize', state.settings.nodeLabelSize);
+    setVal('#nodeLabelPos', state.settings.nodeLabelPosition);
     // Edit-tab edge defaults
-    $('#edgeWeight').value = state.settings.edgeWeight;
-    $('#edgeLabel').value = state.settings.edgeLabel;
-    $('#edgeType').value = state.settings.edgeType;
-    $('#edgeColor').value = state.settings.edgeColor;
-    $('#edgeStrokeSize').value = state.settings.edgeStrokeSize;
-    $('#edgeStrokeStyle').value = state.settings.edgeStrokeStyle;
-    if($('#edgeArrowSize')) $('#edgeArrowSize').value = state.settings.edgeArrowSize ?? DEFAULT_ARROW_SIZE;
-    $('#edgeLabelColor').value = state.settings.edgeLabelColor;
-    $('#edgeLabelFont').value = state.settings.edgeLabelFont;
-    $('#edgeLabelSize').value = state.settings.edgeLabelSize;
+    setVal('#edgeWeight', state.settings.edgeWeight);
+    setVal('#edgeLabel', state.settings.edgeLabel);
+    setVal('#edgeType', state.settings.edgeType);
+    setVal('#edgeColor', state.settings.edgeColor);
+    setVal('#edgeStrokeSize', state.settings.edgeStrokeSize);
+    setVal('#edgeStrokeStyle', state.settings.edgeStrokeStyle);
+    setVal('#edgeArrowSize', state.settings.edgeArrowSize ?? DEFAULT_ARROW_SIZE);
+    setVal('#edgeLabelColor', state.settings.edgeLabelColor);
+    setVal('#edgeLabelFont', state.settings.edgeLabelFont);
+    setVal('#edgeLabelSize', state.settings.edgeLabelSize);
     const edEl = $('#edgeDirected') as any;
     if(edEl){
-      if(edEl.tagName === 'SELECT') edEl.value = normalizeDirection((state.settings as any).direction ?? state.settings.directed);
-      else edEl.checked = edgeDirection({direction: (state.settings as any).direction ?? state.settings.directed} as any) !== 'undirected';
+      if(edEl.tagName === 'SELECT'){ const dv = normalizeDirection((state.settings as any).direction ?? state.settings.directed); if(edEl.value !== dv) edEl.value = dv; }
+      else { const dc = edgeDirection({direction: (state.settings as any).direction ?? state.settings.directed} as any) !== 'undirected'; if(edEl.checked !== dc) edEl.checked = dc; }
     }
-    $('#optAutosave').checked = state.settings.autosave;
-    $('#optSnap').checked = state.settings.snap;
-    $('#optSnapX').checked = state.settings.snapX;
-    $('#optSnapY').checked = state.settings.snapY;
-    $('#optGridX').value = state.settings.gridSizeX;
-    $('#optGridY').value = state.settings.gridSizeY;
-    $('#optBrushDiameter').value = state.settings.brushDiameter;
-    $('#optMatrixLimit').value = state.settings.matrixLimit;
-    $('#optEdgeListPageSize').value = state.settings.edgeListPageSize;
-    const inhEl = $('#optInheritDefaults'); if(inhEl) inhEl.checked = state.settings.inheritDefaults !== false;
-    const noLblEl = $('#optNoLabel'); if(noLblEl) noLblEl.checked = Boolean(state.settings.noLabel);
-    const chkPreserve = document.getElementById('chkCopyPreserve') as HTMLInputElement | null; if(chkPreserve) chkPreserve.checked = state.settings.copyPreserveExternal !== false;
+    setChk('#optAutosave', state.settings.autosave);
+    setChk('#optSnap', state.settings.snap);
+    setChk('#optSnapX', state.settings.snapX);
+    setChk('#optSnapY', state.settings.snapY);
+    setVal('#optGridX', state.settings.gridSizeX);
+    setVal('#optGridY', state.settings.gridSizeY);
+    setVal('#optBrushDiameter', state.settings.brushDiameter);
+    setVal('#optMatrixLimit', state.settings.matrixLimit);
+    setVal('#optEdgeListPageSize', state.settings.edgeListPageSize);
+    setChk('#optInheritDefaults', state.settings.inheritDefaults !== false);
+    setChk('#optNoLabel', state.settings.noLabel);
+    const chkPreserve = document.getElementById('chkCopyPreserve') as HTMLInputElement | null;
+    if(chkPreserve){ const cp = state.settings.copyPreserveExternal !== false; if(chkPreserve.checked !== cp) chkPreserve.checked = cp; }
     const rbEl = document.getElementById('renderBackendSelect') as HTMLSelectElement | null;
-    if(rbEl) rbEl.value = state.settings.renderBackend === 'webgl' ? 'webgl' : 'svg';
+    if(rbEl){ const rb = state.settings.renderBackend === 'webgl' ? 'webgl' : 'svg'; if(rbEl.value !== rb) rbEl.value = rb; }
     if(typeof syncRenderBackendToSetting === 'function') syncRenderBackendToSetting();
     if(syncUiHooks) syncUiHooks();
     syncStyleControls();
@@ -755,6 +771,9 @@
     if(includeSidebar) sidebarDirty = true;
     if(includeSidebar || sidebarDirty) pendingRenderSidebar = true;
     if(includeMatrix){ clearTimeout(matrixTimer); matrixTimer = setTimeout(renderMatrixAndList, 60); }
+    // renderCanvas() invokes graphGlRender() when WebGL is active, so drop any
+    // standalone GL frame queued earlier in the same tick (e.g. setSelection).
+    if(typeof cancelScheduledGraphGlRender === 'function') cancelScheduledGraphGlRender();
     if(renderQueued) return;
     renderQueued = true;
     requestAnimationFrame(() => {
@@ -834,8 +853,13 @@
   }
   function renderCanvas(){
     renderCanvasActive = true;
+    passViewportRect = null;
     try {
     beginRenderPass();
+    // Measure viewport once before writing DOM stats/status so applyCamera,
+    // edgeLabelViewport, and graphGlRender don't trigger repeated forced layouts.
+    const measuredRect = canvasViewportRect();
+    passViewportRect = (measuredRect && measuredRect.width && measuredRect.height) ? measuredRect : null;
     const webglActiveNow = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
     // One decision per pass: is this selection too large to decorate item by
     // item? Both layer passes read it, so the look can never be half outline
@@ -855,14 +879,16 @@
       clearGraphSvgDomForWebgl();
     } else {
       markSvgGraphDomDirty();
-      renderEdges();
-      renderNodes();
+      const curEdgeStyle = styleFingerprint('edge');
+      const curNodeStyle = styleFingerprint('node');
+      renderEdges(curEdgeStyle, curNodeStyle);
+      renderNodes(curNodeStyle);
       // Both layers now match this revision; a pass before the next mutation can
       // trust geometry, label visibility and selection as they are.
       paintedRev = graphRev;
       paintedStyleRev = styleRev;
-      paintedNodeStyle = styleFingerprint('node');
-      paintedEdgeStyle = styleFingerprint('edge');
+      paintedNodeStyle = curNodeStyle;
+      paintedEdgeStyle = curEdgeStyle;
       lastPaintedGen = renderGen;
     }
     renderGizmo();
@@ -873,6 +899,7 @@
       try { graphGlRender(); } catch (err) { console.warn('graphGlRender failed', err); }
     }
     } finally {
+      passViewportRect = null;
       renderCanvasActive = false;
     }
   }
@@ -895,7 +922,7 @@
     if(state.mode === 'edge') return I18N.t('edge_mode_drag');
     return state.selectTool === 'single' ? I18N.t('select_mode') : I18N.t('select_tool_mode', {tool: selectionToolLabel(state.selectTool)});
   }
-  function applyCamera(){
+  function applyCamera(cameraOnly=false){
     // Adopt any pending wheel/button zoom preview into state.viewBox before
     // rendering so unrelated re-renders (e.g. changing default node color or
     // editing labels during the 220ms zoom debounce) never snap back to the
@@ -912,7 +939,7 @@
     // applyCameraTransform() owns the grid update; it uses the same camera as
     // the matrix, so a style handler that fires during a preview cannot see a
     // different (committed) camera here.
-    applyCameraTransform(currentCamera());
+    applyCameraTransform(currentCamera(), null, cameraOnly ? { cameraOnly: true, skipLabelSync: true } : undefined);
     syncNodeHitTargets();
     syncCameraInputs();
     // Gizmo handles are sized in screen pixels, so a committed zoom change
@@ -939,15 +966,52 @@
   // no separate layer, no crop, and it is always locked to the graph.
   const REFERENCE_VIEWBOX = {x:-500, y:-330, w:1000, h:660};
   let referenceViewBoxInstalled = false;
-  function canvasViewportRect(cachedRect: any = null){
+  let passViewportRect: any = null;
+  let observedViewportRect: any = null;
+  let observedViewportSig = '';
+  let cachedMainEl: HTMLElement | null = null;
+  function invalidateViewportRect(){ observedViewportRect = null; observedViewportSig = ''; }
+  function viewportLayoutSig(){
+    if(!cachedMainEl || !cachedMainEl.isConnected) cachedMainEl = document.querySelector<HTMLElement>('.main');
+    const m = cachedMainEl;
+    return (m ? m.className + '|' + (m.dataset.orient || '') + '|' + m.style.cssText : '')
+      + '|' + (canvasWrap ? canvasWrap.style.cssText : '')
+      + '|' + (svg && svg.style ? svg.style.cssText : '')
+      + '|' + (typeof window !== 'undefined' ? window.innerWidth + 'x' + window.innerHeight : '');
+  }
+  function canvasViewportRect(cachedRect: any = null, fresh = false){
     if(cachedRect && cachedRect.width && cachedRect.height) return cachedRect;
+    if(!fresh && passViewportRect) return passViewportRect;
+    // Reuse the ResizeObserver-validated svg box so unrelated DOM writes (e.g.
+    // rebuilding the selection panel) do not force synchronous layout in rAF.
+    // In jsdom ResizeObserver is absent, so viewportObserverActive stays false.
+    const observe = typeof viewportObserverActive !== 'undefined' && viewportObserverActive;
+    let sig = '';
+    if(observe && !fresh){
+      sig = viewportLayoutSig();
+      if(observedViewportRect && observedViewportSig === sig) return observedViewportRect;
+    }
     // The SVG is never transformed now, so its own box is the exact viewport
     // the root viewBox maps with preserveAspectRatio="xMidYMid meet". Using
     // #canvasWrap instead would include its (up to 1px) border and shift the
     // camera and hit tests by that much. The stationary backdrop is the
     // fallback for jsdom, which lays nothing out.
     const sr = svg.getBoundingClientRect();
-    if(sr.width && sr.height) return sr;
+    if(sr.width && sr.height){
+      if(observe){
+        // Write back even when fresh=true so callers later in the same tick (or
+        // after a position-only shift that never triggers ResizeObserver) do
+        // not keep reading the pre-shift observedViewportRect.
+        const snap = { x: sr.x, y: sr.y, left: sr.left, top: sr.top, width: sr.width, height: sr.height, right: sr.right, bottom: sr.bottom };
+        observedViewportRect = snap;
+        observedViewportSig = sig || viewportLayoutSig();
+        if(fresh && passViewportRect) passViewportRect = snap;
+      } else if(fresh && passViewportRect){
+        passViewportRect = sr;
+      }
+      return sr;
+    }
+    if(fresh) invalidateViewportRect();
     if(gridLayer){
       const gr = gridLayer.getBoundingClientRect();
       if(gr.width && gr.height) return gr;
@@ -1010,7 +1074,7 @@
     updateGridBackground(cam, projViewport);
     if(!opts || !opts.skipLabelSync) syncEdgeLabelVisibility();
     if(typeof isWebglBackendActive === 'function' && isWebglBackendActive() && !renderCanvasActive){
-      try { graphGlRender(camera); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
+      try { graphGlRender(camera, Boolean(opts && opts.cameraOnly)); } catch (err) { console.warn('graphGlRender (camera) failed', err); }
     }
     return (viewport.width && viewport.height) ? viewport : null;
   }
@@ -1020,7 +1084,7 @@
     // a *delta* from the last committed camera here (as PR #33 did) replaced
     // the absolute matrix with a relative one, which flashed the graph in the
     // wrong place for the whole preview.
-    applyCameraTransform(preview, rect, { skipLabelSync: true });
+    applyCameraTransform(preview, rect, { skipLabelSync: true, cameraOnly: true });
   }
   function hexToRgba(hex, alpha){
     const h = String(hex || '#94a3b8').replace('#','');
@@ -1074,7 +1138,16 @@
   }
   let webglGridGeom: any = null;
   function getWebglGridGeom(){ return webglGridGeom; }
+  function clearWebglGridCss(){
+    if(!gridLayer) return;
+    setStyleIfChanged(gridLayer.style, 'backgroundImage', 'none');
+    setStyleIfChanged(gridLayer.style, 'backgroundSize', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundPosition', '');
+    setStyleIfChanged(gridLayer.style, 'backgroundRepeat', '');
+    setStyleIfChanged(gridLayer.style, 'transform', '');
+  }
   function updateGridBackground(vb=renderCamera(), cachedRect=null){
+
     // No-argument calls come from style handlers; their default can move the
     // floating origin, so schedule the geometry repaint as well.
     syncRenderOriginRepaint();
@@ -1083,13 +1156,15 @@
     updateCameraViewportAspect(rect);
     const bgColor = state.settings.canvasBgColor || '#020617';
     setStyleIfChanged(gridLayer.style, 'backgroundColor', bgColor);
+    const webglCssActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+    if(!webglCssActive) clearWebglGridCss();
     const settings = state.settings;
     const gx = settings.gridSizeX || settings.gridSize || 40;
     const gy = settings.gridSizeY || settings.gridSize || 40;
     const cam = boundedCamera(vb);
     // Match SVG preserveAspectRatio="xMidYMid meet" exactly.
     const pitch = Math.min(rect.width / cam.w, rect.height / cam.h);
-    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; return; }
+    if(!(pitch > 0) || !Number.isFinite(pitch)){ clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return; }
     // Visible world rectangle (including letterboxing) is needed by the
     // decimation budget below.
     const offX = (rect.width - cam.w * pitch) / 2;
@@ -1106,7 +1181,7 @@
     // a ~178px-wide central strip. Also bound the step by the segment budget
     // (visible range + apron + bucket padding), so the cap never crops the
     // viewport even when the 8px readability rule alone is not enough.
-    const GRID_BUCKET = 256;
+    const GRID_BUCKET = 16;
     const segmentBudget = Math.max(1, MAX_GRID_LINES - 2 * GRID_BUCKET);
     const decimationFactor = (base, span) => {
       const product = base * pitch;
@@ -1123,7 +1198,10 @@
     const majorColor = hexToRgba(settings.gridMajorColor, settings.gridMajorAlpha ?? 0.16);
     const phaseX = worldGridPhase(renderOriginX, majorX);
     const phaseY = worldGridPhase(renderOriginY, majorY);
-    const tileSig = [stepX, stepY, majorX, majorY, phaseX, phaseY, minorColor, majorColor, renderScale].join('|');
+    // Colors do not change grid geometry. Keeping them out of this signature
+    // lets style-only edits reuse the existing line bounds instead of
+    // rebuilding a different tile during an active camera preview.
+    const tileSig = [stepX, stepY, majorX, majorY, phaseX, phaseY, renderScale].join('|');
     // Report the decimated steps in WORLD units, where the grid is defined.
     for(const el of [gridLayer, gridLines]){
       if(!el) continue;
@@ -1139,14 +1217,27 @@
        visX0 < -L || visX1 > L || visY0 < -L || visY1 > L ||
        Math.max(Math.abs(visX0), Math.abs(visX1)) / stepX > GRID_INDEX_LIMIT ||
        Math.max(Math.abs(visY0), Math.abs(visY1)) / stepY > GRID_INDEX_LIMIT){
-      clearGridPaths(); gridBounds = null; webglGridGeom = null; return;
+      clearGridPaths(); gridBounds = null; webglGridGeom = null; clearWebglGridCss(); return;
     }
     // Keep the existing paths while the camera stays inside their apron.
-    const marginX = spanX * 0.75, marginY = spanY * 0.75;
+    const marginX = spanX * 0.25, marginY = spanY * 0.25;
     if(gridBounds && gridBounds.tileSig === tileSig &&
        gridBounds.x0 <= visX0 - marginX && gridBounds.x1 >= visX1 + marginX &&
-       gridBounds.y0 <= visY0 - marginY && gridBounds.y1 >= visY1 + marginY) return;
-    // Draw the visible render-space range plus several viewports of apron,
+       gridBounds.y0 <= visY0 - marginY && gridBounds.y1 >= visY1 + marginY){
+      // Reuse line coordinates on color-only updates, but bump the WebGL key so
+      // the retained grid segment uploads its new per-vertex color on render.
+      const webglActive = typeof isWebglBackendActive === 'function' && isWebglBackendActive();
+      if(webglGridGeom && (webglGridGeom.minorColor !== minorColor || webglGridGeom.majorColor !== majorColor)){
+        webglGridGeom = { ...webglGridGeom, minorColor, majorColor,
+          __key: [tileSig, minorColor, majorColor, webglGridGeom.x0, webglGridGeom.x1, webglGridGeom.y0, webglGridGeom.y1].join('|') };
+      }
+      if(!webglActive) {
+        setAttr(gridMinorLines, 'stroke', minorColor);
+        setAttr(gridMajorLines, 'stroke', majorColor);
+      }
+      return;
+    }
+    // Draw the visible render-space range plus a bounded viewport apron,
     // quantised to a coarse cell bucket. Indices are LOCAL to a world-grid
     // origin G = renderOrigin - phase, so even a 1e20 camera never increments
     // an absolute index past 2^53. The phase keeps every line at an integer
@@ -1155,7 +1246,7 @@
     // Cap the apron so a full safe-square Fit cannot push path coordinates past
     // Skia's ~2^25 SVG limit. Bucket quantisation still keeps grid bounds stable
     // while a preview stays inside the apron.
-    const apronX = Math.min(spanX * 3, L / 4), apronY = Math.min(spanY * 3, L / 4);
+    const apronX = Math.min(spanX * 0.25, L / 4), apronY = Math.min(spanY * 0.25, L / 4);
     const drawX0 = Math.max(-L, visX0 - apronX), drawX1 = Math.min(L, visX1 + apronX);
     const drawY0 = Math.max(-L, visY0 - apronY), drawY1 = Math.min(L, visY1 + apronY);
     const bucket = GRID_BUCKET;
@@ -1203,9 +1294,10 @@
       if(k % majorEveryY === 0){ if(!webglActive) majorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMajor.push(y); }
       else { if(!webglActive) minorD += `M ${drawnX0} ${y} H ${drawnX1} `; hMinor.push(y); }
     }
-    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, __key: tileSig + '|' + drawnX0 + '|' + drawnX1 + '|' + drawnY0 + '|' + drawnY1 };
+    webglGridGeom = { bgColor, minorColor, majorColor, vMinor, vMajor, hMinor, hMajor, x0: drawnX0, x1: drawnX1, y0: drawnY0, y1: drawnY1, stepX, stepY, majorEveryX, majorEveryY, __key: [tileSig, minorColor, majorColor, drawnX0, drawnX1, drawnY0, drawnY1].join('|') };
     if (webglActive) {
-      // Grid is drawn by the WebGL renderer in webgl mode.
+      // In WebGL mode the retained GL grid segment owns grid rendering. Keep
+      // SVG paths empty so the transparent interaction layer cannot duplicate it.
       setAttr(gridMinorLines, 'd', '');
       setAttr(gridMajorLines, 'd', '');
       // No extra schedule here: applyCameraTransform() renders directly (or
@@ -1370,17 +1462,20 @@
   // Retires whatever the last pass left in a layer that this pass did not
   // paint, and compacts the spine. `existing` is rebuilt from the live entries
   // only, so the registry the hot paths use never keeps a removed element.
-  function sweepLayer(spine, existing, live, registry){
+  function sweepLayer(spine, existing, registry){
     const arr = spine.arr;
     let k = 0;
     for(let i = 0; i < arr.length; i++){
       const ent = arr[i];
-      if(!ent.alive || !live.has(ent.id)){ ent.el.remove(); existing.delete(ent.id); registry.delete(ent.id); continue; }
+      if(!ent.alive){
+        ent.el.remove();
+        if(existing.get(ent.id) === ent) existing.delete(ent.id);
+        if(registry.get(ent.id) === ent.el) registry.delete(ent.id);
+        continue;
+      }
       arr[k++] = ent;
     }
     arr.length = k;
-    existing.clear();
-    for(let i = 0; i < k; i++) existing.set(arr[i].id, arr[i]);
   }
 
   // === Render bookkeeping: generation, revision, element spines ===
@@ -1416,7 +1511,7 @@
   // since (in-place writers reset the stamp).
   let lastPaintedGen = -1;
   let paintedRev = -1;
-  function newSpine(){ return { arr: [] as any[], dirty: false } as any; }
+  function newSpine(){ return { arr: [] as any[], map: new Map<string, any>(), dirty: false } as any; }
   const edgeSpine = newSpine(), nodeSpine = newSpine();
   function spineFor(layer){ return layer === edgesLayer ? edgeSpine : nodeSpine; }
   let svgGraphDomClearedForWebgl = false;
@@ -1427,7 +1522,9 @@
     nodeEls.clear();
     edgeEls.clear();
     edgeSpine.arr.length = 0;
+    edgeSpine.map.clear();
     nodeSpine.arr.length = 0;
+    nodeSpine.map.clear();
     // Force a full SVG rebuild when returning to SVG mode.
     paintedRev = -1;
     paintedStyleRev = -1;
@@ -1465,88 +1562,75 @@
     arr.length = k;
   }
 
-  function renderEdges(){
+  function renderEdges(curEdgeStyle: string | null = null, curNodeStyle: string | null = null){
     buildEdgeOffsetCache();
     const showLabels = shouldShowLabels();
     const selectedEdges = selectedEdgeIds();
-    // The spine is this pass's working list: entries collected here are the
-    // ones still in the scene, and whatever the pass appends is the new tail.
+    const hasSelEdges = selectedEdges.size > 0;
+    const hasParallel = edgeOffsetHasParallel;
     const spine = edgeSpine;
-    // This pass's view of the layer: the entries the previous pass left behind,
-    // marked alive again as they are painted. Survivors keep their order and
-    // their element; a retired entry is simply not re-marked.
+    const spineArr = spine.arr;
+    const existing: Map<string, any> = spine.map;
     retireSpine(spine);
-    const existing = new Map<string, any>();
-    for(let i = 0; i < spine.arr.length; i++) existing.set(spine.arr[i].id, spine.arr[i]);
-    const live = new Set();
-    const seen = new Set();
-    // Pre-compute visible node IDs once per render — edges touching non-visible nodes are skipped entirely
+    let aliveCount = 0;
     const vr = state.settings.visibleRange || {start:-1, end:-1};
     const rangeActive = vr.start >= 0 || vr.end >= 0;
     const visIds = rangeActive ? visibleNodeIds() : null;
-    // Everything the pass renders from that is not an entity field, packed into
-    // one string: a floating-origin rebase or a render-scale change moves
-    // every SVG number this pass writes; a label-policy flip or a visible-range
-    // edit changes which paint this pass owes; the bulk-accent threshold flips
-    // how a large selection decorates. Camera pans/zooms that do not rebase
-    // rewrite neither, and the label visibility they flip is maintained by
-    // syncEdgeLabelVisibility() outside the pass, so they are deliberately
-    // absent: a repainted frame that drew the same pixels must skip.
-    const passFrame = `${renderOriginX}|${renderOriginY}|${renderScale}|${showLabels ? 1 : 0}|${bulkAccents ? 1 : 0}${rangeActive ? '|vr:' + vr.start + '-' + vr.end : ''}`;
-    // A pass whose document revision matches the last painted one has nothing
-    // geometric or label-related to recompute; `genAtStart` lets an element
-    // whose stamp is already current skip its frame entirely.
-    const stylePass = paintedEdgeStyle !== styleFingerprint('edge');
-    const passLabelBounds = edgeLabelViewport().bounds;
+    const defDir = normalizeDirection((state.settings as any).direction ?? state.settings.directed);
+    const passFrame = `${renderOriginX}|${renderOriginY}|${renderScale}|${showLabels ? 1 : 0}|${bulkAccents ? 1 : 0}|${defDir}${rangeActive ? '|vr:' + vr.start + '-' + vr.end : ''}`;
+    const stylePass = paintedEdgeStyle !== (curEdgeStyle ?? styleFingerprint('edge'));
+    const nodeStylePass = paintedNodeStyle !== (curNodeStyle ?? styleFingerprint('node'));
+    const canFastSkip = !stylePass && !nodeStylePass;
+    let passLabelBounds: any = null;
     const gen = renderGen;
-    for(const e of state.edges){
-      const a = nodeById(e.from), b = nodeById(e.to);
+    const prevGen = lastPaintedGen;
+    const edges = state.edges;
+    const eLen = edges.length;
+    const nMap = eLen ? indexFor(nodeIndex, state.nodes) : null;
+    for(let i = 0; i < eLen; i++){
+      const e = edges[i];
+      const a = nMap ? nMap.get(e.from) : nodeById(e.from);
+      const b = nMap ? nMap.get(e.to) : nodeById(e.to);
       if(!a || !b) continue; // dangling endpoints are dropped by the sweep
-      // Skip edges touching non-visible nodes entirely — real performance gain, not just dimming
       if(rangeActive && (!visIds.has(e.from) || !visIds.has(e.to))) continue;
-      seen.add(e.id);
-      const selected = selectedEdges.has(e.id);
-      const ent = existing.get(e.id);
-      // `alive` was cleared on the whole spine at the top of this pass, so it
-      // says nothing here: presence in `existing` is what marks an element as
-      // the one this id had before the pass started. The merged style of an
-      // edge is a pure function of the edge and the style settings, so it is
-      // cached on the element and recomputed only when either could have
-      // changed: a style pass, or the edge's own style fields. Rebuilding it
-      // every time an *unrelated* style edit repaints a 2,500-edge layer was
-      // pure overhead — and the result would be identical.
+      const eid = e.id;
+      const selected = hasSelEdges && selectedEdges.has(eid);
+      const cand = i < spineArr.length ? spineArr[i] : null;
+      const ent = (cand && cand.id === eid) ? cand : existing.get(eid);
+      const lane = hasParallel ? edgeSiblingOffset(e) : 0;
+      if(ent && canFastSkip && ent.gen === prevGen && ent.sel === selected && ent.pf === passFrame
+        && ent.from === e.from && ent.to === e.to
+        && ent.ax === a.x && ent.ay === a.y && ent.bx === b.x && ent.by === b.y
+        && ent.aw === a.width && ent.ah === a.height && ent.as === a.shape && ent.at === a.type
+        && ent.bw === b.width && ent.bh === b.height && ent.bs === b.shape && ent.bt === b.type
+        && ent.lane === lane && ent.eDir === e.direction && ent.eDirected === e.directed
+        && ent.type === e.type && ent.color === e.color && ent.ss === e.strokeSize
+        && ent.st === e.strokeStyle && ent.ar === e.arrowSize && ent.lc === e.labelColor
+        && ent.ls === e.labelSize && ent.lf === e.labelFont && ent.w === e.weight
+        && ent.lbl === e.label && ent.ord === e.order){
+        if(!ent.alive){ ent.alive = true; aliveCount++; }
+        ent.gen = gen;
+        continue;
+      }
+      const dir = edgeDirection(e);
       const edgeStyleKey = e.type + '\u0001' + e.color + '\u0001' + e.strokeSize + '\u0001' + e.strokeStyle
         + '\u0001' + (e.arrowSize ?? '') + '\u0001' + e.labelColor + '\u0001' + e.labelSize + '\u0001' + e.labelFont
-        + '\u0001' + e.weight + '\u0001' + edgeDirection(e);
+        + '\u0001' + e.weight + '\u0001' + dir;
       let v = (!stylePass && ent && ent.el.__styleKey === edgeStyleKey) ? ent.el.__style : null;
       if(!v){
         v = edgeRenderStyleC(e);
         if(ent){ ent.el.__styleKey = edgeStyleKey; ent.el.__style = v; }
       }
       const ra = nodeRadiusC(a, passVisuals), rb = nodeRadiusC(b, passVisuals);
-      const lane = edgeSiblingOffset(e);
-      // Include the floating origin: absolute world endpoints unchanged by a
-      // camera move still produce different SVG numbers after a rebase, so the
-      // geometry cache must not hand back a path from the previous origin.
-      const geoSig = `${a.x},${a.y}|${b.x},${b.y}|${ra},${rb}|${lane}|${edgeDirection(e)}|${v.arrowSize}|${renderOriginX},${renderOriginY}|${renderScale}`;
-      // e.label reaches paintEdgeText without touching the style merge (the
-      // text itself is not a style input), so it is part of the frame key.
+      const geoSig = `${a.x},${a.y}|${b.x},${b.y}|${ra},${rb}|${a.shape ?? ''},${b.shape ?? ''}|${lane}|${dir}|${v.arrowSize}|${renderOriginX},${renderOriginY}|${renderScale}`;
       const frameKey = passFrame + '|' + (e.label ?? '') + '|' + (e.order ?? '') + '|' + edgeStyleKey + '|' + geoSig;
-      // An element is skipped only when everything this pass would write is
-      // provably unchanged: the pass frame (origin, scale, label policy,
-      // visible range, accent threshold), the merged style, the geometry
-      // signature, the selection state, and the generation stamp — any
-      // in-place writer stamps `gen = -1`, so nothing painted earlier can skip.
-      if(ent && !stylePass && ent.gen === lastPaintedGen && ent.sel === selected && ent.frameKey === frameKey){
-        // The skip is a valid "nothing to write" proof — advance the element's
-        // generation so the NEXT pass can skip it too. Without this, the skip
-        // leaves ent.gen one generation behind lastPaintedGen and the next
-        // pass reprocesses the element again, alternating every other pass.
-        ent.alive = true; ent.gen = gen;
-        live.add(e.id);
+      if(ent && !stylePass && ent.gen === prevGen && ent.sel === selected && ent.frameKey === frameKey){
+        if(!ent.alive){ ent.alive = true; aliveCount++; }
+        ent.gen = gen;
         continue;
       }
       let g: any = ent ? ent.el : null;
+      let painted: any = ent;
       if(!g){
         g = document.createElementNS(NS,'g'); g.classList.add('edge');
         g.id = 'edge-' + e.id; g.dataset.id = e.id; g.dataset.from = e.from; g.dataset.to = e.to;
@@ -1583,6 +1667,8 @@
         const fresh = spineEntry(e.id, g);
         spine.arr.push(fresh);
         existing.set(e.id, fresh);
+        painted = fresh;
+        aliveCount++;
         g.__styleKey = edgeStyleKey; g.__style = v;
       }
       setAttr(g, 'data-from', e.from);
@@ -1656,46 +1742,111 @@
       // Labels/weights are created whenever the edge has a visible path, then
       // hidden (not removed) when the ORIGINAL midpoint is off-screen. A camera
       // pan can therefore re-show them without a full render pass.
+      if(!passLabelBounds) passLabelBounds = edgeLabelViewport().bounds;
       const labelVisible = edgeVisible && edgeLabelVisible(a, b, passLabelBounds);
       const texts = edgeLabelWeightText(e, showLabels);
       paintEdgeText(g, d, v, texts.labelText, texts.weightText, labelVisible && showLabels);
       // This element now matches the document at this generation.
-      const painted = existing.get(e.id);
-      if(painted){ painted.alive = true; painted.gen = gen; painted.sel = selected; painted.frameKey = frameKey; }
-      live.add(e.id);
+      if(painted){
+        if(!painted.alive){ painted.alive = true; aliveCount++; }
+        painted.gen = gen; painted.sel = selected; painted.frameKey = frameKey; painted.pf = passFrame;
+        painted.from = e.from; painted.to = e.to;
+        painted.ax = a.x; painted.ay = a.y; painted.bx = b.x; painted.by = b.y;
+        painted.aw = a.width; painted.ah = a.height; painted.as = a.shape; painted.at = a.type;
+        painted.bw = b.width; painted.bh = b.height; painted.bs = b.shape; painted.bt = b.type;
+        painted.lane = lane; painted.eDir = e.direction; painted.eDirected = e.directed;
+        painted.type = e.type; painted.color = e.color; painted.ss = e.strokeSize;
+        painted.st = e.strokeStyle; painted.ar = e.arrowSize; painted.lc = e.labelColor;
+        painted.ls = e.labelSize; painted.lf = e.labelFont; painted.w = e.weight;
+        painted.lbl = e.label; painted.ord = e.order;
+      }
     }
-    sweepLayer(spine, existing, live, edgeEls);
+    if(aliveCount !== spineArr.length) sweepLayer(spine, existing, edgeEls);
   }
   function edgeGroupKey(e){ return e.from <= e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`; }
   // Lane offsets depend only on edge ids/endpoints and their order in the
   // array. The cache is reused across renders until the array is replaced or
   // resized, or an in-place id/endpoint/reorder mutation bumps the revision.
   let edgeOffsetCacheSrc = null, edgeOffsetCacheLen = -1, edgeOffsetCacheRev = -1;
+  let edgeOffsetPairs: Map<string, any> | null = null;
+  let edgeOffsetHasParallel = false;
+  let edgeOffsetMaxAbs = 0;
+  function assignEdgeGroupOffsets(group){
+    const len = group.length;
+    const half = (len - 1) * 0.5;
+    const spacing = 30;
+    for(let idx = 0; idx < len; idx++){
+      // Store the lane in canonical pair coordinates. edgePath converts it to the
+      // edge's own direction, so A→B and B→A separate to opposite sides.
+      const off = (idx - half) * spacing;
+      if(off !== 0){
+        edgeOffsetCache.set(group[idx].id, off);
+        const abs = off < 0 ? -off : off;
+        if(abs > edgeOffsetMaxAbs) edgeOffsetMaxAbs = abs;
+      } else {
+        edgeOffsetCache.delete(group[idx].id);
+      }
+    }
+  }
   function buildEdgeOffsetCache(){
     const edges = state.edges;
-    if(edgeOffsetCache && edgeOffsetCacheSrc === edges && edgeOffsetCacheLen === edges.length && edgeOffsetCacheRev === graphRev) return;
-    const groups = new Map();
-    for(const e of edges){
+    const n = edges.length;
+    if(edgeOffsetCache && edgeOffsetCacheSrc === edges && edgeOffsetCacheRev === graphRev){
+      if(edgeOffsetCacheLen === n) return;
+      // Fast O(added) path for tail-only edge appends (addEdge / addConnectedNode).
+      if(edgeOffsetPairs && n > edgeOffsetCacheLen){
+        for(let i = edgeOffsetCacheLen; i < n; i++){
+          const e = edges[i];
+          const key = edgeGroupKey(e);
+          const cur = edgeOffsetPairs.get(key);
+          if(cur === undefined){
+            edgeOffsetPairs.set(key, e);
+          } else if(Array.isArray(cur)){
+            cur.push(e);
+            edgeOffsetHasParallel = true;
+            assignEdgeGroupOffsets(cur);
+          } else {
+            const group = [cur, e];
+            edgeOffsetPairs.set(key, group);
+            edgeOffsetHasParallel = true;
+            assignEdgeGroupOffsets(group);
+          }
+        }
+        edgeOffsetCacheLen = n;
+        return;
+      }
+    }
+    // Store the single edge directly for unique pairs and only allocate an array
+    // when a second edge shares the pair; only non-zero offsets enter the map.
+    const pairs = new Map();
+    const multi: any[] = [];
+    for(let i = 0; i < n; i++){
+      const e = edges[i];
       const key = edgeGroupKey(e);
-      if(!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(e);
+      const cur = pairs.get(key);
+      if(cur === undefined){
+        pairs.set(key, e);
+      } else if(Array.isArray(cur)){
+        cur.push(e);
+      } else {
+        const group = [cur, e];
+        pairs.set(key, group);
+        multi.push(group);
+      }
     }
     edgeOffsetCache = new Map();
-    const spacing = 30;
-    for(const group of groups.values()){
-      group.forEach((e, idx) => {
-        // Store the lane in canonical pair coordinates. edgePath converts it to the
-        // edge's own direction, so A→B and B→A separate to opposite sides.
-        edgeOffsetCache.set(e.id, (idx - (group.length - 1) / 2) * spacing);
-      });
-    }
-    edgeOffsetCacheSrc = edges; edgeOffsetCacheLen = edges.length; edgeOffsetCacheRev = graphRev;
+    edgeOffsetPairs = pairs;
+    edgeOffsetHasParallel = multi.length > 0;
+    edgeOffsetMaxAbs = 0;
+    for(let i = 0; i < multi.length; i++) assignEdgeGroupOffsets(multi[i]);
+    edgeOffsetCacheSrc = edges; edgeOffsetCacheLen = n; edgeOffsetCacheRev = graphRev;
   }
   function edgeCanonicalFrom(e){ return e.from <= e.to ? e.from : e.to; }
   function edgeSiblingOffset(e){
-    if(!edgeOffsetCache || !edgeOffsetCache.has(e.id)) buildEdgeOffsetCache();
+    if(!edgeOffsetCache || edgeOffsetCacheSrc !== state.edges || edgeOffsetCacheLen !== state.edges.length || edgeOffsetCacheRev !== graphRev) buildEdgeOffsetCache();
+    if(!edgeOffsetHasParallel) return 0;
     const lane = edgeOffsetCache.get(e.id) || 0;
-    return e.from === edgeCanonicalFrom(e) ? lane : -lane;
+    return lane === 0 ? 0 : (e.from === edgeCanonicalFrom(e) ? lane : -lane);
   }
   function nodeRadius(n){
     const v = nodeVisual(n);
@@ -2011,60 +2162,48 @@
       if(n) syncNodeHitTarget(g, nodeVisual(n));
     }
   }
-  function renderNodes(){
+  function renderNodes(curNodeStyle: string | null = null){
     const showLabels = shouldShowLabels();
     const selectedNodes = selectedNodeIds();
+    const hasSelNodes = selectedNodes.size > 0;
     const spine = nodeSpine;
+    const spineArr = spine.arr;
+    const existing: Map<string, any> = spine.map;
     retireSpine(spine);
-    const existing = new Map<string, any>();
-    for(let i = 0; i < spine.arr.length; i++) existing.set(spine.arr[i].id, spine.arr[i]);
-    const live = new Set();
-    const seen = new Set();
-    // Pre-compute visible node IDs once per render — avoids per-node Set lookup
+    let aliveCount = 0;
     const vr = state.settings.visibleRange || {start:-1, end:-1};
     const rangeActive = vr.start >= 0 || vr.end >= 0;
     const visIds = rangeActive ? visibleNodeIds() : null;
-    // Everything the pass renders from that is not an entity field — see the
-    // edge pass for what belongs here and why the camera does not: pans that
-    // do not rebase move only the camera matrix and syncEdgeLabelVisibility
-    // maintains label visibility outside the pass, so they must not cost a
-    // single attribute write.
     const passFrame = `${renderOriginX}|${renderOriginY}|${renderScale}|${showLabels ? 1 : 0}|${bulkAccents ? 1 : 0}${rangeActive ? '|vr:' + vr.start + '-' + vr.end : ''}`;
     const draggingId = drag?.nodeId;
-    const stylePass = paintedNodeStyle !== styleFingerprint('node');
+    const stylePass = paintedNodeStyle !== (curNodeStyle ?? styleFingerprint('node'));
+    const canFastSkip = !stylePass;
     const gen = renderGen;
-    for(const n of state.nodes){
-      // Nodes far outside the floating origin are off-screen AND would exceed
-      // Skia's ~2^25 SVG coordinate limit. Keep them in state, skip their DOM.
+    const prevGen = lastPaintedGen;
+    const nodes = state.nodes;
+    const nLen = nodes.length;
+    for(let i = 0; i < nLen; i++){
+      const n = nodes[i];
       if(!isRenderablePoint(n.x, n.y)) continue;
-      // Skip non-visible nodes entirely — they are removed from DOM, not dimmed.
-      // This gives real performance: fewer SVG elements, fewer attribute patches, less paint.
-      if(rangeActive && !visIds.has(n.id)) continue;
-      seen.add(n.id);
-      const selected = selectedNodes.has(n.id);
-      const ent = existing.get(n.id);
-      const dragging = draggingId === n.id;
-      // The entity half of the key: every field this pass turns into an SVG
-      // attribute or class, with the merged type/default resolution covered by
-      // the style pass (a defaults/type-style edit flips styleFingerprint).
-      const frameKey = passFrame
-        + '|' + n.x + '|' + n.y + '|' + (n.shape ?? '') + '|' + (n.type ?? '')
-        + '|' + (n.color ?? '') + '|' + (n.width ?? '') + '|' + (n.height ?? '')
-        + '|' + (n.strokeColor ?? '') + '|' + (n.strokeSize ?? '') + '|' + (n.strokeStyle ?? '')
-        + '|' + (n.label ?? '') + '|' + (n.labelColor ?? '') + '|' + (n.labelSize ?? '')
-        + '|' + (n.labelFont ?? '') + '|' + (n.labelPosition ?? '') + '|' + (n.order ?? '');
-      // Same reasoning as the edge pass: the element is painted only when the
-      // pass frame, the merged style, the entity fields, the selection and the
-      // generation stamp all match what it was painted from.
-      if(ent && !stylePass && ent.gen === lastPaintedGen && ent.sel === selected && !dragging && ent.frameKey === frameKey){
-        // Same as the edge pass: a valid skip stamps the current generation,
-        // so successive passes keep skipping instead of alternating.
-        ent.alive = true; ent.gen = gen;
-        live.add(n.id);
+      const nid = n.id;
+      if(rangeActive && !visIds.has(nid)) continue;
+      const selected = hasSelNodes && selectedNodes.has(nid);
+      const cand = i < spineArr.length ? spineArr[i] : null;
+      const ent = (cand && cand.id === nid) ? cand : existing.get(nid);
+      const dragging = draggingId === nid;
+      if(ent && canFastSkip && ent.gen === prevGen && ent.sel === selected && !dragging && ent.pf === passFrame
+        && ent.x === n.x && ent.y === n.y && ent.shape === n.shape && ent.type === n.type
+        && ent.color === n.color && ent.w === n.width && ent.h === n.height
+        && ent.sc === n.strokeColor && ent.ss === n.strokeSize && ent.st === n.strokeStyle
+        && ent.lbl === n.label && ent.lc === n.labelColor && ent.ls === n.labelSize
+        && ent.lf === n.labelFont && ent.lp === n.labelPosition && ent.ord === n.order){
+        if(!ent.alive){ ent.alive = true; aliveCount++; }
+        ent.gen = gen;
         continue;
       }
       const v = nodeVisualC(n);
       let g: any = ent ? ent.el : null;
+      let painted: any = ent;
       if(!g){
         // Create new node group
         g = document.createElementNS(NS,'g'); g.classList.add('node');
@@ -2077,6 +2216,8 @@
         const fresh = spineEntry(n.id, g);
         spine.arr.push(fresh);
         existing.set(n.id, fresh);
+        painted = fresh;
+        aliveCount++;
       }
       // Update transform (always — this is the hot path during drag)
       setAttr(g, 'transform',`translate(${renderX(n.x)},${renderY(n.y)})`);
@@ -2165,55 +2306,95 @@
         removeLabelPlate(g, '__label');
       }
       syncNodeHitTarget(g, v);
-      const painted = existing.get(n.id);
-      if(painted){ painted.alive = true; painted.gen = gen; painted.sel = selected; painted.frameKey = frameKey; }
-      live.add(n.id);
+      if(painted){
+        if(!painted.alive){ painted.alive = true; aliveCount++; }
+        painted.gen = gen; painted.sel = selected; painted.pf = passFrame;
+        painted.x = n.x; painted.y = n.y; painted.shape = n.shape; painted.type = n.type;
+        painted.color = n.color; painted.w = n.width; painted.h = n.height;
+        painted.sc = n.strokeColor; painted.ss = n.strokeSize; painted.st = n.strokeStyle;
+        painted.lbl = n.label; painted.lc = n.labelColor; painted.ls = n.labelSize;
+        painted.lf = n.labelFont; painted.lp = n.labelPosition; painted.ord = n.order;
+      }
     }
-    sweepLayer(spine, existing, live, nodeEls);
+    if(aliveCount !== spineArr.length) sweepLayer(spine, existing, nodeEls);
   }
 
   function renderSidebar(){
+    sidebarDirty = false;
+    pendingRenderSidebar = false;
     renderStartSelect();
     syncEditTypeLists();
     renderSelectionPanel();
   }
-  let startSelectSig = '';
+  let startSelectLang = '';
+  let startSelectCount = -1;
+  let startSelectValues: string[] = [];
+  let startSelectLabels: string[] = [];
   function renderStartSelect(){
     const sel = $('#algoStart');
     const nodes = state.nodes;
-    // FNV-1a signature over id+label: O(total chars), no DOM. The option list
-    // is only patched when this signature changes.
-    let h = 2166136261 ^ nodes.length;
-    for(let i = 0; i < nodes.length; i++){
-      const s = nodes[i].id + '>' + nodes[i].label;
-      for(let j = 0; j < s.length; j++){ h ^= s.charCodeAt(j); h = Math.imul(h, 16777619); }
-    }
-    const sig = I18N.current + ':' + h;
-    if(sig !== startSelectSig){
-      startSelectSig = sig;
-      const options = sel.options;
-      const desired = nodes.length ? nodes.length : 1;
-      while(options.length > desired) sel.remove(options.length - 1);
-      if(nodes.length){
-        for(let i = 0; i < nodes.length; i++){
-          let opt = options[i];
-          if(!opt){ opt = document.createElement('option'); sel.add(opt); }
-          const value = nodes[i].id;
-          const text = `${nodes[i].label || nodes[i].id} (${nodes[i].id})`;
-          if(opt.value !== value) opt.value = value;
-          if(opt.textContent !== text) opt.textContent = text;
-        }
-      } else {
-        let opt = options[0];
-        if(!opt){ opt = document.createElement('option'); sel.add(opt); }
-        if(opt.value !== '') opt.value = '';
-        const placeholder = I18N.t('no_nodes');
-        if(opt.textContent !== placeholder) opt.textContent = placeholder;
+    const nLen = nodes.length;
+    const options = sel.options;
+    const lang = I18N.current;
+    let same = lang === startSelectLang && nLen === startSelectCount && options.length === (nLen ? nLen : 1);
+    if(same && nLen){
+      for(let i = 0; i < nLen; i++){
+        if(nodes[i].id !== startSelectValues[i] || nodes[i].label !== startSelectLabels[i]){ same = false; break; }
       }
     }
-    const current = sel.value || state.selected?.id;
-    const selectedNode = state.selected?.type === 'node' ? state.selected.id : current;
-    if(selectedNode && state.nodes.some(n => n.id === selectedNode)) sel.value = selectedNode;
+    if(!same){
+      startSelectLang = lang;
+      startSelectCount = nLen;
+      if(options.length !== startSelectValues.length){
+        startSelectValues = [];
+        startSelectLabels = [];
+      }
+      const desired = nLen ? nLen : 1;
+      while(options.length > desired) sel.remove(options.length - 1);
+      if(startSelectValues.length > desired){
+        startSelectValues.length = desired;
+        startSelectLabels.length = desired;
+      }
+      if(nLen){
+        for(let i = 0; i < nLen; i++){
+          const value = nodes[i].id;
+          const rawLabel = nodes[i].label;
+          if(i < startSelectValues.length && startSelectValues[i] === value && startSelectLabels[i] === rawLabel){
+            continue;
+          }
+          const text = `${rawLabel || value} (${value})`;
+          let opt = options[i];
+          if(!opt){
+            opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = text;
+            sel.add(opt);
+          } else {
+            if(startSelectValues[i] !== value && opt.value !== value) opt.value = value;
+            if(opt.textContent !== text) opt.textContent = text;
+          }
+          startSelectValues[i] = value;
+          startSelectLabels[i] = rawLabel;
+        }
+      } else {
+        const placeholder = I18N.t('no_nodes');
+        let opt = options[0];
+        if(!opt){
+          opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = placeholder;
+          sel.add(opt);
+        } else {
+          if(opt.value !== '') opt.value = '';
+          if(opt.textContent !== placeholder) opt.textContent = placeholder;
+        }
+        startSelectValues = [''];
+        startSelectLabels = ['\0' + placeholder];
+      }
+    }
+    const curVal = sel.value;
+    const selectedNode = state.selected?.type === 'node' ? state.selected.id : (curVal || state.selected?.id);
+    if(selectedNode && selectedNode !== curVal && nodeById(selectedNode)) sel.value = selectedNode;
   }
   // Byte-identical repaint guard for the selection panel. The panel embeds
   // every value it displays, so identical markup plus an identical selection
@@ -2237,8 +2418,11 @@
     const selected = state.selected;
     if(!selected) return 'none';
     const sel = state.selection;
-    const nodeKeys = (sel?.nodes || []).map(id => panelEntityKey(id, nodeById(id))).sort().join(',');
-    const edgeKeys = (sel?.edges || []).map(id => panelEntityKey(id, edgeById(id))).sort().join(',');
+    const sNodes = sel?.nodes || [], sEdges = sel?.edges || [];
+    const nMap = sNodes.length ? indexFor(nodeIndex, state.nodes) : null;
+    const eMap = sEdges.length ? indexFor(edgeIndex, state.edges) : null;
+    const nodeKeys = nMap ? sNodes.map(id => panelEntityKey(id, nMap.get(id))).sort().join(',') : '';
+    const edgeKeys = eMap ? sEdges.map(id => panelEntityKey(id, eMap.get(id))).sort().join(',') : '';
     return selected.type + '|n:' + nodeKeys + '|e:' + edgeKeys;
   }
   function applySelectionPanelHtml(host: HTMLElement, html: string): boolean {
@@ -2314,8 +2498,10 @@
           </div>`;
         html += `<div class="section-title" style="margin-top:10px">${I18N.t('custom_properties')} <span class="tiny muted">${I18N.t('applies_to_all')}</span></div><div data-cp-ph="sel-edge"></div>`;
       }
-      const multiNodeTargets = nodeCount > 0 ? state.selection.nodes.map(id => nodeById(id)).filter(Boolean) : [];
-      const multiEdgeTargets = edgeCount > 0 ? state.selection.edges.map(id => edgeById(id)).filter(Boolean) : [];
+      const nMapMul = nodeCount > 0 ? indexFor(nodeIndex, state.nodes) : null;
+      const eMapMul = edgeCount > 0 ? indexFor(edgeIndex, state.edges) : null;
+      const multiNodeTargets = nMapMul ? state.selection.nodes.map(id => nMapMul.get(id)).filter(Boolean) : [];
+      const multiEdgeTargets = eMapMul ? state.selection.edges.map(id => eMapMul.get(id)).filter(Boolean) : [];
       const syncMultiTypeLists = () => {
         if(nodeCount > 0) setDatalistOptions(document.querySelector('#nodeTypeList'), nodeTypeOptionsHtml());
         if(edgeCount > 0) setDatalistOptions(document.querySelector('#edgeTypeList'), edgeTypeOptionsHtml());
@@ -2701,11 +2887,12 @@
     const rows = filtered.slice(0, edgeListRenderLimit);
     if(!rows.length){
       lastListRows = null; lastListHead = '';
-      $('#edgeListHost').innerHTML = '<div class="tiny muted">' + (state.edges.length ? I18N.t('no_edges_range') : I18N.t('no_edges_yet')) + '</div>';
-      const emptyNote = $('#edgeListNote'); if(emptyNote) emptyNote.textContent = '';
+      lastEdgeListNotice = setHostNotice('#edgeListHost', '<div class="tiny muted">' + (state.edges.length ? I18N.t('no_edges_range') : I18N.t('no_edges_yet')) + '</div>', lastEdgeListNotice);
+      const emptyNote = $('#edgeListNote'); if(emptyNote && emptyNote.textContent !== '') emptyNote.textContent = '';
       return;
     }
-    const headSig = listHeadSignature(rows);
+    const hasMore = rows.length < filtered.length;
+    const headSig = listHeadSignature(rows, hasMore);
     const rowSigs = listRowSignatures(rows);
     const changed = headSig === lastListHead ? diffRows(lastListRows, rowSigs) : null;
     let patched = true;
@@ -2713,30 +2900,44 @@
     if(!changed || !patched){
       // edgeListHtml() writes #edgeListNote itself, so the note only needs a
       // separate update on the patch path, where that function never runs.
+      lastEdgeListNotice = '';
       $('#edgeListHost').innerHTML = edgeListHtml();
     } else {
       const listNote = $('#edgeListNote');
+      const shown = filtered.length;
       if(listNote){
-        const shown = filtered.length;
-        listNote.textContent = (rangeActive ? I18N.t('n_edges_filtered', {n: shown, m: state.edges.length}) : I18N.t('n_edges', {n: state.edges.length}))
-          + (rows.length < shown ? I18N.t('edge_list_showing', {n: rows.length}) : '');
+        const nextNote = (rangeActive ? I18N.t('n_edges_filtered', {n: shown, m: state.edges.length}) : I18N.t('n_edges', {n: state.edges.length}))
+          + (hasMore ? I18N.t('edge_list_showing', {n: rows.length}) : '');
+        if(listNote.textContent !== nextNote) listNote.textContent = nextNote;
+      }
+      if(hasMore){
+        const moreBtn = document.getElementById('btnEdgeListMore');
+        if(moreBtn){
+          const nextMore = I18N.t('edge_list_more', {n: Math.min(pageSize, shown - rows.length)});
+          if(moreBtn.textContent !== nextMore) moreBtn.textContent = nextMore;
+        }
       }
     }
     lastListHead = headSig; lastListRows = rowSigs;
   }
-  function listHeadSignature(rows: any[]): string {
+  function listHeadSignature(rows: any[], hasMore: boolean): string {
     const s = state.settings;
     const vr = s.visibleRange || {start:-1, end:-1};
-    return [I18N.current, edgeListRenderLimit, vr.start, vr.end, state.edges.length, rows.length].join(SIG_SEP);
+    // Omit state.edges.length: appending an edge beyond the displayed slice
+    // leaves the rendered table rows intact; only the note and "Show more"
+    // count change, and both are patched in place above.
+    return [I18N.current, edgeListRenderLimit, vr.start, vr.end, rows.length, hasMore ? 1 : 0].join(SIG_SEP);
   }
   function listRowSignatures(rows: any[]): string[] {
-    const label = new Map(state.nodes.map((nd: any) => [nd.id, nd.label || nd.id]));
+    const nMap = rows.length ? indexFor(nodeIndex, state.nodes) : null;
     const sigs = new Array(rows.length);
     for(let i = 0; i < rows.length; i++){
       const e = rows[i];
       let color = (typeof e.color === 'string' && /^#[0-9a-f]{6}$/i.test(e.color)) ? e.color : '';
       if(!color) color = edgeVisual(e).color;
-      sigs[i] = [e.id, e.from, e.to, label.get(e.from) ?? e.from, label.get(e.to) ?? e.to,
+      const a = nMap ? nMap.get(e.from) : null;
+      const b = nMap ? nMap.get(e.to) : null;
+      sigs[i] = [e.id, e.from, e.to, (a && a.label) || e.from, (b && b.label) || e.to,
         e.weight ?? '', e.label ?? '', e.type ?? '', edgeDirection(e), e.strokeStyle ?? '', color].join(SIG_SEP);
     }
     return sigs;
@@ -2888,23 +3089,27 @@
   function syncTableSelection(){
     const selEdges = selectedEdgeIds();
     const selNodes = selectedNodeIds();
-    for(const el of $$('#matrixHost input[data-node-label]')){
-      el.classList.toggle('matrix-selected', selNodes.has(el.getAttribute('data-node-label') || ''));
+    if(lastMatrixRows !== null){
+      for(const el of $$('#matrixHost input[data-node-label]')){
+        el.classList.toggle('matrix-selected', selNodes.has(el.getAttribute('data-node-label') || ''));
+      }
+      // A cell is selected iff one of ITS OWN edges is selected — the rule
+      // updateMatrixSelectionDom() and adjacencyMatrixHtml() both use. Undirected
+      // and mutual edges are already mirrored into data-e by adjacencyMatrixData,
+      // so also testing the reverse endpoint order here lit up B→A for a plain
+      // directed A→B selection and advertised a cell that holds no edge,
+      // misrepresenting what selection-based actions would touch.
+      for(const td of $$('#matrixHost [data-c]')){
+        const ids = ((td as HTMLElement).dataset.e || '').split(',');
+        let sel = false;
+        for(let i = 0; i < ids.length; i++){ if(ids[i] && selEdges.has(ids[i])){ sel = true; break; } }
+        td.classList.toggle('matrix-selected', sel);
+      }
     }
-    // A cell is selected iff one of ITS OWN edges is selected — the rule
-    // updateMatrixSelectionDom() and adjacencyMatrixHtml() both use. Undirected
-    // and mutual edges are already mirrored into data-e by adjacencyMatrixData,
-    // so also testing the reverse endpoint order here lit up B→A for a plain
-    // directed A→B selection and advertised a cell that holds no edge,
-    // misrepresenting what selection-based actions would touch.
-    for(const td of $$('#matrixHost [data-c]')){
-      const ids = ((td as HTMLElement).dataset.e || '').split(',');
-      let sel = false;
-      for(let i = 0; i < ids.length; i++){ if(ids[i] && selEdges.has(ids[i])){ sel = true; break; } }
-      td.classList.toggle('matrix-selected', sel);
-    }
-    for(const w of $$('#edgeListHost input.el-weight')){
-      w.classList.toggle('matrix-selected', selEdges.has(w.getAttribute('data-edge-id') || ''));
+    if(lastListRows !== null){
+      for(const w of $$('#edgeListHost input.el-weight')){
+        w.classList.toggle('matrix-selected', selEdges.has(w.getAttribute('data-edge-id') || ''));
+      }
     }
   }
   // Return the edge list to one page. Called when the DOCUMENT is replaced (a
@@ -2918,10 +3123,24 @@
     edgeListRenderLimit = configuredEdgeListPageSize();
     lastEdgeListPageSize = edgeListRenderLimit;
   }
+  let lastMatrixNotice = '';
+  let lastEdgeListNotice = '';
+  function setHostNotice(sel: string, html: string, prev: string): string {
+    if(html === prev) return prev;
+    const el = $(sel);
+    if(el) el.innerHTML = html;
+    return html;
+  }
   function renderMatrixAndList(){
     const visNodes = matrixNodes();
     const n = visNodes.length, total = state.nodes.length, limit = state.settings.matrixLimit;
-    const sizeInput = $('#matrixSize'); if(sizeInput){ sizeInput.value = Math.min(state.settings.matrixDimension || total, MATRIX_MAX_NODES); sizeInput.max = String(MATRIX_MAX_NODES); }
+    const sizeInput = $('#matrixSize');
+    if(sizeInput){
+      const nextVal = String(Math.min(state.settings.matrixDimension || total, MATRIX_MAX_NODES));
+      const nextMax = String(MATRIX_MAX_NODES);
+      if(sizeInput.value !== nextVal) sizeInput.value = nextVal;
+      if(sizeInput.max !== nextMax) sizeInput.max = nextMax;
+    }
     const note = $('#matrixNote');
     const vr = state.settings.visibleRange || {start:-1, end:-1};
     const rangeActive = vr.start >= 0 || vr.end >= 0;
@@ -2931,8 +3150,8 @@
       // Canvas backend: matrix and edge list rendered as canvases.
       try {
         // Keep DOM caches stale so switching back to DOM rebuilds cleanly.
-        lastMatrixRows = null; lastMatrixHead = '';
-        lastListRows = null; lastListHead = '';
+        lastMatrixRows = null; lastMatrixHead = ''; lastMatrixNotice = '';
+        lastListRows = null; lastListHead = ''; lastEdgeListNotice = '';
         if(typeof renderMatrixCanvas === 'function') renderMatrixCanvas();
         if(typeof renderEdgeListCanvas === 'function') renderEdgeListCanvas();
         return;
@@ -2940,8 +3159,8 @@
         console.warn('Canvas matrix/edge-list render failed, falling back to DOM', err);
         if(typeof teardownMatrixCanvasHost === 'function') try { teardownMatrixCanvasHost(); } catch {}
         if(typeof teardownEdgeListCanvasHost === 'function') try { teardownEdgeListCanvasHost(); } catch {}
-        lastMatrixRows = null; lastMatrixHead = '';
-        lastListRows = null; lastListHead = '';
+        lastMatrixRows = null; lastMatrixHead = ''; lastMatrixNotice = '';
+        lastListRows = null; lastListHead = ''; lastEdgeListNotice = '';
         // fall through to DOM rendering
       }
     }
@@ -2951,25 +3170,33 @@
     const hadCanvasList = !!(document.getElementById('edgeListHost') as any)?.dataset?.canvasRenderer;
     if(typeof teardownMatrixCanvasHost === 'function') teardownMatrixCanvasHost();
     if(typeof teardownEdgeListCanvasHost === 'function') teardownEdgeListCanvasHost();
-    if(hadCanvasMatrix){ lastMatrixRows = null; lastMatrixHead = ''; }
-    if(hadCanvasList){ lastListRows = null; lastListHead = ''; }
+    if(hadCanvasMatrix){ lastMatrixRows = null; lastMatrixHead = ''; lastMatrixNotice = ''; }
+    if(hadCanvasList){ lastListRows = null; lastListHead = ''; lastEdgeListNotice = ''; }
 
     if(total === 0){
       lastMatrixRows = null; lastListRows = null; lastMatrixHead = ''; lastListHead = '';
-      $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_yet') + '</div>';
-      $('#edgeListHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_edges_yet') + '</div>';
-      if(note) note.textContent=''; return;
+      lastMatrixNotice = setHostNotice('#matrixHost', '<div class="tiny muted">' + I18N.t('no_nodes_yet') + '</div>', lastMatrixNotice);
+      lastEdgeListNotice = setHostNotice('#edgeListHost', '<div class="tiny muted">' + I18N.t('no_edges_yet') + '</div>', lastEdgeListNotice);
+      if(note && note.textContent !== '') note.textContent = '';
+      return;
     }
-    if(n === 0){ lastMatrixRows = null; lastMatrixHead = ''; $('#matrixHost').innerHTML = '<div class="tiny muted">' + I18N.t('no_nodes_range') + '</div>'; if(note) note.textContent = `0 / ${total}`; }
+    if(n === 0){
+      lastMatrixRows = null; lastMatrixHead = '';
+      lastMatrixNotice = setHostNotice('#matrixHost', '<div class="tiny muted">' + I18N.t('no_nodes_range') + '</div>', lastMatrixNotice);
+      const nextNote = `0 / ${total}`;
+      if(note && note.textContent !== nextNote) note.textContent = nextNote;
+    }
     else if(n > limit){
       // Report the real graph size and the render ceiling, not the already
       // clamped slice: "300 nodes" for a 350-node graph (with advice to raise a
       // limit that could not help) was misleading.
       lastMatrixRows = null; lastMatrixHead = '';
-      $('#matrixHost').innerHTML = '<div class="tiny muted">' + esc(I18N.t('matrix_hidden_limit', {total, limit, cap: MATRIX_MAX_NODES})) + '</div>';
-      if(note) note.textContent = I18N.t('matrix_note_hidden', {n, total});
+      lastMatrixNotice = setHostNotice('#matrixHost', '<div class="tiny muted">' + esc(I18N.t('matrix_hidden_limit', {total, limit, cap: MATRIX_MAX_NODES})) + '</div>', lastMatrixNotice);
+      const nextNote = I18N.t('matrix_note_hidden', {n, total});
+      if(note && note.textContent !== nextNote) note.textContent = nextNote;
     }
     else {
+      lastMatrixNotice = '';
       const data = adjacencyMatrixData(visNodes);
       const headSig = matrixHeadSignature(visNodes);
       const order = matrixOrderInfo();

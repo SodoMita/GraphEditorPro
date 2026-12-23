@@ -34,6 +34,7 @@
     "src/app/10-core.ts",
     "src/app/20-rendering.ts",
     "src/app/21-webgl-backend.ts",
+    "src/app/22-glyph-tessellation.ts",
     "src/app/30-graph-editing.ts",
     "src/app/40-interactions.ts",
     "src/app/45-gizmo.ts",
