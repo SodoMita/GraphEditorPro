@@ -528,6 +528,28 @@ test('WebGL polygon meshes and ellipse sprites share a batched node draw', async
     'the mixed draw contains both the full mesh and the ellipse sprite vertices');
 });
 
+test('WebGL curved edges use quarter-scale graph-space tessellation independent of zoom and DPR', async () => {
+  const { dom } = createEditorDom(null, {}, window => { installWebGLMock(window); },
+    'window.__rendererDebug = { pushEdgePath, tessellateCubic };');
+  const { pushEdgePath, tessellateCubic } = dom.window.__rendererDebug;
+  const curve = { kind: 'cubic', sx: 0, sy: 0, c1x: 0, c1y: 100, c2x: 100, c2y: 100, ex: 100, ey: 0 };
+  const baselineSegments = tessellateCubic(
+    { x: curve.sx, y: curve.sy }, { x: curve.c1x, y: curve.c1y },
+    { x: curve.c2x, y: curve.c2y }, { x: curve.ex, y: curve.ey }, undefined, 0.5,
+  ).length - 1;
+  const countSegments = (scale, dpr) => {
+    let lines = 0;
+    pushEdgePath({ pushLine() { lines++; }, pushCircle() {} },
+      { scale, dpr }, curve, 2, [1, 1, 1, 1], null);
+    return lines;
+  };
+  const atOne = countSegments(1, 1);
+  assert.ok(atOne <= Math.ceil(baselineSegments / 4),
+    `graph-space edge tessellation reduces curve segments at least 4x (${baselineSegments} -> ${atOne})`);
+  assert.equal(countSegments(8, 4), atOne, 'zoom and DPR do not alter retained curve geometry');
+  dom.window.close();
+});
+
 test('WebGL polygon outlines use sharp miter joins without round-corner fans', async () => {
   const graph = {
     version: 2, title: 'sharp-polygon-outline', mode: 'select',

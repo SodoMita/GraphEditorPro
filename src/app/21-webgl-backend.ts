@@ -2527,13 +2527,19 @@
   function pushEdgePath(builder: GlMeshBuilder, m: GraphCameraMapping, d: any, thicknessCss: number, color: [number,number,number,number], dashPattern: number[] | null) {
     if (!d || d.kind === 'none') return;
     let pts: Array<{x:number;y:number}> = [];
-    const tessTolerance = Math.max(0.04, Math.min(0.75, 0.5 / Math.max(0.01, m.scale * (m.dpr || 1))));
+    // Tessellate in graph coordinates with a deliberately coarse, view-invariant
+    // error budget. Raising the tolerance 16x from the former ~0.5-unit budget
+    // cuts adaptive curve segments to roughly one quarter (deviation scales
+    // quadratically with segment length), without rebuilding meshes on zoom/DPI.
+    const edgeCurveTolerance = 8;
     if (d.kind === 'line') {
       pts = [mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.ex, d.ey)];
     } else if (d.kind === 'quad') {
-      pts = tessellateQuad(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.cx, d.cy), mapRenderPointToCss(m, d.ex, d.ey), undefined, tessTolerance);
+      pts = tessellateQuad({ x: d.sx, y: d.sy }, { x: d.cx, y: d.cy }, { x: d.ex, y: d.ey }, undefined, edgeCurveTolerance)
+        .map(p => mapRenderPointToCss(m, p.x, p.y));
     } else if (d.kind === 'cubic') {
-      pts = tessellateCubic(mapRenderPointToCss(m, d.sx, d.sy), mapRenderPointToCss(m, d.c1x, d.c1y), mapRenderPointToCss(m, d.c2x, d.c2y), mapRenderPointToCss(m, d.ex, d.ey), undefined, tessTolerance);
+      pts = tessellateCubic({ x: d.sx, y: d.sy }, { x: d.c1x, y: d.c1y }, { x: d.c2x, y: d.c2y }, { x: d.ex, y: d.ey }, undefined, edgeCurveTolerance)
+        .map(p => mapRenderPointToCss(m, p.x, p.y));
     } else {
       // Fallback: parse simple path? shouldn't happen
       return;
