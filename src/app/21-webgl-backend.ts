@@ -136,9 +136,8 @@
   }
   interface GlGridFragProg {
     prog: WebGLProgram;
-    uClip: WebGLUniformLocation | null;
-    uGridStep: WebGLUniformLocation | null;
-    uGridPhase: WebGLUniformLocation | null;
+    uCellsPerClip: WebGLUniformLocation | null;
+    uCellOffset: WebGLUniformLocation | null;
     uMajorEvery: WebGLUniformLocation | null;
     uMinorColor: WebGLUniformLocation | null;
     uMajorColor: WebGLUniformLocation | null;
@@ -208,6 +207,8 @@ void main() {
 
   // Far-zoom (high unzoom) GPU grid: fullscreen triangle via gl_VertexID, NO vertex buffer.
   // Lines are computed entirely in the fragment shader using fwidth derivatives.
+  // Uses pre-reduced float64 cell coordinates (uCellsPerClip, uCellOffset) so the GPU
+  // never divides by tiny uClip.xy or subtracts large world coordinates -> ZERO drift.
   function makeGraphGlGridFragProgram(gl: WebGLRenderingContext): GlGridFragProg {
     const vs = `#version 300 es
 precision highp float;
@@ -221,22 +222,18 @@ void main() {
     const fs = `#version 300 es
 precision highp float;
 in vec2 vClip;
-uniform vec4 uClip;
-uniform vec2 uGridStep;
-uniform vec2 uGridPhase;
+uniform vec2 uCellsPerClip;
+uniform vec2 uCellOffset;
 uniform vec2 uMajorEvery;
 uniform vec4 uMinorColor;
 uniform vec4 uMajorColor;
 out vec4 fragColor;
 void main() {
-  vec2 pos = (vClip - uClip.zw) / uClip.xy;
-  vec2 shifted = pos + uGridPhase;
-  vec2 coord = shifted / uGridStep;
+  vec2 coord = vClip * uCellsPerClip + uCellOffset;
   vec2 deriv = max(fwidth(coord), vec2(1e-6));
   vec2 grid = abs(fract(coord - 0.5) - 0.5) / deriv;
   float minorLine = 1.0 - min(min(grid.x, grid.y), 1.0);
-  vec2 majorStep = uGridStep * uMajorEvery;
-  vec2 mCoord = shifted / majorStep;
+  vec2 mCoord = coord / uMajorEvery;
   vec2 mDeriv = max(fwidth(mCoord), vec2(1e-6));
   vec2 mGrid = abs(fract(mCoord - 0.5) - 0.5) / mDeriv;
   float majorLine = 1.0 - min(min(mGrid.x, mGrid.y), 1.0);
@@ -248,9 +245,8 @@ void main() {
     const prog = glCreateProgram(gl, vs, fs);
     return {
       prog,
-      uClip: gl.getUniformLocation(prog, 'uClip'),
-      uGridStep: gl.getUniformLocation(prog, 'uGridStep'),
-      uGridPhase: gl.getUniformLocation(prog, 'uGridPhase'),
+      uCellsPerClip: gl.getUniformLocation(prog, 'uCellsPerClip'),
+      uCellOffset: gl.getUniformLocation(prog, 'uCellOffset'),
       uMajorEvery: gl.getUniformLocation(prog, 'uMajorEvery'),
       uMinorColor: gl.getUniformLocation(prog, 'uMinorColor'),
       uMajorColor: gl.getUniformLocation(prog, 'uMajorColor'),
@@ -3664,7 +3660,10 @@ void main() {
       ? worldGridPhase(renderOriginY, stepY * majorEveryY) * rs : 0;
     const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
     const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
-    const u = clipUniformForVertexRange(m);
+    // Use the un-anchored clip uniform directly so the grid is never shifted
+    // by a stale segment anchor from the previous draw call.
+    currentSegKey = 'grid';
+    const u = graphGlClipUniform(m);
     if (!Number.isFinite(u.sx) || !Number.isFinite(u.sy) || u.sx === 0 || u.sy === 0) return true;
     const visX0 = (-1 - u.tx) / u.sx;
     const visX1 = (1 - u.tx) / u.sx;
@@ -3692,10 +3691,19 @@ void main() {
       gl.uniform4f(lineProg.uMajorColor, major[0], major[1], major[2], major[3]);
       gl.drawArrays(gl.LINES, 0, totalLines * 2);
     } else {
+      // Pre-reduce clip->cell mapping in float64 modulo majorStep so the
+      // fragment shader operates strictly on small numbers near 0 (zero drift).
+      const cellsPerClipX = 1 / (u.sx * gStepX);
+      const cellsPerClipY = 1 / (u.sy * gStepY);
+      const majorStepX = gStepX * majorEveryX;
+      const majorStepY = gStepY * majorEveryY;
+      const originX = (-u.tx / u.sx) + phaseX;
+      const originY = (-u.ty / u.sy) + phaseY;
+      const offX = (((originX % majorStepX) + majorStepX) % majorStepX) / gStepX;
+      const offY = (((originY % majorStepY) + majorStepY) % majorStepY) / gStepY;
       gl.useProgram(fragProg.prog);
-      gl.uniform4f(fragProg.uClip, u.sx, u.sy, u.tx, u.ty);
-      gl.uniform2f(fragProg.uGridStep, gStepX, gStepY);
-      gl.uniform2f(fragProg.uGridPhase, phaseX, phaseY);
+      gl.uniform2f(fragProg.uCellsPerClip, cellsPerClipX, cellsPerClipY);
+      gl.uniform2f(fragProg.uCellOffset, offX, offY);
       gl.uniform2f(fragProg.uMajorEvery, majorEveryX, majorEveryY);
       gl.uniform4f(fragProg.uMinorColor, minor[0], minor[1], minor[2], minor[3]);
       gl.uniform4f(fragProg.uMajorColor, major[0], major[1], major[2], major[3]);
