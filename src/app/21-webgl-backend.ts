@@ -123,6 +123,140 @@
     return p;
   }
 
+  interface GlGridLineProg {
+    prog: WebGLProgram;
+    uClip: WebGLUniformLocation | null;
+    uVisBounds: WebGLUniformLocation | null;
+    uGridStep: WebGLUniformLocation | null;
+    uGridPhase: WebGLUniformLocation | null;
+    uMajorEvery: WebGLUniformLocation | null;
+    uVertLineCount: WebGLUniformLocation | null;
+    uMinorColor: WebGLUniformLocation | null;
+    uMajorColor: WebGLUniformLocation | null;
+  }
+  interface GlGridFragProg {
+    prog: WebGLProgram;
+    uClip: WebGLUniformLocation | null;
+    uGridStep: WebGLUniformLocation | null;
+    uGridPhase: WebGLUniformLocation | null;
+    uMajorEvery: WebGLUniformLocation | null;
+    uMinorColor: WebGLUniformLocation | null;
+    uMajorColor: WebGLUniformLocation | null;
+  }
+
+  // Close-zoom GPU grid: pure vertex shader using gl_VertexID, NO vertex buffer.
+  // Every line position is computed entirely on the GPU from uVisBounds/uGridStep/uGridPhase.
+  function makeGraphGlGridLineProgram(gl: WebGLRenderingContext): GlGridLineProg {
+    const vs = `#version 300 es
+precision highp float;
+uniform vec4 uClip;
+uniform vec4 uVisBounds;
+uniform vec2 uGridStep;
+uniform vec2 uGridPhase;
+uniform vec2 uMajorEvery;
+uniform int uVertLineCount;
+uniform vec4 uMinorColor;
+uniform vec4 uMajorColor;
+out vec4 vColor;
+void main() {
+  int lineIdx = gl_VertexID >> 1;
+  int endIdx = gl_VertexID & 1;
+  vec2 pos;
+  bool isMajor;
+  if (lineIdx < uVertLineCount) {
+    float firstK = floor((uVisBounds.x + uGridPhase.x) / uGridStep.x);
+    float k = firstK + float(lineIdx);
+    float x = k * uGridStep.x - uGridPhase.x;
+    float y = (endIdx == 0) ? uVisBounds.y : uVisBounds.w;
+    pos = vec2(x, y);
+    float m = abs(mod(k, uMajorEvery.x));
+    isMajor = (m < 0.5) || (uMajorEvery.x - m < 0.5);
+  } else {
+    float firstK = floor((uVisBounds.y + uGridPhase.y) / uGridStep.y);
+    float k = firstK + float(lineIdx - uVertLineCount);
+    float y = k * uGridStep.y - uGridPhase.y;
+    float x = (endIdx == 0) ? uVisBounds.x : uVisBounds.z;
+    pos = vec2(x, y);
+    float m = abs(mod(k, uMajorEvery.y));
+    isMajor = (m < 0.5) || (uMajorEvery.y - m < 0.5);
+  }
+  vec2 clip = vec2(pos.x * uClip.x + uClip.z, pos.y * uClip.y + uClip.w);
+  gl_Position = vec4(clip, 0.0, 1.0);
+  vec4 col = isMajor ? uMajorColor : uMinorColor;
+  vColor = vec4(col.rgb * col.a, col.a);
+}`;
+    const fs = `#version 300 es
+precision mediump float;
+in vec4 vColor;
+out vec4 fragColor;
+void main() {
+  fragColor = vColor;
+}`;
+    const prog = glCreateProgram(gl, vs, fs);
+    return {
+      prog,
+      uClip: gl.getUniformLocation(prog, 'uClip'),
+      uVisBounds: gl.getUniformLocation(prog, 'uVisBounds'),
+      uGridStep: gl.getUniformLocation(prog, 'uGridStep'),
+      uGridPhase: gl.getUniformLocation(prog, 'uGridPhase'),
+      uMajorEvery: gl.getUniformLocation(prog, 'uMajorEvery'),
+      uVertLineCount: gl.getUniformLocation(prog, 'uVertLineCount'),
+      uMinorColor: gl.getUniformLocation(prog, 'uMinorColor'),
+      uMajorColor: gl.getUniformLocation(prog, 'uMajorColor'),
+    };
+  }
+
+  // Far-zoom (high unzoom) GPU grid: fullscreen triangle via gl_VertexID, NO vertex buffer.
+  // Lines are computed entirely in the fragment shader using fwidth derivatives.
+  function makeGraphGlGridFragProgram(gl: WebGLRenderingContext): GlGridFragProg {
+    const vs = `#version 300 es
+precision highp float;
+out vec2 vClip;
+void main() {
+  float x = float((gl_VertexID & 1) << 2) - 1.0;
+  float y = float((gl_VertexID & 2) << 1) - 1.0;
+  vClip = vec2(x, y);
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}`;
+    const fs = `#version 300 es
+precision highp float;
+in vec2 vClip;
+uniform vec4 uClip;
+uniform vec2 uGridStep;
+uniform vec2 uGridPhase;
+uniform vec2 uMajorEvery;
+uniform vec4 uMinorColor;
+uniform vec4 uMajorColor;
+out vec4 fragColor;
+void main() {
+  vec2 pos = (vClip - uClip.zw) / uClip.xy;
+  vec2 shifted = pos + uGridPhase;
+  vec2 coord = shifted / uGridStep;
+  vec2 deriv = max(fwidth(coord), vec2(1e-6));
+  vec2 grid = abs(fract(coord - 0.5) - 0.5) / deriv;
+  float minorLine = 1.0 - min(min(grid.x, grid.y), 1.0);
+  vec2 majorStep = uGridStep * uMajorEvery;
+  vec2 mCoord = shifted / majorStep;
+  vec2 mDeriv = max(fwidth(mCoord), vec2(1e-6));
+  vec2 mGrid = abs(fract(mCoord - 0.5) - 0.5) / mDeriv;
+  float majorLine = 1.0 - min(min(mGrid.x, mGrid.y), 1.0);
+  vec4 minorCol = vec4(uMinorColor.rgb * uMinorColor.a, uMinorColor.a) * minorLine;
+  vec4 majorCol = vec4(uMajorColor.rgb * uMajorColor.a, uMajorColor.a) * majorLine;
+  fragColor = majorCol + minorCol * (1.0 - majorCol.a);
+  if (fragColor.a <= 0.001) discard;
+}`;
+    const prog = glCreateProgram(gl, vs, fs);
+    return {
+      prog,
+      uClip: gl.getUniformLocation(prog, 'uClip'),
+      uGridStep: gl.getUniformLocation(prog, 'uGridStep'),
+      uGridPhase: gl.getUniformLocation(prog, 'uGridPhase'),
+      uMajorEvery: gl.getUniformLocation(prog, 'uMajorEvery'),
+      uMinorColor: gl.getUniformLocation(prog, 'uMinorColor'),
+      uMajorColor: gl.getUniformLocation(prog, 'uMajorColor'),
+    };
+  }
+
   // Palette colors are addressed through a second UV pair. The palette is a
   // linear RGBA texture 256 texels wide; palette coordinates encode both row and column.
   function makeGraphGlProgram(gl: WebGLRenderingContext, solidOnly = false): GlProg {
@@ -2262,6 +2396,9 @@
     onLost: ((e: Event) => void) | null;
     onRestored: ((e: Event) => void) | null;
     // retained geometry buffers (edited by range when possible)
+    isWebGL2: boolean;
+    gridLineProg: GlGridLineProg | null;
+    gridFragProg: GlGridFragProg | null;
     gridSeg: GlBufSeg;
     edgesSeg: GlBufSeg;
     edgeSelSeg: GlBufSeg;
@@ -2290,6 +2427,9 @@
     textBuilder: new GlMeshBuilder(1024, true), shapeBuilder: new GlMeshBuilder(1024, true),
     ready: false, contextLost: false, lastDpr: 1, lastW: 0, lastH: 0,
     onLost: null, onRestored: null,
+    isWebGL2: false,
+    gridLineProg: null,
+    gridFragProg: null,
     gridSeg: makeGlSeg(),
     edgesSeg: makeGlSeg(),
     edgeSelSeg: makeGlSeg(),
@@ -2344,9 +2484,12 @@
       try { if (graphGl.prog) gl.deleteProgram(graphGl.prog.prog); } catch {}
       try { if (graphGl.solidProg) gl.deleteProgram(graphGl.solidProg.prog); } catch {}
       try { if (graphGl.textBatchProg) gl.deleteProgram(graphGl.textBatchProg.prog); } catch {}
+      try { if (graphGl.gridLineProg) gl.deleteProgram(graphGl.gridLineProg.prog); } catch {}
+      try { if (graphGl.gridFragProg) gl.deleteProgram(graphGl.gridFragProg.prog); } catch {}
     }
     shapeAtlas = null;
     graphGl.gl = null; graphGl.prog = null; graphGl.solidProg = null; graphGl.textBatchProg = null;
+    graphGl.isWebGL2 = false; graphGl.gridLineProg = null; graphGl.gridFragProg = null;
     graphGl.textBatchTextureBuffer = null; graphGl.textBatchTextureData = null;
     graphGl.textBatchTextureSignature = ''; graphGl.textBatchTexturesOpaque = false;
     graphGl.textBatchTextures = []; graphGl.textBatchTextureUnits = [];
@@ -2417,9 +2560,11 @@
     // buffer avoids blending the entire full-size WebGL surface over that DOM
     // layer on every presentation.
     const contextOptions = { alpha: false, antialias: false, premultipliedAlpha: false };
-    const gl = (canvas.getContext('webgl', contextOptions)
+    const gl2 = canvas.getContext('webgl2', contextOptions) as WebGL2RenderingContext | null;
+    const gl = (gl2 || canvas.getContext('webgl', contextOptions)
       || canvas.getContext('experimental-webgl', contextOptions)) as WebGLRenderingContext | null;
     if (!gl) return false;
+    graphGl.isWebGL2 = Boolean(gl2 && typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext);
     // A palette texture belongs to its WebGL context; rebuild it from retained
     // CPU palette data after context replacement/restoration.
     glPaletteTexture = null;
@@ -2431,6 +2576,16 @@
       graphGl.prog = makeGraphGlProgram(gl);
       graphGl.solidProg = makeGraphGlProgram(gl, true);
       graphGl.textBatchProg = makeGraphGlTextBatchProgram(gl);
+      if (graphGl.isWebGL2) {
+        try {
+          graphGl.gridLineProg = makeGraphGlGridLineProgram(gl);
+          graphGl.gridFragProg = makeGraphGlGridFragProgram(gl);
+        } catch (gridErr) {
+          console.warn('GPU grid shader init failed, falling back to retained grid buffer', gridErr);
+          graphGl.gridLineProg = null;
+          graphGl.gridFragProg = null;
+        }
+      }
       const maxTextureUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 0;
       graphGl.textBatchTextureUnits = [0, 1, 2].filter(unit => unit < maxTextureUnits);
       graphGl.vbo = gl.createBuffer();
@@ -3486,16 +3641,82 @@
       && Math.max(y0, y1) > 0 && Math.min(y0, y1) < m.vpH;
   }
 
+  // GPU-only grid renderer (WebGL2, zero vertex buffers, zero CPU line positions):
+  // - Low zoom / close case (large cells on screen, few lines): pure vertex shader with gl_VertexID (gl.LINES)
+  // - High unzoom / far case (small cells on screen, many lines): pure fragment shader fullscreen triangle with gl_VertexID
+  function graphGlDrawGpuGrid(gl: WebGLRenderingContext, m: GraphCameraMapping): boolean {
+    const lineProg = graphGl.gridLineProg;
+    const fragProg = graphGl.gridFragProg;
+    if (!lineProg || !fragProg) return false;
+    const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
+    if (!grid) return true; // grid disabled/empty
+    const stepX = Number(grid.stepX) || 0;
+    const stepY = Number(grid.stepY) || 0;
+    if (!(stepX > 0 && stepY > 0 && Number.isFinite(stepX) && Number.isFinite(stepY))) return true;
+    const rs = glRs();
+    const gStepX = stepX * rs;
+    const gStepY = stepY * rs;
+    const majorEveryX = Math.max(1, Number(grid.majorEveryX) || 5);
+    const majorEveryY = Math.max(1, Number(grid.majorEveryY) || 5);
+    const phaseX = (typeof worldGridPhase === 'function')
+      ? worldGridPhase(renderOriginX, stepX * majorEveryX) * rs : 0;
+    const phaseY = (typeof worldGridPhase === 'function')
+      ? worldGridPhase(renderOriginY, stepY * majorEveryY) * rs : 0;
+    const minor = parseCssColorToRgba(grid.minorColor || 'rgba(148,163,184,0.105)', '#94a3b8');
+    const major = parseCssColorToRgba(grid.majorColor || 'rgba(148,163,184,0.16)', '#94a3b8');
+    const u = clipUniformForVertexRange(m);
+    if (!Number.isFinite(u.sx) || !Number.isFinite(u.sy) || u.sx === 0 || u.sy === 0) return true;
+    const visX0 = (-1 - u.tx) / u.sx;
+    const visX1 = (1 - u.tx) / u.sx;
+    const visY0 = (1 - u.ty) / u.sy;
+    const visY1 = (-1 - u.ty) / u.sy;
+    const minX = Math.min(visX0, visX1), maxX = Math.max(visX0, visX1);
+    const minY = Math.min(visY0, visY1), maxY = Math.max(visY0, visY1);
+    const nV = Math.max(0, Math.floor((maxX + phaseX) / gStepX) - Math.floor((minX + phaseX) / gStepX) + 1);
+    const nH = Math.max(0, Math.floor((maxY + phaseY) / gStepY) - Math.floor((minY + phaseY) / gStepY) + 1);
+    const totalLines = nV + nH;
+    // Screen pixel size of a single grid cell determines close vs far path.
+    const cellPx = Math.min(gStepX * Math.abs(u.sx) * m.vpW * 0.5, gStepY * Math.abs(u.sy) * m.vpH * 0.5);
+    const useCloseVertexShader = cellPx >= 16 && totalLines <= 128 && totalLines > 0;
+    // Unbind any array buffer so no vertex buffer is used by either path.
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    if (useCloseVertexShader) {
+      gl.useProgram(lineProg.prog);
+      gl.uniform4f(lineProg.uClip, u.sx, u.sy, u.tx, u.ty);
+      gl.uniform4f(lineProg.uVisBounds, minX, minY, maxX, maxY);
+      gl.uniform2f(lineProg.uGridStep, gStepX, gStepY);
+      gl.uniform2f(lineProg.uGridPhase, phaseX, phaseY);
+      gl.uniform2f(lineProg.uMajorEvery, majorEveryX, majorEveryY);
+      gl.uniform1i(lineProg.uVertLineCount, nV);
+      gl.uniform4f(lineProg.uMinorColor, minor[0], minor[1], minor[2], minor[3]);
+      gl.uniform4f(lineProg.uMajorColor, major[0], major[1], major[2], major[3]);
+      gl.drawArrays(gl.LINES, 0, totalLines * 2);
+    } else {
+      gl.useProgram(fragProg.prog);
+      gl.uniform4f(fragProg.uClip, u.sx, u.sy, u.tx, u.ty);
+      gl.uniform2f(fragProg.uGridStep, gStepX, gStepY);
+      gl.uniform2f(fragProg.uGridPhase, phaseX, phaseY);
+      gl.uniform2f(fragProg.uMajorEvery, majorEveryX, majorEveryY);
+      gl.uniform4f(fragProg.uMinorColor, minor[0], minor[1], minor[2], minor[3]);
+      gl.uniform4f(fragProg.uMajorColor, major[0], major[1], major[2], major[3]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    return true;
+  }
+
   function graphGlDrawRetained(m: GraphCameraMapping) {
     const gl = graphGl.gl; const prog = graphGl.prog;
     if (!gl || !prog) return;
+    // Draw the world-space grid entirely on GPU first so graph geometry paints over it.
+    if (!graphGlDrawGpuGrid(gl, m)) {
+      gl.useProgram(prog.prog);
+      if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) {
+        currentSegKey = 'grid';
+        glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
+      }
+    }
     gl.useProgram(prog.prog);
     const pointMode = !!(graphGl as any).lastPointMode;
-    // Draw the retained world-space grid first so graph geometry paints over it.
-    if (graphGl.gridSeg.vbo && graphGl.gridSeg.vertCount > 0) {
-      currentSegKey = 'grid';
-      glDrawPrepared(gl, prog, graphGl.gridSeg.vbo, graphGl.gridSeg.vertCount, m, false, null);
-    }
     // edges (selection halos sit in edgeSelSeg directly beneath edge bodies)
     if (!pointMode && graphGl.edgeSelSeg.vbo && graphGl.edgeSelSeg.vertCount > 0) {
       currentSegKey = 'edges-sel';
@@ -4373,6 +4594,9 @@
   }
 
   function graphGlSyncGrid(_m: GraphCameraMapping, inv: number, gl: WebGLRenderingContext): void {
+    // When GPU grid shaders (WebGL2) are active, grid lines are computed entirely
+    // on the GPU with zero vertex buffers and zero CPU line uploads.
+    if (graphGl.gridLineProg && graphGl.gridFragProg) return;
     const grid = (typeof getWebglGridGeom === 'function') ? getWebglGridGeom() : null;
     const gridBuildKey = grid ? `${(grid as any).__key || ''}|${inv.toFixed(6)}` : 'none';
     if (gridBuildKey === (graphGl as any).lastGridBuildKey) return;
