@@ -1995,6 +1995,8 @@ test('WebGL label font resolution changes at zoom end, not during the preview', 
   assert.equal(stale(1, 1.14, 2048), true, 'a zoom-in notch past the settle ratio is stale');
   assert.equal(stale(1.8, 1, 2048), true, 'zooming back out is stale too');
   assert.equal(stale(0, 2, 2048), false, 'never-built text is not stale (the normal build covers it)');
+  assert.equal(stale(1, 0.3, 2048), false, 'settling into the 6px raster floor keeps the previous texture (2:1 minification of a floor raster aliases)');
+  assert.equal(stale(1, 0.6, 2048), true, 'above the raster floor a zoom-out settle still re-rasterizes');
 
   // Initial build at scale 1: the 13px node label is rasterized at exactly 13px
   // (jsdom has no parsed outline face, so the Canvas fallback requests the exact size).

@@ -1478,13 +1478,22 @@ void main() {
   const GRAPH_TEXT_SETTLE_RATIO = 1.12;
   function graphTextRasterStale(lastPixelScale: number, pixelScale: number, maxTexPx: number): boolean {
     if (!(lastPixelScale > 0) || !(pixelScale > 0) || !Number.isFinite(lastPixelScale) || !Number.isFinite(pixelScale)) return false;
+    const ceiling = maxTexPx > 0 && Number.isFinite(maxTexPx) ? maxTexPx : 2048;
+    const tierAt = (labelPx: number, ps: number) => glyphRasterTier(Math.max(6, Math.round(labelPx * ps)), ceiling);
+    // Never settle-rasterize INTO the 6px raster floor. Down there a label is
+    // drawn at ~3px on screen from a 6px texture: quad geometry stays
+    // tier-invariant (tex.w / fontPx is constant across tiers), but 2:1
+    // minification without mipmaps makes the painted ink alias erratically
+    // (measured across the point-LOD boundary at identical scale: ink width
+    // 14px -> 21px), while the retained larger raster minifies smoothly.
+    // Keeping the previous texture matches the pre-settle behaviour in this
+    // zone; staleness above the floor is still measured against that older
+    // build, so zooming back in re-rasterizes as soon as it matters.
+    if (tierAt(13, pixelScale) <= 6 && tierAt(12, pixelScale) <= 6) return false;
     const ratio = pixelScale / lastPixelScale;
     if (ratio >= GRAPH_TEXT_SETTLE_RATIO || ratio <= 1 / GRAPH_TEXT_SETTLE_RATIO) return true;
-    const ceiling = maxTexPx > 0 && Number.isFinite(maxTexPx) ? maxTexPx : 2048;
     for (const labelPx of [13, 12]) {
-      const now = glyphRasterTier(Math.max(6, Math.round(labelPx * pixelScale)), ceiling);
-      const then = glyphRasterTier(Math.max(6, Math.round(labelPx * lastPixelScale)), ceiling);
-      if (now !== then) return true;
+      if (tierAt(labelPx, pixelScale) !== tierAt(labelPx, lastPixelScale)) return true;
     }
     return false;
   }
