@@ -1463,6 +1463,32 @@ void main() {
     return Math.max(target, Math.min(maxPx, tier));
   }
 
+  // Settled-zoom text resolution. While a zoom preview is in flight the
+  // retained label textures are simply magnified by the camera uniform (the
+  // fast path in graphGlRender), so a long zoom-in leaves text badly
+  // undersampled. That is the right trade mid-gesture, but once the zoom
+  // settles the labels must be re-rasterized at the final scale. This decides
+  // whether the textures built at `lastPixelScale` (= scale x dpr of the last
+  // text build) are stale at `pixelScale`: either the pixel scale moved by
+  // more than one wheel notch's worth either way, or a smaller move crossed
+  // a glyphRasterTier boundary for the default label sizes (node 13px, edge
+  // 12px — the same sizes makeNodeLabelEntry/makeEdgeLabelEntry request), in
+  // which case the tier — the size actually rasterized — has changed even
+  // though the scale ratio alone looks small.
+  const GRAPH_TEXT_SETTLE_RATIO = 1.12;
+  function graphTextRasterStale(lastPixelScale: number, pixelScale: number, maxTexPx: number): boolean {
+    if (!(lastPixelScale > 0) || !(pixelScale > 0) || !Number.isFinite(lastPixelScale) || !Number.isFinite(pixelScale)) return false;
+    const ratio = pixelScale / lastPixelScale;
+    if (ratio >= GRAPH_TEXT_SETTLE_RATIO || ratio <= 1 / GRAPH_TEXT_SETTLE_RATIO) return true;
+    const ceiling = maxTexPx > 0 && Number.isFinite(maxTexPx) ? maxTexPx : 2048;
+    for (const labelPx of [13, 12]) {
+      const now = glyphRasterTier(Math.max(6, Math.round(labelPx * pixelScale)), ceiling);
+      const then = glyphRasterTier(Math.max(6, Math.round(labelPx * lastPixelScale)), ceiling);
+      if (now !== then) return true;
+    }
+    return false;
+  }
+
   class GlTextCache {
     gl: WebGLRenderingContext;
     canvas: HTMLCanvasElement | null;
@@ -2458,6 +2484,34 @@ void main() {
   function cancelScheduledGraphGlRender() {
     if (graphGlRaf) { cancelAnimationFrame(graphGlRaf); graphGlRaf = 0; }
   }
+  // Debounced "zoom has ended" signal for text re-rasterization. Preview
+  // frames (wheel/pinch) keep resetting this instead of re-rasterizing labels
+  // per tick; when it finally fires with the pixel scale still drifted from
+  // the last text build, graphGlRender re-rasters text once at the settled
+  // scale. The explicit settled render from the zoom commit is the normal
+  // path — this timer is the safety net for preview paths that end without
+  // one, and it cancels itself (and does nothing) once a settled render has
+  // already brought the text resolution current.
+  let graphGlTextSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  function cancelGraphGlTextSettle() {
+    if (graphGlTextSettleTimer !== null) { clearTimeout(graphGlTextSettleTimer); graphGlTextSettleTimer = null; }
+  }
+  function scheduleGraphGlTextSettle() {
+    cancelGraphGlTextSettle();
+    graphGlTextSettleTimer = setTimeout(() => {
+      graphGlTextSettleTimer = null;
+      if (requestedRenderBackend() !== 'webgl') return;
+      try {
+        const mm = graphCameraMapping(currentCamera());
+        const gAny: any = graphGl as any;
+        const lastScale = Number(gAny.lastTextScale) || 0;
+        const lastDpr = Number(gAny.lastTextDpr) || 0;
+        if (!shouldShowLabels() || (mm.scale * 25) < 3) return;
+        if (!graphTextRasterStale(lastScale * lastDpr, mm.scale * ((mm as any).dpr || graphGl.lastDpr || 1), graphGl.textCache?.maxTexSize || 2048)) return;
+        graphGlRender(currentCamera(), false, { zoomSettled: true });
+      } catch (err) { console.warn('WebGL settled-zoom text re-raster failed', err); }
+    }, 220);
+  }
   function resetGlSeg(seg: GlBufSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.opaqueCacheDirty = true; seg.opaqueCacheKnown = false; seg.opaqueCacheValue = false; seg.indexMaxDirty = true; seg.indexMaxKnown = false; seg.indexMaxCache = 0; seg.vbo = null; seg.elementBuffer = null; seg.indexData = null; seg.indexData16 = null; seg.indexGpuBytes = 0; seg.indexCount = 0; seg.indexDirty = false; seg.indexDirtyRanges = []; seg.fallbackVbo = null; seg.fallbackData = null; seg.fallbackGpuBytes = 0; seg.fallbackElementBuffer = null; seg.fallbackIndexData = null; seg.fallbackIndexGpuBytes = 0; }
   function resetGlNodeQuadSeg(seg: GlNodeQuadSeg) { seg.data = null; seg.gpuBytes = 0; seg.vertCount = 0; seg.key = ''; seg.vbo = null; seg.nodeSlot = new Map(); seg.slots = 0; seg.itemCount = 0; }
   function disposeGraphGl() {
@@ -2517,6 +2571,7 @@ void main() {
     graphGl.nodeMixDirtyIds.clear();
     const gAny: any = graphGl as any;
     cancelScheduledGraphGlRender();
+    cancelGraphGlTextSettle();
     gAny.lastFpNodeCount = -1; gAny.lastFpNodeH1 = 0; gAny.lastFpNodeH2 = 0;
     gAny.lastFpEdgeCount = -1; gAny.lastFpEdgeH1 = 0; gAny.lastFpEdgeH2 = 0;
     gAny.lastNodeSettingsKey = ''; gAny.lastEdgeSettingsKey = '';
@@ -4634,10 +4689,18 @@ void main() {
     } catch {}
   }
 
-  function graphGlRender(camera: any = currentCamera(), cameraOnlyHint = false) {
+  function graphGlRender(camera: any = currentCamera(), cameraOnlyHint = false, opts?: { zoomSettled?: boolean }) {
     if (requestedRenderBackend() !== 'webgl') return;
     if (!ensureGraphGlReady()) return;
     cancelScheduledGraphGlRender();
+    // A settled render answers the pending settle timer; a preview render
+    // (re)schedules it below once its pixel scale is known to have drifted.
+    // Non-preview renders count as settled: they are gesture commits (pinch
+    // end, Fit, numeric camera) or scene edits, never in-flight zoom frames,
+    // and the staleness ratio below keeps the extra flag free of re-rasters
+    // when the scale has not actually moved.
+    const zoomSettled = Boolean(opts && opts.zoomSettled) || !cameraOnlyHint;
+    if (zoomSettled) cancelGraphGlTextSettle();
     if (cssVarColorCache.size > 0) cssVarColorCache.clear();
     const gl = graphGl.gl!;
     try {
@@ -4670,7 +4733,23 @@ void main() {
       const zoomKey = `${m.scale.toFixed(6)}|${m.vpW}|${m.vpH}|${m.dpr}`;
       const nodePointMode = (m.scale * 25) < 3;
       const prevPointMode = gAny.lastPointMode;
-      const cameraSceneStable = cameraOnlyHint
+      // Decide, before any camera-only fast path, whether the retained label
+      // textures are stale at this frame's pixel scale (scale x dpr). During
+      // a zoom preview they stay stale on purpose — the retained quads are
+      // magnified with the camera — and the settle timer above is pushed out
+      // so the re-raster lands once, at the end of the gesture. On the
+      // settled frame the staleness blocks every camera-only shortcut below
+      // and forces exactly one text rebuild at the final resolution.
+      const pixelScale = m.scale * (m.dpr || graphGl.lastDpr || 1);
+      const psBucket = quantizeShapePs(pixelScale);
+      const textZoomBucket = Math.ceil(Math.log2(Math.max(0.01, pixelScale)) * 4);
+      const lastTextScale = Number(gAny.lastTextScale) || 0;
+      const lastTextDpr = Number(gAny.lastTextDpr) || 0;
+      const textRasterStale = showLabels && !nodePointMode
+        && graphTextRasterStale((lastTextScale > 0 && lastTextDpr > 0) ? lastTextScale * lastTextDpr : 0, pixelScale, graphGl.textCache?.maxTexSize || 2048);
+      const settledTextNeedsReraster = zoomSettled && textRasterStale;
+      if (cameraOnlyHint && !zoomSettled && textRasterStale) scheduleGraphGlTextSettle();
+      const cameraSceneStable = cameraOnlyHint && !settledTextNeedsReraster
         && !gAny.screenDirty && !edgeDraft && !selectDraft
         && !!gAny.lastSceneKeyFull && !!gAny.fpHashValid
         && state.nodes === gAny.fpNodesRef && state.edges === gAny.fpEdgesRef
@@ -4696,15 +4775,16 @@ void main() {
       gAny.lastPointMode = nodePointMode;
       // Re-rasterize text and atlas shapes when raising DPR past a
       // bucket (zooming out keeps the higher-res downscale without rebuilding).
-      const pixelScale = m.scale * (m.dpr || graphGl.lastDpr || 1);
-      const psBucket = quantizeShapePs(pixelScale);
-      const textZoomBucket = Math.ceil(Math.log2(Math.max(0.01, pixelScale)) * 4);
       const lastRasterDpr = Number(gAny.lastRasterDpr) || graphGl.lastDpr || 1;
       const dprChanged = m.dpr !== lastRasterDpr;
-      // Camera zoom only changes the sampling transform. Re-rasterization is
-      // reserved for a backing-resolution change (DPR), never a zoom bucket.
-      const textNeedsReraster = dprChanged && showLabels && !nodePointMode
-        && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number);
+      // Mid-gesture camera zoom only changes the sampling transform. At zoom
+      // end (settledTextNeedsReraster above) the label textures are rebuilt
+      // at the final pixel scale so the font resolution matches the zoom the
+      // user stopped at, in both directions; the pre-existing DPR bucket
+      // raise keeps its immediate re-raster.
+      const textNeedsReraster = settledTextNeedsReraster
+        || (dprChanged && showLabels && !nodePointMode
+          && textZoomBucket > ((gAny.lastTextZoomBucket ?? -999) as number));
       const atlasObj = nodePointMode ? null : getShapeAtlas();
       const shapeNeedsReraster = dprChanged && !nodePointMode && state.nodes.length > 0
         && Boolean(atlasObj && !atlasObj.disabled)
@@ -6074,6 +6154,18 @@ void main() {
       const canRerasterOnly = anyNeedsReraster && dataSame && !selChanged && !draftChanged && !prevPointMode && !bulkChanged
         && prevIncValid && !rangeActive && !prevIncRangeActive && atlasGen === prevAtlasGen
         && gAny.incEdgeMap instanceof Map;
+      // Settled-zoom text re-raster: rebuild only the label pool at the final
+      // pixel scale. Node/edge meshes and shape-atlas sprites keep their
+      // retained buckets (zoom never re-rasterized those; only a DPR change
+      // does, via shapeNeedsReraster below), so this stays a text-only cost
+      // paid once per zoom gesture. Plate mode keeps the older routes: with a
+      // changed shape bucket the branch below rebuilds text with the shapes,
+      // otherwise the full rebuild does.
+      if (settledTextNeedsReraster && canRerasterOnly && !shapeNeedsReraster && !plateMode) {
+        rebuildAllTextIntoPool(gAny.incEdgeMap, false);
+        finishRetainedFrame();
+        return;
+      }
       // DPR-only reraster frames reuse retained edges while refreshing raster assets.
       if (canRerasterOnly && psBucket === prevNodePsBucket && !plateMode) {
         rebuildAllTextIntoPool(gAny.incEdgeMap, false);
