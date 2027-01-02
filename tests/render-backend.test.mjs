@@ -1956,6 +1956,87 @@ test('WebGL camera zoom reuses mesh and textures across raster buckets; only DPR
   domOn.window.close();
 });
 
+test('WebGL label font resolution changes at zoom end, not during the preview', async () => {
+  const graph = {
+    version: 2,
+    title: 'zoom-settle-text',
+    mode: 'select',
+    viewBox: { x: -500, y: -330, w: 1000, h: 660 },
+    nodes: [
+      { id: 'n1', label: 'Crisp', x: -120, y: 0, order: 0 },
+      { id: 'n2', label: 'Beta', x: 120, y: 0, order: 1 },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', label: 'edge' }],
+    settings: { renderBackend: 'webgl', graphDefaults: { labelsPolicy: 'on' } },
+  };
+  const { dom } = createEditorDom(graph, {}, (window) => {
+    installWebGLMock(window);
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1 });
+  }, 'window.__rendererDebug = { graphGl, graphTextRasterStale };');
+  const { document } = dom.window;
+  await settle(dom.window, 2);
+  const gl = document.getElementById('graphGlCanvas').__fakeGl;
+  const gg = dom.window.__rendererDebug.graphGl;
+  const stale = dom.window.__rendererDebug.graphTextRasterStale;
+  const waitFor = async (pred, label) => {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      if (pred()) return;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.fail(`timed out waiting for ${label}`);
+  };
+  const crispEntries = () => [...gg.textCache.map.values()].filter(e => String(e.key).includes('Crisp'));
+  const crispFontPxAt = (px) => crispEntries().some(e => e.fontPx === px);
+
+  // The staleness predicate itself: no drift, no work; one notch either way works.
+  assert.equal(stale(1, 1, 2048), false, 'same pixel scale is not stale');
+  assert.equal(stale(1, 1.05, 2048), false, 'a 5% drift stays within the rasterized tier');
+  assert.equal(stale(1, 1.14, 2048), true, 'a zoom-in notch past the settle ratio is stale');
+  assert.equal(stale(1.8, 1, 2048), true, 'zooming back out is stale too');
+  assert.equal(stale(0, 2, 2048), false, 'never-built text is not stale (the normal build covers it)');
+  assert.equal(stale(1, 0.3, 2048), false, 'settling into the 6px raster floor keeps the previous texture (2:1 minification of a floor raster aliases)');
+  assert.equal(stale(1, 0.6, 2048), true, 'above the raster floor a zoom-out settle still re-rasterizes');
+
+  // Initial build at scale 1: the 13px node label is rasterized at exactly 13px
+  // (jsdom has no parsed outline face, so the Canvas fallback requests the exact size).
+  assert.ok(Math.abs((gg.lastTextScale || 0) - 1) < 1e-6, `initial text built at scale 1, got ${gg.lastTextScale}`);
+  assert.ok(crispFontPxAt(13), `initial Crisp raster is 13px, got ${JSON.stringify(crispEntries().map(e => e.fontPx))}`);
+  const texBefore = gl.__calls.texImage2D;
+  const drawsBefore = gl.__calls.drawArrays;
+
+  // One wheel notch in: the preview frame redraws retained textures under the
+  // new camera but must not re-rasterize text mid-gesture.
+  const wrap = document.getElementById('canvasWrap');
+  const rect = wrap.getBoundingClientRect();
+  wrap.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -200, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, bubbles: true, cancelable: true }));
+  await waitFor(() => gl.__calls.drawArrays > drawsBefore, 'wheel preview frame');
+  assert.equal(gl.__calls.texImage2D, texBefore, 'zoom preview must not re-rasterize label textures');
+
+  // Zoom in further with the buttons (same debounced zoom path), then let the
+  // burst settle: exactly at the end, the fonts come back at the final scale.
+  document.getElementById('btnZoomIn').click();
+  document.getElementById('btnZoomIn').click();
+  await waitFor(() => (gg.lastTextScale || 0) > 1.5, 'settled text rebuild at zoomed-in scale');
+  const zoomedFontPx = Math.max(6, Math.round(13 * gg.lastTextScale));
+  assert.ok(gl.__calls.texImage2D > texBefore, 'settled zoom re-uploads label textures');
+  assert.ok(crispFontPxAt(zoomedFontPx), `Crisp re-rasterized at final-zoom ${zoomedFontPx}px (scale ${gg.lastTextScale}), got ${JSON.stringify(crispEntries().map(e => e.fontPx))}`);
+
+  // Zoom back out past the ratio: resolution drops again at settle, instead of
+  // keeping the zoomed-in raster forever.
+  const texZoomed = gl.__calls.texImage2D;
+  const scaleZoomed = gg.lastTextScale;
+  document.getElementById('btnZoomOut').click();
+  document.getElementById('btnZoomOut').click();
+  document.getElementById('btnZoomOut').click();
+  await waitFor(() => (gg.lastTextScale || 0) < scaleZoomed / 1.12, 'settled text rebuild at zoomed-out scale');
+  const restoredFontPx = Math.max(6, Math.round(13 * gg.lastTextScale));
+  assert.ok(gl.__calls.texImage2D > texZoomed, 'settled zoom-out re-uploads label textures');
+  assert.ok(restoredFontPx < zoomedFontPx, `font resolution dropped on zoom-out (${zoomedFontPx}px -> ${restoredFontPx}px)`);
+  assert.ok(crispFontPxAt(restoredFontPx), `Crisp re-rasterized at ${restoredFontPx}px after zoom-out, got ${JSON.stringify(crispEntries().map(e => e.fontPx))}`);
+  dom.window.close();
+});
+
 test('WebGL preserves DPR up to 4 and directly redraws retained geometry on pan without a scene FBO', async () => {
   const graph = {
     version: 2,

@@ -164,7 +164,9 @@ function hideHud(page) {
 function glFlags(page) {
   return page.evaluate(() => {
     const c = document.getElementById('graphGlCanvas');
-    const gl = c.getContext('webgl');
+    // The app prefers a WebGL2 context; probe in the app's order (a
+    // mismatched-mode getContext() on a bound canvas returns null).
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
     return { glError: gl ? gl.getError() : -1, lost: gl ? gl.isContextLost() : true, w: c.width, h: c.height };
   });
 }
@@ -206,7 +208,7 @@ const stopCapture = page => page.evaluate(() => {
 async function tracedMake(page, { key, text, fontPx, family, outlineMode = 'none', outlineWidth = 0 }) {
   return page.evaluate(({ key, text, fontPx, family, outlineMode, outlineWidth }) => {
     const canvas = document.getElementById('graphGlCanvas');
-    const gl = canvas.getContext('webgl');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
     const cache = new window.__tess.GlTextCache(gl);
     const trace = window.__trace;
     const snap = () => ({
@@ -370,7 +372,7 @@ test('different long labels reuse cached per-glyph triangle geometry', async t =
   await uploadFont(page, FONT_FAMILY, OTF());
   await settle(page, 10);
   const result = await page.evaluate(({ family }) => {
-    const gl = document.getElementById('graphGlCanvas').getContext('webgl');
+    const gl = document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl');
     const cache = new window.__tess.GlTextCache(gl);
     const before = { ...window.__tess.glyphRasterStats };
     // Deliberately use different strings at the same raster size. The common
@@ -455,7 +457,7 @@ test('live WebGL composes shared glyph masks into one quad sprite per long label
   assert.deepEqual(consoleErrors, []);
 });
 
-test('zoom-preview and committed frames reuse the current text and shape raster tiers', async t => {
+test('zoom preview reuses raster tiers; the committed frame re-rasters text at the new zoom tier', async t => {
   const { page, consoleErrors } = await open(t);
   await uploadFont(page, FONT_FAMILY, OTF());
   await settle(page, 8);
@@ -477,16 +479,24 @@ test('zoom-preview and committed frames reuse the current text and shape raster 
     const textPreview = g.lastTextZoomBucket;
     const shapePreview = g.lastNodePsBucket;
     const previewError = g.gl?.getError?.() ?? null;
+    // A non-camera-only render is the zoom-end commit: text must be
+    // re-rasterized at the new zoom tier exactly here, not mid-preview.
+    h.graphGlRender(camera, false);
+    const textCommitted = g.lastTextZoomBucket;
+    const shapeCommitted = g.lastNodePsBucket;
+    const commitError = g.gl?.getError?.() ?? null;
+    // A second committed frame at the same camera must not re-rasterize again.
     h.graphGlRender(camera, false);
     return {
-      textBefore, textPreview, textCommitted: g.lastTextZoomBucket,
-      shapeBefore, shapePreview, shapeCommitted: g.lastNodePsBucket,
-      previewError, commitError: g.gl?.getError?.() ?? null,
+      textBefore, textPreview, textCommitted, textCommitted2: g.lastTextZoomBucket,
+      shapeBefore, shapePreview, shapeCommitted,
+      previewError, commitError,
     };
   });
   assert.equal(result.textPreview, result.textBefore, 'zoom preview keeps the current text raster tier');
   assert.equal(result.shapePreview, result.shapeBefore, 'zoom preview keeps the current shape raster tier');
-  assert.equal(result.textCommitted, result.textBefore, 'camera zoom changes sampling, not the text raster tier');
+  assert.ok(result.textCommitted > result.textBefore, `committed (zoom-end) frame re-rasters text at the zoomed-in tier (${result.textBefore} -> ${result.textCommitted})`);
+  assert.equal(result.textCommitted2, result.textCommitted, 'a second committed frame at the same zoom does not re-rasterize text again');
   assert.equal(result.shapeCommitted, result.shapeBefore, 'camera zoom changes sampling, not the shape raster tier');
   assert.equal(result.previewError, 0, 'preview draw is error-free');
   assert.equal(result.commitError, 0, 'committed reraster draw is error-free');

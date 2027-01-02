@@ -185,7 +185,9 @@ const backend = page => page.evaluate(() => ({
 
 const glFlags = page => page.evaluate(() => {
   const c = document.getElementById('graphGlCanvas');
-  const gl = c.getContext('webgl');
+  // The app prefers a WebGL2 context; a mismatched-mode getContext() on an
+  // already-bound canvas returns null, so probe in the app's order.
+  const gl = c.getContext('webgl2') || c.getContext('webgl');
   let err = -1;
   if (gl) err = gl.getError();
   return { glError: err, lost: gl ? gl.isContextLost() : true, w: c.width, h: c.height };
@@ -322,7 +324,7 @@ test('webgl: backend activates, canvas is visible, real pixels are rasterised', 
   assert.equal(b.select, 'webgl');
   assert.match(b.wrapClass, /webgl-active/);
   assert.equal(b.canvasDisplay, 'block', 'GL canvas must be visible in webgl mode');
-  const contextAttributes = await page.evaluate(() => document.getElementById('graphGlCanvas').getContext('webgl')?.getContextAttributes());
+  const contextAttributes = await page.evaluate(() => (document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl'))?.getContextAttributes());
   assert.equal(contextAttributes?.alpha, false, 'the visible WebGL canvas uses an opaque drawing buffer');
   assert.equal(b.svgNodes, 0, 'no per-node SVG DOM in webgl mode');
   assert.match(b.a11y, /Graph \(WebGL\): 3 nodes, 3 edges/);
@@ -346,7 +348,7 @@ test('webgl: opaque canvas preserves the selected background beneath the GL grid
     settings: { renderBackend: 'webgl', canvasBgColor: '#123456', graphDefaults: { labelsPolicy: 'off' } },
   };
   const { page, consoleErrors } = await open(t, { graph });
-  const attrs = await page.evaluate(() => document.getElementById('graphGlCanvas').getContext('webgl')?.getContextAttributes());
+  const attrs = await page.evaluate(() => (document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl'))?.getContextAttributes());
   assert.equal(attrs?.alpha, false, 'opaque output avoids a full-canvas alpha composite');
   const bgCount = await regionCount(page, '#graphGlCanvas', { x0: 0, y0: 0, x1: 1200, y1: 800 }, '#123456');
   assert.ok(bgCount > 100, `blank canvas pixels retain the selected background color (${bgCount} sampled pixels)`);
@@ -365,17 +367,24 @@ test('webgl: atlas-backed node uses an unmasked textured quad and remains visibl
     graph,
     patch: () => {
       window.__texturedQuadIndexCounts = [];
-      const proto = WebGLRenderingContext.prototype;
       const isTextured = gl => {
         const program = gl.getParameter(gl.CURRENT_PROGRAM);
         return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
-      for (const method of ['drawArrays', 'drawElements']) {
-        const draw = proto[method];
-        proto[method] = function (...args) {
-          if (isTextured(this)) window.__texturedQuadIndexCounts.push(args[method === 'drawArrays' ? 2 : 1]);
-          return draw.apply(this, args);
-        };
+      // The app prefers a WebGL2 context, whose prototype carries its own
+      // draw methods — hook every prototype that owns them (an inherited
+      // method is already covered by the base-prototype hook).
+      const glProtos = [WebGLRenderingContext.prototype];
+      if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+      for (const proto of glProtos) {
+        for (const method of ['drawArrays', 'drawElements']) {
+          if (!Object.prototype.hasOwnProperty.call(proto, method)) continue;
+          const draw = proto[method];
+          proto[method] = function (...args) {
+            if (isTextured(this)) window.__texturedQuadIndexCounts.push(args[method === 'drawArrays' ? 2 : 1]);
+            return draw.apply(this, args);
+          };
+        }
       }
     },
   });
@@ -503,13 +512,19 @@ test('webgl: empty scene draws the world grid through the retained WebGL segment
     graph,
     patch: () => {
       window.__gridDrawCalls = 0;
-      const proto = WebGLRenderingContext.prototype;
-      for (const method of ['drawArrays', 'drawElements']) {
-        const draw = proto[method];
-        proto[method] = function (...args) {
-          window.__gridDrawCalls++;
-          return draw.apply(this, args);
-        };
+      // Hook both GL prototypes: the app prefers WebGL2, whose draw methods
+      // live on WebGL2RenderingContext.prototype (see textured-quad test).
+      const glProtos = [WebGLRenderingContext.prototype];
+      if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+      for (const proto of glProtos) {
+        for (const method of ['drawArrays', 'drawElements']) {
+          if (!Object.prototype.hasOwnProperty.call(proto, method)) continue;
+          const draw = proto[method];
+          proto[method] = function (...args) {
+            window.__gridDrawCalls++;
+            return draw.apply(this, args);
+          };
+        }
       }
     },
   });
@@ -522,7 +537,7 @@ test('webgl: empty scene draws the world grid through the retained WebGL segment
   const first = await page.evaluate(() => ({
     draws: window.__gridDrawCalls,
     image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
-    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+    error: (document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl'))?.getError() ?? null,
   }));
   await page.evaluate(() => document.getElementById('btnZoomIn')?.click());
   await settle(page, 6);
@@ -536,7 +551,7 @@ test('webgl: empty scene draws the world grid through the retained WebGL segment
   const afterCameraMotion = await page.evaluate(() => ({
     draws: window.__gridDrawCalls,
     image: getComputedStyle(document.getElementById('gridLayer')).backgroundImage,
-    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+    error: (document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl'))?.getError() ?? null,
   }));
   assert.ok(first.draws > 0, `an empty graph still submits the grid through WebGL: ${JSON.stringify(first)}`);
   assert.equal(first.image, 'none', 'the grid is not rasterized as a CSS gradient');
@@ -575,25 +590,30 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
         window.__drawFrame++;
         callback(timestamp);
       });
-      const proto = WebGLRenderingContext.prototype;
       const isTextured = gl => {
         const program = gl.getParameter(gl.CURRENT_PROGRAM);
         const location = program && gl.getUniformLocation(program, 'uUseTex');
         if (location) return Number(gl.getUniform(program, location)) > 0.5;
         return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
-      for (const method of ['drawArrays', 'drawElements']) {
-        const draw = proto[method];
-        proto[method] = function (...args) {
-          window.__allDraws++;
-          if (isTextured(this)) {
-            window.__textDraws++;
-            window.__textVerts += method === 'drawElements' ? args[1] : args[2];
-            const frame = window.__drawFrame || 0;
-            window.__textDrawsByFrame[frame] = (window.__textDrawsByFrame[frame] || 0) + 1;
-          }
-          return draw.apply(this, args);
-        };
+      // Hook both GL prototypes (app prefers WebGL2; see textured-quad test).
+      const glProtos = [WebGLRenderingContext.prototype];
+      if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+      for (const proto of glProtos) {
+        for (const method of ['drawArrays', 'drawElements']) {
+          if (!Object.prototype.hasOwnProperty.call(proto, method)) continue;
+          const draw = proto[method];
+          proto[method] = function (...args) {
+            window.__allDraws++;
+            if (isTextured(this)) {
+              window.__textDraws++;
+              window.__textVerts += method === 'drawElements' ? args[1] : args[2];
+              const frame = window.__drawFrame || 0;
+              window.__textDrawsByFrame[frame] = (window.__textDrawsByFrame[frame] || 0) + 1;
+            }
+            return draw.apply(this, args);
+          };
+        }
       }
     },
   });
@@ -614,7 +634,7 @@ test('webgl: visible text quads on one atlas page stay batched across offscreen 
     allDraws: window.__allDraws,
     maxDrawsPerFrame: Math.max(0, ...Object.values(window.__textDrawsByFrame || {})),
     backend: document.getElementById('renderBackendSelect')?.value,
-    error: document.getElementById('graphGlCanvas').getContext('webgl')?.getError() ?? null,
+    error: (document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl'))?.getError() ?? null,
   }));
   assert.ok(result.verts >= 120, `ten visible nodes and labels remain submitted: ${JSON.stringify(result)}`);
   assert.ok(result.maxDrawsPerFrame <= 4, `same-page text/node batches do not fragment by offscreen glyph (${JSON.stringify(result)})`);
@@ -632,17 +652,33 @@ test('webgl: no-uint text index fallback chunks large label pools into bounded 1
   assert.ok(scriptBody > 0 && closureAt > scriptBody, 'built app script and closure are available');
   const instrument = `
     window.__fallbackTextDraws = [];
-    const glProto = WebGLRenderingContext.prototype;
-    const originalGetExtension = glProto.getExtension;
-    glProto.getExtension = function(name) {
-      if (name === 'OES_element_index_uint') return null;
-      return originalGetExtension.call(this, name);
+    // This test exercises the WebGL1 no-OES_element_index_uint fallback, so
+    // refuse WebGL2 contexts and let the app settle for WebGL1 as it does on
+    // WebGL2-less browsers; then suppress the uint extension on whichever
+    // GL prototype the app ends up using.
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+      if (type === 'webgl2') return null;
+      return originalGetContext.call(this, type, attrs);
     };
-    const originalDrawElements = glProto.drawElements;
-    glProto.drawElements = function(mode, count, type, offset) {
-      window.__fallbackTextDraws.push({ mode, count, type, offset });
-      return originalDrawElements.call(this, mode, count, type, offset);
-    };
+    const glProtos = [WebGLRenderingContext.prototype];
+    if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+    for (const glProto of glProtos) {
+      if (Object.prototype.hasOwnProperty.call(glProto, 'getExtension')) {
+        const originalGetExtension = glProto.getExtension;
+        glProto.getExtension = function(name) {
+          if (name === 'OES_element_index_uint') return null;
+          return originalGetExtension.call(this, name);
+        };
+      }
+      if (Object.prototype.hasOwnProperty.call(glProto, 'drawElements')) {
+        const originalDrawElements = glProto.drawElements;
+        glProto.drawElements = function(mode, count, type, offset) {
+          window.__fallbackTextDraws.push({ mode, count, type, offset });
+          return originalDrawElements.call(this, mode, count, type, offset);
+        };
+      }
+    }
   `;
   const hookedHtml = html.slice(0, scriptBody) + instrument + html.slice(scriptBody, closureAt)
     + 'window.__fallbackHook = { state, graphGl, graphGlRender };\n' + html.slice(closureAt);
@@ -664,7 +700,7 @@ test('webgl: no-uint text index fallback chunks large label pools into bounded 1
   await settle(page, 8);
   const result = await page.evaluate(() => {
     const hook = window.__fallbackHook;
-    const gl = document.getElementById('graphGlCanvas').getContext('webgl');
+    const gl = document.getElementById('graphGlCanvas').getContext('webgl2') || document.getElementById('graphGlCanvas').getContext('webgl');
     return {
       slots: hook.graphGl.textPool?.slotCount || 0,
       draws: window.__fallbackTextDraws,
@@ -913,7 +949,7 @@ test('webgl: context loss falls back to SVG and restores without data loss', asy
   const before = await page.evaluate(() => JSON.parse(localStorage.getItem('graph-editor-pro-v2')));
   await page.evaluate(() => {
     const canvas = document.getElementById('graphGlCanvas');
-    const gl = canvas.getContext('webgl');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
     window.__loseExt = gl.getExtension('WEBGL_lose_context');
     window.__loseExt.loseContext();
   });
@@ -1030,11 +1066,18 @@ test('separate emoji and Unifont node fonts render cleanly with appropriate text
   graph.nodes[1] = { ...graph.nodes[1], label: 'Unifont 42', labelFont: 'QA Unifont', labelColor: '#ffffff', labelPosition: 'right', labelSize: 42, color: '#020617', strokeSize: 0 };
   graph.nodes[2] = { ...graph.nodes[2], label: '', color: '#020617', strokeSize: 0 };
   const trackTextureFilters = () => {
-    const original = WebGLRenderingContext.prototype.texParameteri;
-    WebGLRenderingContext.prototype.texParameteri = function(target, pname, value) {
-      if (pname === this.TEXTURE_MAG_FILTER) (window.__fontMagFilters ||= []).push(value);
-      return original.call(this, target, pname, value);
-    };
+    // Hook both GL prototypes: the app prefers WebGL2, whose texParameteri
+    // lives on WebGL2RenderingContext.prototype (see textured-quad test).
+    const glProtos = [WebGLRenderingContext.prototype];
+    if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+    for (const proto of glProtos) {
+      if (!Object.prototype.hasOwnProperty.call(proto, 'texParameteri')) continue;
+      const original = proto.texParameteri;
+      proto.texParameteri = function(target, pname, value) {
+        if (pname === this.TEXTURE_MAG_FILTER) (window.__fontMagFilters ||= []).push(value);
+        return original.call(this, target, pname, value);
+      };
+    }
   };
   const { page, consoleErrors } = await open(t, { graph, patch: trackTextureFilters });
   await page.evaluate(() => {
@@ -1167,10 +1210,19 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
     patch: () => {
       window.__texturedVerts = 0;
       window.__texturedDraws = 0;
-      const proto = WebGLRenderingContext.prototype;
-      const bufferData = proto.bufferData;
-      proto.bufferData = function(target, source, ...rest) {
-        return bufferData.call(this, target, source, ...rest);
+      // Count per animation frame: settle() legitimately renders several
+      // frames, so totals alone cannot prove "one batch per frame".
+      window.__cullFrame = 0;
+      window.__texturedByFrame = {};
+      const originalRaf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = callback => originalRaf(timestamp => {
+        window.__cullFrame++;
+        callback(timestamp);
+      });
+      const record = count => {
+        const frame = window.__texturedByFrame[window.__cullFrame || 0] ||= { draws: 0, verts: 0 };
+        frame.draws++;
+        frame.verts += count;
       };
       const isTextured = gl => {
         const program = gl.getParameter(gl.CURRENT_PROGRAM);
@@ -1178,18 +1230,33 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
         if (location) return Number(gl.getUniform(program, location)) > 0.5;
         return Boolean(program && gl.getUniformLocation(program, 'uTex'));
       };
-      const drawArrays = proto.drawArrays;
-      proto.drawArrays = function (mode, first, count) {
-        window.__cullGl = this;
-        if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; }
-        return drawArrays.call(this, mode, first, count);
-      };
-      const drawElements = proto.drawElements;
-      proto.drawElements = function (mode, count, type, offset) {
-        window.__cullGl = this;
-        if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; }
-        return drawElements.call(this, mode, count, type, offset);
-      };
+      // Hook both GL prototypes (app prefers WebGL2; see textured-quad test).
+      const glProtos = [WebGLRenderingContext.prototype];
+      if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+      for (const proto of glProtos) {
+        if (Object.prototype.hasOwnProperty.call(proto, 'bufferData')) {
+          const bufferData = proto.bufferData;
+          proto.bufferData = function(target, source, ...rest) {
+            return bufferData.call(this, target, source, ...rest);
+          };
+        }
+        if (Object.prototype.hasOwnProperty.call(proto, 'drawArrays')) {
+          const drawArrays = proto.drawArrays;
+          proto.drawArrays = function (mode, first, count) {
+            window.__cullGl = this;
+            if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; record(count); }
+            return drawArrays.call(this, mode, first, count);
+          };
+        }
+        if (Object.prototype.hasOwnProperty.call(proto, 'drawElements')) {
+          const drawElements = proto.drawElements;
+          proto.drawElements = function (mode, count, type, offset) {
+            window.__cullGl = this;
+            if (isTextured(this)) { window.__texturedVerts += count; window.__texturedDraws++; record(count); }
+            return drawElements.call(this, mode, count, type, offset);
+          };
+        }
+      }
     },
   });
   await page.evaluate(() => {
@@ -1197,17 +1264,23 @@ test('webgl: atlas node quads outside the viewport are omitted while visible qua
     if (main) main.classList.remove('v-matrix', 'v-edges');
     window.__texturedVerts = 0;
     window.__texturedDraws = 0;
+    window.__texturedByFrame = {};
     window.dispatchEvent(new Event('resize'));
   });
   await settle(page, 4);
-  const result = await page.evaluate(() => ({
-    texturedVerts: window.__texturedVerts || 0,
-    texturedDraws: window.__texturedDraws || 0,
-    error: window.__cullGl?.getError?.() ?? null,
-  }));
-  assert.ok(result.texturedVerts >= 6 && result.texturedVerts <= 6 * 25,
+  const result = await page.evaluate(() => {
+    const frames = Object.values(window.__texturedByFrame || {});
+    return {
+      texturedVerts: window.__texturedVerts || 0,
+      texturedDraws: window.__texturedDraws || 0,
+      maxDrawsPerFrame: frames.reduce((m, f) => Math.max(m, f.draws), 0),
+      maxVertsPerFrame: frames.reduce((m, f) => Math.max(m, f.verts), 0),
+      error: window.__cullGl?.getError?.() ?? null,
+    };
+  });
+  assert.ok(result.maxVertsPerFrame >= 6 && result.maxVertsPerFrame <= 6 * 25,
     `the visible center node is included without exploding into per-node draws: ${JSON.stringify(result)}`);
-  assert.equal(result.texturedDraws, 1, `visible ellipse sprite stays in one mixed triangle batch (got ${result.texturedDraws} draws)`);
+  assert.equal(result.maxDrawsPerFrame, 1, `visible ellipse sprite stays in one mixed triangle batch per frame (got ${result.maxDrawsPerFrame})`);
   assert.equal(result.error, 0, 'no WebGL errors during culling');
   assert.deepEqual(consoleErrors, []);
 });
@@ -1560,7 +1633,7 @@ test('webgl: ResizeObserver-cached viewport updates on pane toggle and flip keep
   assert.equal(`${afterUndoGraph.edges[0].from}->${afterUndoGraph.edges[0].to}`, 'n1->n2', 'undo restored flipped edge to n1->n2');
   const glErr = await page.evaluate(() => {
     const c = document.getElementById('graphGlCanvas');
-    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    const gl = c && (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl'));
     return gl ? gl.getError() : -1;
   });
   assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
@@ -1685,7 +1758,7 @@ test('WebGL unkeyed layout shift refreshes hit-test on gesture start and replaci
 
   const glErr = await page.evaluate(() => {
     const c = document.getElementById('graphGlCanvas');
-    const gl = c && (c.getContext('webgl') || c.getContext('experimental-webgl'));
+    const gl = c && (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl'));
     return gl ? gl.getError() : -1;
   });
   assert.equal(glErr, 0, `expected zero GL errors, got ${glErr}`);
@@ -1705,15 +1778,26 @@ test('webgl: >800-label off/on churn rebinds from the atlas without deleted-text
     window.__deletedTex = new Set();
     window.__badBinds = 0;
     window.__newTex = 0;
-    const del = WebGLRenderingContext.prototype.deleteTexture;
-    WebGLRenderingContext.prototype.deleteTexture = function (tex) { if (tex) window.__deletedTex.add(tex); return del.call(this, tex); };
-    const bind = WebGLRenderingContext.prototype.bindTexture;
-    WebGLRenderingContext.prototype.bindTexture = function (target, tex) {
-      if (tex && window.__deletedTex.has(tex)) window.__badBinds++;
-      return bind.call(this, target, tex);
-    };
-    const create = WebGLRenderingContext.prototype.createTexture;
-    WebGLRenderingContext.prototype.createTexture = function () { window.__newTex++; return create.call(this); };
+    // Hook both GL prototypes (app prefers WebGL2; see textured-quad test).
+    const glProtos = [WebGLRenderingContext.prototype];
+    if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+    for (const proto of glProtos) {
+      if (Object.prototype.hasOwnProperty.call(proto, 'deleteTexture')) {
+        const del = proto.deleteTexture;
+        proto.deleteTexture = function (tex) { if (tex) window.__deletedTex.add(tex); return del.call(this, tex); };
+      }
+      if (Object.prototype.hasOwnProperty.call(proto, 'bindTexture')) {
+        const bind = proto.bindTexture;
+        proto.bindTexture = function (target, tex) {
+          if (tex && window.__deletedTex.has(tex)) window.__badBinds++;
+          return bind.call(this, target, tex);
+        };
+      }
+      if (Object.prototype.hasOwnProperty.call(proto, 'createTexture')) {
+        const create = proto.createTexture;
+        proto.createTexture = function () { window.__newTex++; return create.call(this); };
+      }
+    }
   };
   const graph = structuredClone(GRAPH);
   graph.nodes = []; graph.edges = [];
@@ -1845,8 +1929,13 @@ test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo
       if (src && src.height <= 512 && new Error().stack.includes('GlTextCache')) window.__textRasterHeights.push(src.height);
       return fn.apply(this, args);
     };
-    WebGLRenderingContext.prototype.texImage2D = watch(WebGLRenderingContext.prototype.texImage2D);
-    WebGLRenderingContext.prototype.texSubImage2D = watch(WebGLRenderingContext.prototype.texSubImage2D);
+    // Hook both GL prototypes (app prefers WebGL2; see textured-quad test).
+    const glProtos = [WebGLRenderingContext.prototype];
+    if (typeof WebGL2RenderingContext !== 'undefined') glProtos.push(WebGL2RenderingContext.prototype);
+    for (const proto of glProtos) {
+      if (Object.prototype.hasOwnProperty.call(proto, 'texImage2D')) proto.texImage2D = watch(proto.texImage2D);
+      if (Object.prototype.hasOwnProperty.call(proto, 'texSubImage2D')) proto.texSubImage2D = watch(proto.texSubImage2D);
+    }
   };
   const graph = structuredClone(GRAPH);
   graph.nodes = [{ id: 'n1', label: 'Hi', x: 0, y: 0, order: 0, shape: 'circle', color: '#0ea5e9', width: 90, height: 60, labelColor: '#ffffff', labelSize: 13 }];
@@ -1874,7 +1963,7 @@ test('webgl: plate-mode labels raster at device pixels at dpr 2 (plate/text memo
     const heights = await page.evaluate(() => window.__textRasterHeights);
     const surface = await page.evaluate(() => {
       const canvas = document.getElementById('graphGlCanvas');
-      const gl = canvas.getContext('webgl');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
       const rect = canvas.getBoundingClientRect();
       return { antialias: gl.getContextAttributes()?.antialias, backing: [canvas.width, canvas.height], css: [rect.width, rect.height] };
     });

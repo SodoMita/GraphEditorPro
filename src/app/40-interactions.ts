@@ -124,7 +124,9 @@
     const done = pinch;
     state.viewBox = {...done.previewViewBox};
     pinch = null;
-    applyCamera();
+    // Pinch release ends the zoom gesture: settled, so WebGL re-rasterizes
+    // label textures at the final scale (see commitZoomPreview).
+    applyCamera(false, true);
     $('#canvasWrap').classList.remove('panning'); $('#canvasWrap').classList.remove('fast-interaction');
     gestureActive = false;
     saveSoon();
@@ -1309,8 +1311,11 @@
     cancelZoomPreview();
     state.viewBox = {...preview};
     // The preview already drew this camera. Commit state without rebuilding
-    // retained WebGL meshes, atlases, or text textures.
-    applyCamera(true);
+    // retained WebGL meshes or shape atlases — but this commit IS the end of
+    // the zoom burst, so flag it settled: WebGL re-rasterizes its label
+    // textures once at the final scale if the resolution drifted during the
+    // preview (preview frames only magnify the retained textures).
+    applyCamera(true, true);
     saveSoon();
   }
   function flushZoomPreview(){ if(zoomPreview) commitZoomPreview(); }
